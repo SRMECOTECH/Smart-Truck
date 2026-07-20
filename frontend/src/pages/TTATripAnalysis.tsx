@@ -1,7 +1,9 @@
+import { useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import {
   ArrowLeft, Route, Clock, Gauge, AlertTriangle, Satellite, Timer, IndianRupee,
   Truck, PackageOpen, Warehouse, Flag, Zap, MapPin, TrendingUp, Coffee,
+  ChevronDown, ChevronUp,
 } from 'lucide-react';
 import {
   ResponsiveContainer, PieChart, Pie, Cell, Tooltip, ComposedChart, Bar, Line,
@@ -17,6 +19,7 @@ import HeatmapGrid from '../components/charts/HeatmapGrid';
 import LeafletTrackMap from '../components/tta/LeafletTrackMap';
 import WeatherImpactSection from '../components/tta/WeatherImpactSection';
 import CostConfigPanel from '../components/tta/CostConfigPanel';
+import PlantDelaySection from '../components/tta/PlantDelaySection';
 import { useApi } from '../hooks/useApi';
 import { getTTATripAnalysis, getTTATripGps } from '../services/tta';
 import { formatNumber, formatDuration, formatDateTime } from '../lib/formatters';
@@ -95,6 +98,7 @@ export default function TTATripAnalysis() {
   const { tripNo } = useParams<{ tripNo: string }>();
   const { data: a, loading, error, refetch } = useApi(() => getTTATripAnalysis(tripNo!), [tripNo]);
   const { data: gps } = useApi(() => getTTATripGps(tripNo!, 1500), [tripNo]);
+  const [showAllStops, setShowAllStops] = useState(false);
 
   if (loading) return <PageContainer title={`Trip ${tripNo} — Analysis`}><Spinner /></PageContainer>;
   if (error || !a) return (
@@ -219,6 +223,9 @@ export default function TTATripAnalysis() {
         </div>
       </Section>
 
+      {/* 1b. In-Plant Delay (GPS-reconstructed) */}
+      <PlantDelaySection tripNo={ov.trip_no} />
+
       {/* 2. Movement & Utilization */}
       <Section icon={TrendingUp} title="Movement & Utilization" subtitle="Where the clock actually went — moving vs standing, day by day">
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -332,7 +339,10 @@ export default function TTATripAnalysis() {
           </div>
         </div>
         <div className="mt-5">
-          <h3 className="text-sm font-semibold text-gray-300 mb-2">Stop events</h3>
+          <div className="flex items-center justify-between mb-2">
+            <h3 className="text-sm font-semibold text-gray-300">Stop events</h3>
+            <span className="text-xs text-gray-500">{a.stops.events.length} total</span>
+          </div>
           <DataTable columns={[
             { key: 'start', label: 'From', render: (r: any) => shortTime(r.start) },
             { key: 'minutes', label: 'Duration', render: (r: any) => <span className="font-semibold">{formatDuration(r.minutes)}</span> },
@@ -341,7 +351,15 @@ export default function TTATripAnalysis() {
             ) },
             { key: 'near', label: 'Location', render: (r: any) => <span className="text-gray-400 text-xs">{r.near ?? '-'}{r.state ? ` (${r.state})` : ''}</span> },
             { key: 'rule', label: 'Rule', render: (r: any) => <span className="text-gray-500 text-xs">{r.rule}</span> },
-          ]} data={a.stops.events} />
+          ]} data={showAllStops ? a.stops.events : a.stops.events.slice(0, 6)} />
+          {a.stops.events.length > 6 && (
+            <button onClick={() => setShowAllStops(v => !v)}
+              className="mt-2.5 inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 font-medium">
+              {showAllStops
+                ? <><ChevronUp className="w-3.5 h-3.5" /> Show less</>
+                : <><ChevronDown className="w-3.5 h-3.5" /> See all {a.stops.events.length} stop events</>}
+            </button>
+          )}
         </div>
       </Section>
 

@@ -271,6 +271,7 @@ def get_tta_plant_delay(
     insights: bool = True,
     radius_km: float = 25.0,
     benchmark_min: float = 240.0,
+    refresh: bool = False,
     conn=Depends(get_db),
 ):
     """GPS-reconstructed in-plant / pre-dispatch delay for a trip.
@@ -280,15 +281,44 @@ def get_tta_plant_delay(
     names the bottleneck and attributes the delay reason. With
     ``insights=true`` (default) it also returns an LLM narrative (Azure
     OpenAI, with a rule-based fallback when no key is configured).
+
+    Results are cached in tta_plant_delay_cache: once a real LLM insight is
+    stored it is served back (``cached: true``) without re-calling the LLM.
+    Pass ``refresh=true`` to force a fresh analysis + LLM call and overwrite.
     """
     from backend.app.services.tta_plant_delay import build_plant_delay
+    from backend.app.services import tta_plant_delay_cache as cache
+
+    # 1. Serve from cache when the stored row is complete for what was asked.
+    if not refresh:
+        hit = cache.get_cached(conn, trip_no, radius_km, benchmark_min)
+        if hit and (not insights or hit["insight"]):
+            result = dict(hit["analysis"])
+            result["cached"] = True
+            if insights:
+                ins = dict(hit["insight"])
+                ins["cached"] = True
+                result["insights"] = ins
+            return result
+
+    # 2. Compute fresh (LLM call only happens here).
     analysis = build_plant_delay(conn, trip_no, radius_km=radius_km,
                                  benchmark_min=benchmark_min)
     if analysis is None:
         raise HTTPException(404, f"Trip {trip_no} not found")
+
+    insight = None
     if insights:
         from backend.app.services.llm_insights import generate_insight
-        analysis["insights"] = generate_insight(analysis)
+        insight = generate_insight(analysis)
+
+    # 3. Persist (analysis always; insight only when it's a real LLM answer).
+    cache.store(conn, trip_no, radius_km, benchmark_min,
+                {k: v for k, v in analysis.items() if k != "insights"}, insight)
+
+    if insights:
+        analysis["insights"] = insight
+    analysis["cached"] = False
     return analysis
 
 

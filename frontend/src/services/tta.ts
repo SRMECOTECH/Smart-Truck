@@ -30,6 +30,12 @@ export const getTTATripAnalysis = (tripNo: number | string) =>
 export const getTTATripWeather = (tripNo: number | string) =>
   backendApi.get<any>(`/tta/trips/${tripNo}/weather`, { timeout: 180000 });
 
+export const getTTAPlantDelay = (tripNo: number | string, insights = true) =>
+  backendApi.get<any>(`/tta/trips/${tripNo}/plant-delay`, {
+    params: { insights },
+    timeout: 120000,
+  });
+
 export const compareTTATrips = (tripNos: (number | string)[]) =>
   backendApi.get<any>('/tta/compare', { params: { trips: tripNos.join(',') }, timeout: 120000 });
 

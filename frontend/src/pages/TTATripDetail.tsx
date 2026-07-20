@@ -6,6 +6,7 @@ import Badge from '../components/ui/Badge';
 import Spinner from '../components/ui/Spinner';
 import DataTable from '../components/ui/DataTable';
 import TrackPreview from '../components/tta/TrackPreview';
+import PlantDelaySection from '../components/tta/PlantDelaySection';
 import { useApi } from '../hooks/useApi';
 import { getTTATrip, getTTATripGps } from '../services/tta';
 import { formatNumber, formatDateTime, formatDuration, formatDistance, formatPercent } from '../lib/formatters';
@@ -76,6 +77,9 @@ export default function TTATripDetail() {
         <KPICard label="Speed Violations" value={formatNumber(metrics?.i_speed_violation)} icon={AlertTriangle} color="red" />
         <KPICard label="GPS Pings" value={formatNumber(gps_summary?.total_pings)} icon={Satellite} color="blue" />
       </div>
+
+      {/* In-plant delay analysis (GPS-reconstructed) */}
+      <PlantDelaySection tripNo={trip.i_trip_no} />
 
       {/* Trip info */}
       <div className="bg-gray-900 rounded-xl border border-gray-800 p-5 mb-6">

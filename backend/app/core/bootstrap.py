@@ -11,6 +11,7 @@ Every step is idempotent and safe to run on each boot:
   2. migrations/schema.sql                        (legacy tables — CREATE IF NOT EXISTS)
   3. migrations/schema_tta.sql                    (TTA trips + GPS tables)
   4. migrations/add_consignor_dimension.sql       (cnr_id on summary tables)
+  5. migrations/schema_plant_delay_cache.sql      (plant-delay + LLM insight cache)
 
 Controlled by settings.AUTO_MIGRATE (env AUTO_MIGRATE, default on).
 """
@@ -97,6 +98,7 @@ def bootstrap_database() -> dict:
             _apply_sql_file(conn, "schema.sql"),
             _apply_sql_file(conn, "schema_tta.sql"),
             _apply_sql_file(conn, "add_consignor_dimension.sql"),
+            _apply_sql_file(conn, "schema_plant_delay_cache.sql"),
         ]
     finally:
         conn.close()
