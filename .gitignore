@@ -4,10 +4,23 @@ __pycache__/
 *.pyo
 *.pyd
 *.so
+*.egg
 *.egg-info/
 .eggs/
 build/
 dist/
+
+# Test / type / lint caches & coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
 
 # Virtual environments
 .venv/

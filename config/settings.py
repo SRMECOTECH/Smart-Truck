@@ -102,6 +102,23 @@ class Settings:
     # --- Misc ---
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
 
+    # --- Azure OpenAI (LLM insight layer) ---
+    # Used by backend/app/services/llm_insights.py to narrate GPS analyses.
+    # Leave AZURE_OPENAI_API_KEY empty to fall back to a rule-based narrative.
+    AZURE_OPENAI_API_KEY: str = os.getenv("AZURE_OPENAI_API_KEY", "")
+    AZURE_OPENAI_ENDPOINT: str = os.getenv("AZURE_OPENAI_ENDPOINT", "")
+    AZURE_OPENAI_CHAT_DEPLOYMENT_NAME: str = os.getenv(
+        "AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4.1"
+    )
+    AZURE_OPENAI_EMBEDDING_DEPLOYMENT_NAME: str = os.getenv(
+        "AZURE_OPENAI_EMBEDDING_DEPLOYMENT_NAME", "text-embedding-3-small"
+    )
+    AZURE_OPENAI_VERSION: str = os.getenv("AZURE_OPENAI_VERSION", "2024-12-01-preview")
+
+    @property
+    def AZURE_OPENAI_READY(self) -> bool:
+        return bool(self.AZURE_OPENAI_API_KEY and self.AZURE_OPENAI_ENDPOINT)
+
     # --- Subscription / API auth ---
     # Comma-separated list of "key:tier:client_name" entries.
     # Example: ML_API_KEYS="abc123:pro:acme,xyz789:basic:beta_co"

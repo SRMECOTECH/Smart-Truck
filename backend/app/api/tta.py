@@ -265,6 +265,33 @@ def get_tta_trip_analysis(trip_no: int, conn=Depends(get_db)):
     return result
 
 
+@router.get("/trips/{trip_no}/plant-delay")
+def get_tta_plant_delay(
+    trip_no: int,
+    insights: bool = True,
+    radius_km: float = 25.0,
+    benchmark_min: float = 240.0,
+    conn=Depends(get_db),
+):
+    """GPS-reconstructed in-plant / pre-dispatch delay for a trip.
+
+    Rebuilds the origin-region dwell purely from the ping trail (independent
+    of the provider's dispatch stamp), ranks the stations by stopped time,
+    names the bottleneck and attributes the delay reason. With
+    ``insights=true`` (default) it also returns an LLM narrative (Azure
+    OpenAI, with a rule-based fallback when no key is configured).
+    """
+    from backend.app.services.tta_plant_delay import build_plant_delay
+    analysis = build_plant_delay(conn, trip_no, radius_km=radius_km,
+                                 benchmark_min=benchmark_min)
+    if analysis is None:
+        raise HTTPException(404, f"Trip {trip_no} not found")
+    if insights:
+        from backend.app.services.llm_insights import generate_insight
+        analysis["insights"] = generate_insight(analysis)
+    return analysis
+
+
 @router.get("/trips/{trip_no}/weather")
 def get_tta_trip_weather(trip_no: int, conn=Depends(get_db)):
     """On-demand weather impact: hourly historical weather along the trip's
