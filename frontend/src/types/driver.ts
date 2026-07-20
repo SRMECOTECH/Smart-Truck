@@ -64,9 +64,10 @@ export interface HourlyPattern {
   hour_of_day: number;
   avg_speed: number;
   max_speed: number;
-  min_speed: number | null;
+  dist_km: number;
+  distance_share_pct: number;
+  moving_pct: number;
   data_points: number;
-  stop_pct: number;
 }
 
 export interface SpeedDistribution {
@@ -78,6 +79,7 @@ export interface DailyPattern {
   day_num: number;
   day_name: string;
   avg_speed: number;
+  dist_km: number;
   data_points: number;
 }
 
@@ -87,6 +89,7 @@ export interface DrivingPatternStats {
   overall_avg_speed: number;
   top_speed: number;
   total_distance_tracked: number;
+  moving_pct: number;
 }
 
 export interface DrivingPattern {
@@ -94,6 +97,31 @@ export interface DrivingPattern {
   speed_distribution: SpeedDistribution[];
   daily_pattern: DailyPattern[];
   stats: DrivingPatternStats | null;
+  trip_count: number;
+  window: string;
+}
+
+export interface DriverAlert {
+  alert_type: string;
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  message: string;
+  trip_no: number;
+  at: string | null;
+  metadata: Record<string, any>;
+}
+
+export interface DriverAlerts {
+  alerts: DriverAlert[];
+  summary: {
+    total: number;
+    by_type: Record<string, number>;
+    by_severity: Record<string, number>;
+    safety_score: number;
+  };
+  timeline: { date: string; count: number }[];
+  trip_count: number;
+  window: string;
 }
 
 export interface DriverScoreData {

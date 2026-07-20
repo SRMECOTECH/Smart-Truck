@@ -1,0 +1,105 @@
+"""
+Automatic database bootstrap — runs once on backend startup.
+
+Goal: a fresh machine only needs an *empty* MySQL server. Starting the app
+creates the `smart_truck` database (if missing) and every table/column, so the
+first JSON upload to /api/v1/tta/upload works with no "table doesn't exist"
+errors.
+
+Every step is idempotent and safe to run on each boot:
+  1. CREATE DATABASE IF NOT EXISTS               (config.database.init_database)
+  2. migrations/schema.sql                        (legacy tables — CREATE IF NOT EXISTS)
+  3. migrations/schema_tta.sql                    (TTA trips + GPS tables)
+  4. migrations/add_consignor_dimension.sql       (cnr_id on summary tables)
+
+Controlled by settings.AUTO_MIGRATE (env AUTO_MIGRATE, default on).
+"""
+
+import logging
+from pathlib import Path
+
+import pymysql
+
+from config.database import get_connection, init_database
+from config.settings import settings
+
+logger = logging.getLogger(__name__)
+
+MIGRATIONS_DIR = Path(settings.PROJECT_ROOT) / "migrations"
+
+# MySQL error codes that mean "this statement was already applied on a previous
+# boot" — safe to skip so the whole run stays idempotent.
+_ALREADY_APPLIED = {
+    1050,  # table already exists
+    1060,  # duplicate column name (re-running an ADD COLUMN migration)
+    1061,  # duplicate key name
+    1068,  # multiple primary key defined (PK already reshaped)
+    1091,  # can't DROP; column/key doesn't exist
+    1826,  # duplicate foreign key constraint name
+}
+
+
+def _split_statements(sql: str) -> list[str]:
+    """Strip full-line SQL comments and split into individual statements.
+
+    The schema files hardcode `USE smart_truck;`. We drop those lines and rely
+    on the connection's selected database instead, so DB_NAME is respected and
+    tables never leak into a differently-named database.
+    """
+    lines = []
+    for ln in sql.splitlines():
+        s = ln.strip()
+        if s.startswith("--"):
+            continue
+        if s.upper().startswith("USE "):
+            continue
+        lines.append(ln)
+    return [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
+
+
+def _apply_sql_file(conn, filename: str) -> dict:
+    """Execute every statement in a migration file, tolerating already-applied
+    errors so re-running on a populated DB is a no-op."""
+    path = MIGRATIONS_DIR / filename
+    if not path.exists():
+        logger.warning("Bootstrap: migration file missing, skipping: %s", path)
+        return {"file": filename, "applied": 0, "skipped": 0, "missing": True}
+
+    applied = skipped = 0
+    with conn.cursor() as cur:
+        for stmt in _split_statements(path.read_text(encoding="utf-8")):
+            try:
+                cur.execute(stmt)
+                applied += 1
+            except pymysql.err.OperationalError as e:
+                if e.args and e.args[0] in _ALREADY_APPLIED:
+                    skipped += 1
+                    continue
+                raise
+    conn.commit()
+    logger.info("Bootstrap: %s -> %d applied, %d already-present", filename, applied, skipped)
+    return {"file": filename, "applied": applied, "skipped": skipped}
+
+
+def bootstrap_database() -> dict:
+    """Ensure the database and all tables exist. Idempotent; safe on every boot."""
+    if not settings.AUTO_MIGRATE:
+        logger.info("Bootstrap: AUTO_MIGRATE disabled, skipping schema setup.")
+        return {"status": "disabled"}
+
+    # 1. Create the database itself if the server is empty.
+    init_database()
+
+    # 2-4. Apply schema files (order matters: base tables before the ALTERs).
+    conn = get_connection()
+    try:
+        results = [
+            _apply_sql_file(conn, "schema.sql"),
+            _apply_sql_file(conn, "schema_tta.sql"),
+            _apply_sql_file(conn, "add_consignor_dimension.sql"),
+        ]
+    finally:
+        conn.close()
+
+    logger.info("Bootstrap: database '%s' ready.", settings.DB_NAME)
+    return {"status": "ok", "database": settings.DB_NAME, "migrations": results}

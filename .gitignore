@@ -65,6 +65,19 @@ temp/
 .DS_Store
 Thumbs.db
 
+# Claude Code / agent tooling (local state, not for the repo)
+.claude/
+.agents/
+skills-lock.json
+
+# Database backups
+backups/
+*.sql.gz
+*.gz
+
+# Generated videos / renders (large binaries)
+videos/
+
 # Local project-specific folders
 journey-insights/
 driver-analysis/

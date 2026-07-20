@@ -159,6 +159,38 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
         )
         waypoints = cur.fetchall()
 
+        # Fallback: TTA-ingested trips keep their GPS in tta_trip_gps
+        # (dispatch_entry_no == TTA i_trip_no). Serve it in the same shape,
+        # evenly decimated so the page stays fast.
+        if not waypoints and str(trip.get("dispatch_entry_no", "")).isdigit():
+            tta_no = int(trip["dispatch_entry_no"])
+            cur.execute("SELECT COUNT(*) AS cnt FROM tta_trip_gps WHERE i_trip_no = %s", (tta_no,))
+            total = cur.fetchone()["cnt"]
+            if total:
+                step = max(total // 500, 1)
+                cur.execute(
+                    """
+                    SELECT latitude, longitude, speed_kmph, status, location_text,
+                           distance_from_prev, recorded_at
+                    FROM (
+                        SELECT d_lat AS latitude, d_long AS longitude,
+                               COALESCE(i_status_speed_kmph, i_speed) AS speed_kmph,
+                               s_status AS status,
+                               CONCAT(COALESCE(s_wpnt1, ''),
+                                      IF(s_wpnt1_st_abbr IS NULL, '', CONCAT(' (', s_wpnt1_st_abbr, ')'))) AS location_text,
+                               ROUND(i_dist / 1000, 2) AS distance_from_prev,
+                               dt_message AS recorded_at,
+                               ROW_NUMBER() OVER (ORDER BY dt_message) AS rn
+                        FROM tta_trip_gps
+                        WHERE i_trip_no = %s
+                    ) x
+                    WHERE (rn - 1) %% %s = 0 OR rn = %s
+                    ORDER BY recorded_at
+                    """,
+                    (tta_no, step, total),
+                )
+                waypoints = cur.fetchall()
+
         # ── Driver performance summary ──
         driver_stats = None
         if trip.get("driver_id"):

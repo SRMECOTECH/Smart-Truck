@@ -1,0 +1,673 @@
+"""
+TTA Trip + GPS Ingestion Service
+--------------------------------
+Parses the TTA export format and stores it into the reorganised
+TTA tables (consignors, tta_trips, tta_trip_metrics, tta_trip_gps).
+
+Supported input shapes (dynamic — all can repeat in one file):
+  1. Text blocks:
+        Vehicle : NL01AK9363
+        Trip TTA Data:
+        { ...tta record... }
+        Trip-Gps Data:
+        [ {...ping...}, ... ]
+  2. Compact section headers (newer export layout):
+        TRIP:
+        { ...tta record... }
+        TRIP-GPS:
+        [ {...ping...}, ... ]
+  3. Pure JSON: {"trip": {...}, "gps": [...]}  or a list of such objects,
+     or a bare TTA record / list of TTA records (gps optional).
+
+Called from:
+  1. API: POST /api/v1/tta/upload  (file upload)
+  2. API: POST /api/v1/tta/ingest-path  (server-side path)
+  3. CLI: python -m backend.app.services.tta_ingestion <file>
+"""
+
+import json
+import logging
+import re
+import threading
+from datetime import datetime
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+GPS_BATCH_SIZE = 2000
+
+# ============================================
+# PROGRESS TRACKER (same pattern as data_migration)
+# ============================================
+
+_progress = {
+    "running": False,
+    "phase": "idle",
+    "total_rows": 0,
+    "processed_rows": 0,
+    "inserted": 0,
+    "skipped": 0,
+    "percent": 0,
+    "started_at": None,
+    "elapsed_seconds": 0,
+    "error": None,
+    "trips": 0,
+    "gps_points": 0,
+}
+_progress_lock = threading.Lock()
+
+
+def get_tta_progress() -> dict:
+    with _progress_lock:
+        p = dict(_progress)
+        if p["started_at"] and p["running"]:
+            p["elapsed_seconds"] = round((datetime.now() - p["started_at"]).total_seconds(), 1)
+        if isinstance(p["started_at"], datetime):
+            p["started_at"] = p["started_at"].isoformat()
+        return p
+
+
+def _update(**kwargs):
+    with _progress_lock:
+        _progress.update(kwargs)
+        if _progress["total_rows"] > 0:
+            _progress["percent"] = round(
+                _progress["processed_rows"] / _progress["total_rows"] * 100, 1
+            )
+
+
+# ============================================
+# VALUE NORMALIZERS
+# ============================================
+
+_NA = {"", "na", "n/a", "null", "none", "nan", "-"}
+
+_DATE_FORMATS = (
+    "%d-%m-%Y %H:%M:%S",   # 13-07-2026 00:23:00
+    "%d-%b-%Y %H:%M:%S",   # 14-Jul-2026 05:58:50
+    "%d/%m/%Y %H:%M:%S",   # 13/07/2026 00:25:17  (GPS pings)
+    "%d-%m-%Y %H:%M",
+    "%d-%b-%Y %H:%M",
+    "%d/%m/%Y %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+    "%d-%m-%Y",
+    "%d-%b-%Y",
+    "%d/%m/%Y",
+    "%Y-%m-%d",
+)
+
+
+def clean(val):
+    """None-out NA-ish values; strip strings."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        return None if s.lower() in _NA else s
+    return val
+
+
+def parse_dt(val):
+    v = clean(val)
+    if v is None or not isinstance(v, str):
+        return v if isinstance(v, datetime) else None
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(v, fmt)
+        except ValueError:
+            continue
+    logger.warning("Unparseable datetime: %r", val)
+    return None
+
+
+def parse_int(val):
+    v = clean(val)
+    if v is None:
+        return None
+    try:
+        return int(float(v))
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_float(val):
+    v = clean(val)
+    if v is None:
+        return None
+    try:
+        return float(str(v).replace(",", "").replace("%", "").strip())
+    except (ValueError, TypeError):
+        return None
+
+
+_DUR_RE = re.compile(
+    r"(?:(\d+)\s*Days?\s*)?(\d{1,3}):(\d{2})(?::(\d{2}))?", re.IGNORECASE
+)
+
+
+def parse_duration_min(val):
+    """'1 Days 05:36' -> 1776 ; '14:29' -> 869 ; None-safe."""
+    v = clean(val)
+    if v is None:
+        return None
+    m = _DUR_RE.search(str(v))
+    if not m:
+        return None
+    days = int(m.group(1) or 0)
+    hours, minutes = int(m.group(2)), int(m.group(3))
+    return days * 1440 + hours * 60 + minutes
+
+
+def parse_delivery_delta_min(val):
+    """'Before By 1 Days 18:24' -> -2544 ; 'Delayed By 02:10' -> +130."""
+    v = clean(val)
+    if v is None:
+        return None
+    minutes = parse_duration_min(v)
+    if minutes is None:
+        return None
+    low = str(v).lower()
+    if "before" in low or "early" in low:
+        return -minutes
+    return minutes
+
+
+_STATUS_SPEED_RE = re.compile(r"moving\s+(\d+)", re.IGNORECASE)
+
+
+def parse_status(status):
+    """'Moving 51 km/h' -> (1, 51) ; 'Stopped' -> (0, None)."""
+    s = clean(status)
+    if s is None:
+        return 0, None
+    m = _STATUS_SPEED_RE.search(s)
+    if m:
+        return 1, int(m.group(1))
+    return (1, None) if s.lower().startswith("moving") else (0, None)
+
+
+# ============================================
+# FILE PARSER (dynamic)
+# ============================================
+
+def _decode_json_at(text: str, idx: int):
+    return json.JSONDecoder().raw_decode(text, idx)
+
+
+def parse_tta_text(raw: str) -> list[dict]:
+    """
+    Parse a TTA export into [{"vehicle", "trip", "gps"}].
+    Handles both the sectioned text format and pure JSON payloads.
+    """
+    raw = raw.lstrip("﻿")
+    stripped = raw.strip()
+
+    # --- Pure JSON payloads (the whole file is a single JSON value) ---
+    # Only take this path when the entire file parses as JSON. Exports that
+    # start with a bare trip object but then carry a "TRIP-GPS:" section (and
+    # therefore trailing non-JSON data) fall through to the sectioned scanner.
+    if stripped.startswith(("{", "[")):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = None
+        if data is not None:
+            records = data if isinstance(data, list) else [data]
+            blocks = []
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                trip = rec.get("trip") or rec.get("tta") or rec.get("trip_tta_data") or rec
+                gps = rec.get("gps") or rec.get("trip_gps_data") or rec.get("gps_data") or []
+                if trip.get("trip_no") is None and trip.get("i_trip_no") is None:
+                    continue
+                blocks.append({
+                    "vehicle": clean(rec.get("vehicle") or trip.get("vehicle_no")),
+                    "trip": trip,
+                    "gps": gps if isinstance(gps, list) else [],
+                })
+            return blocks
+
+    # --- Sectioned / mixed text format ---
+    # Rather than depend on section headers (which vary: "Trip TTA Data:",
+    # "TRIP:", or sometimes absent entirely before a leading object), scan the
+    # raw text for JSON containers directly. A `{` starts a trip record; an `[`
+    # appearing before the next trip record is that trip's GPS array. Any
+    # "Vehicle : <id>" seen before a trip object is attached to it.
+    blocks = []
+    vehicle_re = re.compile(r"Vehicle\s*:\s*(\S+)", re.IGNORECASE)
+
+    pos, n = 0, len(raw)
+    while pos < n:
+        obj_start = raw.find("{", pos)
+        if obj_start == -1:
+            break
+
+        vm_all = vehicle_re.findall(raw, pos, obj_start)
+        vehicle = vm_all[-1] if vm_all else None
+
+        trip, trip_end = _decode_json_at(raw, obj_start)
+        if not isinstance(trip, dict):
+            pos = trip_end
+            continue
+
+        # A GPS array belongs to this trip only if it appears before the next
+        # trip object. (The `[` of the array precedes the `{` of its own pings.)
+        gps = []
+        next_obj = raw.find("{", trip_end)
+        next_arr = raw.find("[", trip_end)
+        if next_arr != -1 and (next_obj == -1 or next_arr < next_obj):
+            decoded, gps_end = _decode_json_at(raw, next_arr)
+            if isinstance(decoded, list):
+                gps = decoded
+                trip_end = gps_end
+
+        blocks.append({
+            "vehicle": vehicle or clean(trip.get("vehicle_no")),
+            "trip": trip,
+            "gps": gps,
+        })
+        pos = trip_end
+
+    if not blocks:
+        raise ValueError("No 'Trip TTA Data' blocks or JSON records found in file")
+    return blocks
+
+
+# ============================================
+# TTA RECORD -> tta_trips COLUMN MAP
+# ============================================
+
+def map_trip_row(t: dict) -> dict:
+    """Map a raw TTA record onto tta_trips columns (raw feed names supported too)."""
+    def g(*keys):
+        for k in keys:
+            if k in t and clean(t[k]) is not None:
+                return t[k]
+        return None
+
+    return {
+        "i_trip_no": parse_int(g("trip_no", "i_trip_no")),
+        "i_cnr_id": parse_int(g("cnr_id", "i_cnr_id")),
+        "s_cnr_name": clean(g("consignor", "s_cnr_name")),
+        "s_asset_id": clean(g("vehicle_no", "s_asset_id")),
+        "s_device_id": clean(g("device_id", "s_device_id")),
+        "s_asset_type": clean(g("asset_type", "s_asset_type")),
+        "c_trip_type": clean(g("c_trip_type")),
+        "s_trip_type_desc": clean(g("trip_type", "s_trip_type_desc")),
+        "i_org_node_no": parse_int(g("i_org_node_no")),
+        "s_org_node_name": clean(g("origin", "s_org_node_name")),
+        "i_dest_node_no": parse_int(g("i_dest_node_no")),
+        "s_dest_node_name": clean(g("destination", "s_dest_node_name")),
+        "s_final_dest": clean(g("final_desc", "s_final_dest")),
+        "dt_booking": parse_dt(g("booking_date", "dt_booking")),
+        "dt_trip_start": parse_dt(g("dept_date", "dt_trip_start")),
+        "dt_trip_eta": parse_dt(g("eta", "dt_trip_eta")),
+        "dt_trip_ata": parse_dt(g("ata", "dt_trip_ata")),
+        "dt_trip_end": parse_dt(g("trip_closing_dt", "dt_trip_end")),
+        "i_trans_id": clean(g("trans_code", "i_trans_id")),
+        "s_trans_name": clean(g("transporter", "s_trans_name")),
+        "s_cne_name": clean(g("consignee", "s_cne_name")),
+        "c_trip_status": clean(g("trip_status", "c_trip_status")),
+        "s_close_reason": clean(g("trip_closed_reason", "s_close_reason")),
+        "s_invoice": clean(g("invoice_no", "s_invoice")),
+        "s_card_id": clean(g("card_no", "s_card_id")),
+        "s_shipment_id": clean(g("lr_no", "s_shipment_id")),
+        "s_event_code": clean(g("event_code", "s_event_code")),
+        "s_gate_entry_no": clean(g("gate_entry_no", "s_gate_entry_no")),
+        "s_driver_name": clean(g("driver_name", "s_driver_name")),
+        "s_driver_mobile_no": clean(g("driver_no", "s_driver_mobile_no")),
+        "i_route_id": parse_int(g("route_id", "i_route_id")),
+        "s_created_by": clean(g("s_created_by")),
+        "s_modified_by": clean(g("s_modified_by")),
+    }
+
+
+def map_metrics_row(t: dict, trip_no: int) -> dict:
+    def g(*keys):
+        for k in keys:
+            if k in t and clean(t[k]) is not None:
+                return t[k]
+        return None
+
+    return {
+        "i_trip_no": trip_no,
+        "i_sl_no": parse_int(g("sl_no")),
+        "s_tag": clean(g("tag")),
+        "s_store_entry_no": clean(g("store_entry_no")),
+        "dt_ata_out": parse_dt(g("ata_out")),
+        "dt_delivery": parse_dt(g("delivery_date")),
+        "s_delivery_status": clean(g("delivery_status")),
+        "s_delivery_dur": clean(g("delivery_dur")),
+        "i_delivery_delta_min": parse_delivery_delta_min(g("delivery_dur")),
+        "s_transit_time": clean(g("transit_time")),
+        "i_transit_time_min": parse_duration_min(g("transit_time")),
+        "s_detention": clean(g("detention")),
+        "i_detention_min": parse_duration_min(g("detention")),
+        "s_total_moving_time": clean(g("total_moving_time")),
+        "i_moving_time_min": parse_duration_min(g("total_moving_time")),
+        "s_total_stoppage_time": clean(g("total_stoppage_time")),
+        "i_stoppage_time_min": parse_duration_min(g("total_stoppage_time")),
+        "s_plant_vivo": clean(g("plant_vivo")),
+        "i_plant_vivo_min": parse_duration_min(g("plant_vivo")),
+        "d_distance_travelled_km": parse_float(g("distance_travelled")),
+        "i_speed_violation": parse_int(g("speed_voilation", "speed_violation")),
+        "d_uptime_pct": parse_float(g("up_time_per")),
+        "s_service_provider": clean(g("service_provider")),
+        "s_supplier_name": clean(g("supplier_name")),
+        "s_cne_contact_no": clean(g("consignee_contact_no")),
+        "i_cne_pin": parse_int(g("cne_pin")),
+        "d_inv_qty": parse_float(g("inv_qty")),
+        "s_material_desc": clean(g("material_desc")),
+        "s_asset_make": clean(g("asset_make")),
+        "s_asset_model": clean(g("asset_model")),
+        "s_close_remarks": clean(g("close_remarks")),
+        "s_fo_no": clean(g("fo_no")),
+        "i_trip_seq": parse_int(g("trip_seq")),
+        "s_tta_ex_nd": clean(g("tta_ex_nd")),
+        "s_det_ex_nd": clean(g("det_ex_nd")),
+        "raw_json": json.dumps(t, ensure_ascii=False, default=str),
+    }
+
+
+def map_gps_row(p: dict, trip_no: int) -> dict | None:
+    lat = parse_float(p.get("r_lat"))
+    lng = parse_float(p.get("r_long"))
+    ts = parse_dt(p.get("r_message_dt"))
+    if lat is None or lng is None or ts is None:
+        return None
+    is_moving, status_speed = parse_status(p.get("r_status"))
+    return {
+        "i_trip_no": trip_no,
+        "s_asset_id": clean(p.get("r_asset_id")),
+        "s_device_id": clean(p.get("r_device_id")),
+        "i_entity_id": parse_int(p.get("r_entity_id")),
+        "s_entity_name": clean(p.get("r_entity_name")),
+        "dt_message": ts,
+        "d_lat": lat,
+        "d_long": lng,
+        "i_speed": parse_int(p.get("r_speed")) or 0,
+        "s_wpnt1": clean(p.get("r_wpnt1")),
+        "i_wpnt1_mt": parse_int(p.get("r_wpnt1_mt")),
+        "s_wpnt1_st_abbr": clean(p.get("r_wpnt1_st_abbr")),
+        "s_wpnt2": clean(p.get("r_wpnt2")),
+        "i_wpnt2_mt": parse_int(p.get("r_wpnt2_mt")),
+        "s_wpnt2_st_abbr": clean(p.get("r_wpnt2_st_abbr")),
+        "s_uom": clean(p.get("r_uom")),
+        "i_dist": parse_int(p.get("r_dist")) or 0,
+        "i_cdist": parse_int(p.get("r_cdist")) or 0,
+        "s_status": clean(p.get("r_status")),
+        "is_moving": is_moving,
+        "i_status_speed_kmph": status_speed,
+    }
+
+
+# ============================================
+# LEGACY TABLE SYNC
+# (a TTA trip is treated exactly like the Excel/CSV path:
+#  dimension upserts + computed analytics into `trips`)
+# ============================================
+
+UNKNOWN_DRIVER = "Unknown"
+
+
+def _lookup_or_insert(cur, select_sql, select_params, insert_sql, insert_params):
+    cur.execute(select_sql, select_params)
+    row = cur.fetchone()
+    if row:
+        return row["id"]
+    cur.execute(insert_sql, insert_params)
+    return cur.lastrowid
+
+
+def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> None:
+    """Mirror one TTA trip into drivers/vehicles/locations/customers/trips."""
+    # --- Dimensions ---
+    driver_name = trip_row["s_driver_name"] or UNKNOWN_DRIVER
+    mobile = trip_row["s_driver_mobile_no"]
+    if mobile is None:
+        driver_id = _lookup_or_insert(
+            cur,
+            "SELECT id FROM drivers WHERE name=%s AND mobile1 IS NULL", (driver_name,),
+            "INSERT INTO drivers (name, mobile1) VALUES (%s, %s)", (driver_name, None),
+        )
+    else:
+        driver_id = _lookup_or_insert(
+            cur,
+            "SELECT id FROM drivers WHERE name=%s AND mobile1=%s", (driver_name, mobile),
+            "INSERT INTO drivers (name, mobile1) VALUES (%s, %s)", (driver_name, mobile),
+        )
+
+    vehicle_id = None
+    if trip_row["s_asset_id"]:
+        vehicle_id = _lookup_or_insert(
+            cur,
+            "SELECT id FROM vehicles WHERE asset_id=%s", (trip_row["s_asset_id"],),
+            "INSERT INTO vehicles (asset_id, asset_type) VALUES (%s, %s)",
+            (trip_row["s_asset_id"], trip_row["s_asset_type"]),
+        )
+
+    def _location_id(name):
+        if not name:
+            return None
+        return _lookup_or_insert(
+            cur,
+            "SELECT id FROM locations WHERE name=%s", (name,),
+            "INSERT INTO locations (name) VALUES (%s)", (name,),
+        )
+
+    origin_id = _location_id(trip_row["s_org_node_name"])
+    dest_id = _location_id(trip_row["s_dest_node_name"])
+
+    customer_id = None
+    if trip_row["s_cne_name"]:
+        customer_id = _lookup_or_insert(
+            cur,
+            "SELECT id FROM customers WHERE cust_login_id=%s", (trip_row["s_cne_name"],),
+            "INSERT INTO customers (cne_name, cust_login_id) VALUES (%s, %s)",
+            (trip_row["s_cne_name"], trip_row["s_cne_name"]),
+        )
+
+    # --- Computed analytics (same rules as the CSV migration) ---
+    trip_start = trip_row["dt_trip_start"]
+    trip_eta = trip_row["dt_trip_eta"]
+    ata_in = trip_row["dt_trip_ata"]
+    trip_end = ata_in if ata_in is not None else trip_row["dt_trip_end"]
+    eta_data_status = "available" if ata_in is not None else "eta_data_unavailable"
+
+    trip_km = metrics_row.get("d_distance_travelled_km")
+
+    duration = avg_speed = eta_met = eta_delay = None
+    if trip_end and trip_start:
+        delta = (trip_end - trip_start).total_seconds() / 60
+        if delta >= 0:
+            duration = round(delta, 2)
+            if trip_km and trip_km > 0 and duration > 0:
+                avg_speed = round(trip_km / (duration / 60), 2)
+    if trip_end and trip_eta:
+        eta_met = 1 if trip_end <= trip_eta else 0
+        eta_delay = round(max(0.0, (trip_end - trip_eta).total_seconds() / 60), 2)
+
+    row = {
+        "dispatch_entry_no": str(trip_row["i_trip_no"]),
+        "driver_id": driver_id,
+        "vehicle_id": vehicle_id,
+        "origin_id": origin_id,
+        "destination_id": dest_id,
+        "customer_id": customer_id,
+        "trip_start": trip_start,
+        "trip_end": trip_end,
+        "trip_eta": trip_eta,
+        "ata_in": ata_in,
+        "ata_out": metrics_row.get("dt_ata_out"),
+        "trip_km": trip_km,
+        "total_dist": trip_km,
+        "trip_duration_minutes": duration,
+        "eta_met": eta_met,
+        "eta_delay_minutes": eta_delay,
+        "avg_speed_kmph": avg_speed,
+        "eta_data_status": eta_data_status,
+        "trip_status": trip_row["c_trip_status"],
+        "trip_close_remark": trip_row["s_close_reason"],
+        "material_desc": metrics_row.get("s_material_desc"),
+        "invoice_no": trip_row["s_invoice"],
+        "ref_no": trip_row["s_shipment_id"],
+        "trip_seq": metrics_row.get("i_trip_seq"),
+        "device_id": trip_row["s_device_id"],
+        "cnr_id": trip_row["i_cnr_id"],
+        "created_by": trip_row["s_created_by"],
+    }
+    _upsert(cur, "trips", row, key="dispatch_entry_no")
+
+
+# ============================================
+# DB WRITERS
+# ============================================
+
+def run_tta_schema(conn) -> dict:
+    """Apply migrations/schema_tta.sql (idempotent)."""
+    sql_path = PROJECT_ROOT / "migrations" / "schema_tta.sql"
+    sql = sql_path.read_text(encoding="utf-8")
+    sql = "\n".join(ln for ln in sql.splitlines() if not ln.strip().startswith("--"))
+    statements = [s.strip() for s in sql.split(";") if s.strip()]
+    created = 0
+    with conn.cursor() as cur:
+        for stmt in statements:
+            cur.execute(stmt)
+            created += 1
+    conn.commit()
+    return {"status": "ok", "statements_executed": created}
+
+
+def _upsert(cur, table: str, row: dict, key: str):
+    cols = list(row.keys())
+    placeholders = ", ".join(["%s"] * len(cols))
+    updates = ", ".join(f"{c}=VALUES({c})" for c in cols if c != key)
+    sql = (
+        f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders}) "
+        f"ON DUPLICATE KEY UPDATE {updates}"
+    )
+    cur.execute(sql, [row[c] for c in cols])
+
+
+def ingest_blocks(conn, blocks: list[dict]) -> dict:
+    """Insert parsed blocks into consignors / tta_trips / tta_trip_metrics / tta_trip_gps."""
+    total_gps = sum(len(b["gps"]) for b in blocks)
+    _update(running=True, phase="ingesting", total_rows=total_gps or len(blocks),
+            processed_rows=0, inserted=0, skipped=0, percent=0,
+            started_at=datetime.now(), error=None, trips=0, gps_points=0)
+
+    summary = {"trips_upserted": 0, "consignors_upserted": 0,
+               "gps_inserted": 0, "gps_skipped": 0,
+               "legacy_trips_synced": 0, "errors": []}
+    try:
+        with conn.cursor() as cur:
+            for block in blocks:
+                trip_row = map_trip_row(block["trip"])
+                trip_no = trip_row["i_trip_no"]
+                if trip_no is None:
+                    summary["errors"].append("Block skipped: no trip_no")
+                    continue
+
+                # 1. Consignor (FK target) — both id and name, as required
+                if trip_row["i_cnr_id"] is not None:
+                    _upsert(cur, "consignors",
+                            {"i_cnr_id": trip_row["i_cnr_id"],
+                             "s_cnr_name": trip_row["s_cnr_name"] or f"CNR-{trip_row['i_cnr_id']}"},
+                            key="i_cnr_id")
+                    summary["consignors_upserted"] += 1
+
+                # 2. Trip
+                _upsert(cur, "tta_trips", trip_row, key="i_trip_no")
+                summary["trips_upserted"] += 1
+
+                # 3. Metrics (everything else + raw json)
+                metrics_row = map_metrics_row(block["trip"], trip_no)
+                _upsert(cur, "tta_trip_metrics", metrics_row, key="i_trip_no")
+
+                # 4. Legacy sync — the trip shows up in Trips/Routes/Drivers
+                #    exactly like the Excel/CSV migration path
+                try:
+                    _sync_legacy_trip(cur, trip_row, metrics_row)
+                    summary["legacy_trips_synced"] += 1
+                except Exception as e:
+                    summary["errors"].append(f"Legacy sync failed for trip {trip_no}: {e}")
+                    logger.exception("Legacy sync failed for trip %s", trip_no)
+
+                # 5. GPS pings — batched INSERT IGNORE (re-upload safe)
+                gps_rows = [r for r in (map_gps_row(p, trip_no) for p in block["gps"]) if r]
+                if gps_rows:
+                    cols = list(gps_rows[0].keys())
+                    sql = (
+                        f"INSERT IGNORE INTO tta_trip_gps ({', '.join(cols)}) "
+                        f"VALUES ({', '.join(['%s'] * len(cols))})"
+                    )
+                    for i in range(0, len(gps_rows), GPS_BATCH_SIZE):
+                        batch = gps_rows[i:i + GPS_BATCH_SIZE]
+                        inserted = cur.executemany(sql, [[r[c] for c in cols] for r in batch])
+                        summary["gps_inserted"] += inserted or 0
+                        summary["gps_skipped"] += len(batch) - (inserted or 0)
+                        _update(processed_rows=_progress["processed_rows"] + len(batch),
+                                inserted=summary["gps_inserted"],
+                                skipped=summary["gps_skipped"],
+                                trips=summary["trips_upserted"],
+                                gps_points=summary["gps_inserted"])
+                conn.commit()
+
+        # 6. Waypoint registry: auto-discover new waypoints + accumulate patterns
+        if summary["gps_inserted"] > 0 or summary["trips_upserted"] > 0:
+            _update(phase="refreshing_waypoints")
+            try:
+                from backend.app.services.tta_waypoints import refresh_waypoints
+                summary["waypoints"] = refresh_waypoints(conn)
+            except Exception as e:
+                summary["errors"].append(f"Waypoint refresh failed: {e}")
+                logger.exception("Waypoint refresh failed")
+
+        # 7. Refresh summary tables so Dashboard/Routes/Drivers reflect the data
+        if summary["legacy_trips_synced"] > 0:
+            _update(phase="refreshing_summaries")
+            try:
+                from backend.app.services.data_migration import refresh_all_summaries
+                summary["summaries"] = refresh_all_summaries(conn)
+            except Exception as e:
+                summary["errors"].append(f"Summary refresh failed: {e}")
+                logger.exception("Summary refresh failed")
+
+        _update(running=False, phase="done", percent=100,
+                trips=summary["trips_upserted"], gps_points=summary["gps_inserted"])
+        return {"status": "ok", **summary}
+    except Exception as e:
+        conn.rollback()
+        _update(running=False, phase="error", error=str(e))
+        logger.exception("TTA ingestion failed")
+        raise
+
+
+def ingest_tta_file(conn, file_path: str) -> dict:
+    """Parse + ingest one TTA export file."""
+    _update(running=True, phase="parsing", error=None)
+    raw = Path(file_path).read_text(encoding="utf-8-sig", errors="replace")
+    blocks = parse_tta_text(raw)
+    result = ingest_blocks(conn, blocks)
+    result["file"] = str(file_path)
+    result["blocks_found"] = len(blocks)
+    return result
+
+
+# ============================================
+# CLI
+# ============================================
+
+if __name__ == "__main__":
+    import sys
+    logging.basicConfig(level=logging.INFO)
+    if len(sys.argv) < 2:
+        print("Usage: python -m backend.app.services.tta_ingestion <tta-file>")
+        sys.exit(1)
+    from config.database import db_session
+    with db_session() as conn:
+        run_tta_schema(conn)
+        print(json.dumps(ingest_tta_file(conn, sys.argv[1]), indent=2, default=str))

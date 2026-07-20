@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Query
 from typing import Optional
 from backend.app.core.database import get_db
+from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
 import math
 
 router = APIRouter(prefix="/routes", tags=["Routes"])
@@ -13,6 +14,7 @@ def list_routes(
     search: Optional[str] = None,
     sort_by: str = "trip_count",
     sort_order: str = "desc",
+    scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
     offset = (page - 1) * limit
@@ -22,11 +24,12 @@ def list_routes(
     if sort_order not in ("asc", "desc"):
         sort_order = "desc"
 
-    where = ""
-    params = []
+    cnr_clause, params = summary_clause(scope)
+    conditions = [cnr_clause]
     if search:
-        where = "WHERE route_name LIKE %s"
-        params = [f"%{search}%"]
+        conditions.append("route_name LIKE %s")
+        params = params + [f"%{search}%"]
+    where = "WHERE " + " AND ".join(conditions)
 
     with conn.cursor() as cur:
         cur.execute(f"SELECT COUNT(*) AS cnt FROM route_summary {where}", params)
@@ -55,12 +58,15 @@ def list_routes(
 
 
 @router.get("/detail")
-def get_route_detail(origin: str, destination: str, conn=Depends(get_db)):
+def get_route_detail(origin: str, destination: str, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    cnr_sum, cnr_sum_p = summary_clause(scope)
+    tclause, tparams = base_clause(scope, "cnr_id", alias="t")
+    tfilter = f" AND {tclause}" if tclause else ""
     with conn.cursor() as cur:
-        # Route summary
+        # Route summary (rollup or per-consignor slice)
         cur.execute(
-            "SELECT * FROM route_summary WHERE origin = %s AND destination = %s",
-            (origin, destination),
+            f"SELECT * FROM route_summary WHERE origin = %s AND destination = %s AND {cnr_sum}",
+            [origin, destination] + cnr_sum_p,
         )
         summary = cur.fetchone()
 
@@ -78,7 +84,7 @@ def get_route_detail(origin: str, destination: str, conn=Depends(get_db)):
 
         # Top drivers on this route
         cur.execute(
-            """
+            f"""
             SELECT d.id AS driver_id, d.name AS driver_name, COUNT(*) AS trip_count,
                    ROUND(AVG(t.trip_duration_minutes), 2) AS avg_duration,
                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_rate
@@ -86,18 +92,18 @@ def get_route_detail(origin: str, destination: str, conn=Depends(get_db)):
             JOIN drivers d ON t.driver_id = d.id
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
-            WHERE lo.name = %s AND ld.name = %s
+            WHERE lo.name = %s AND ld.name = %s{tfilter}
             GROUP BY d.id, d.name
             ORDER BY trip_count DESC
             LIMIT 10
             """,
-            (origin, destination),
+            [origin, destination] + tparams,
         )
         top_drivers = cur.fetchall()
 
         # Recent trips on this route
         cur.execute(
-            """
+            f"""
             SELECT t.id, t.dispatch_entry_no, d.name AS driver_name, v.asset_id,
                    t.trip_start,
                    t.ata_in AS trip_end,
@@ -108,11 +114,11 @@ def get_route_detail(origin: str, destination: str, conn=Depends(get_db)):
             LEFT JOIN vehicles v ON t.vehicle_id = v.id
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
-            WHERE lo.name = %s AND ld.name = %s
+            WHERE lo.name = %s AND ld.name = %s{tfilter}
             ORDER BY t.trip_start DESC
             LIMIT 20
             """,
-            (origin, destination),
+            [origin, destination] + tparams,
         )
         recent_trips = cur.fetchall()
 

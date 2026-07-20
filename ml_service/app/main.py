@@ -10,13 +10,14 @@ Run with:
 import time
 import logging
 
-from fastapi import FastAPI, HTTPException, Query, Request, BackgroundTasks
+from fastapi import FastAPI, HTTPException, Query, Request, BackgroundTasks, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 
 from config.logging_config import setup_logging
+from config.api_keys import authenticate
 
 setup_logging(service_name="ml-service")
 logger = logging.getLogger(__name__)
@@ -46,11 +47,19 @@ from ml_service.app.serving.model_server import (
 )
 
 app = FastAPI(
-    title="Smart-Truck ML Service",
-    description="Machine Learning model serving for fleet analytics. "
-                "Provides predictions from 9 trained ML models.",
-    version="3.0.0",
+    title="Smart-Truck ML Subscription API",
+    description=(
+        "Machine Learning model serving for fleet analytics. "
+        "Provides predictions from 10 trained ML models.\n\n"
+        "**Authentication:** send your subscription key in the `X-API-Key` header. "
+        "Access to each model is gated by your tier (basic / pro / enterprise). "
+        "See SUBSCRIPTION_GUIDE.md and API_REFERENCE.md for details."
+    ),
+    version="3.1.0",
     docs_url="/docs",
+    # Global auth dependency. `authenticate` lets public paths (health, docs, /ml landing)
+    # through, validates the X-API-Key for everything else, and enforces tier access.
+    dependencies=[Depends(authenticate)],
 )
 
 app.add_middleware(
@@ -73,9 +82,11 @@ async def log_requests(request: Request, call_next):
         logger.exception("!!! %s %s  UNHANDLED EXCEPTION", request.method, request.url.path)
         raise
     elapsed_ms = (time.perf_counter() - start) * 1000
+    client = getattr(request.state, "api_client", None)
+    client_label = f"{client.name}/{client.tier}" if client else "-"
     logger.info(
-        "<<< %s %s  %s  %.0fms",
-        request.method, request.url.path, response.status_code, elapsed_ms,
+        "<<< %s %s  %s  %.0fms  client=%s",
+        request.method, request.url.path, response.status_code, elapsed_ms, client_label,
     )
     return response
 
@@ -132,7 +143,13 @@ def health_check():
 @app.get("/ml")
 def ml_root():
     return {
-        "message": "Smart-Truck ML Service v3",
+        "message": "Smart-Truck ML Subscription API v3.1",
+        "authentication": "Send your subscription key in the X-API-Key header.",
+        "tiers": {
+            "basic":      "ETA, driver scores, demand/trip forecasts",
+            "pro":        "basic + SLA, anomalies, fatigue, route optimizer, recommender, hubs",
+            "enterprise": "pro + client forecaster + model training/cache management",
+        },
         "models": {
             "eta_predictor": "POST /ml/predict/eta - Predict trip ETA",
             "sla_predictor": "POST /ml/predict/sla - Will delivery be on time? (probability + risk)",

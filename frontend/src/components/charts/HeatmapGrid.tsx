@@ -1,3 +1,5 @@
+import { Fragment } from 'react';
+
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 interface DataPoint { hour_of_day: number; day_of_week: number; [key: string]: any; }
@@ -30,8 +32,8 @@ export default function HeatmapGrid({ data, valueKey, label }: Props) {
             <div key={h} className="text-center text-xs text-gray-500 pb-1">{h}</div>
           ))}
           {DAYS.map((day, dow) => (
-            <>
-              <div key={`label-${dow}`} className="text-xs text-gray-400 flex items-center pr-2">{day}</div>
+            <Fragment key={day}>
+              <div className="text-xs text-gray-400 flex items-center pr-2">{day}</div>
               {Array.from({ length: 24 }, (_, h) => {
                 const val = getCell(dow + 1, h);
                 return (
@@ -41,7 +43,7 @@ export default function HeatmapGrid({ data, valueKey, label }: Props) {
                   </div>
                 );
               })}
-            </>
+            </Fragment>
           ))}
         </div>
       </div>

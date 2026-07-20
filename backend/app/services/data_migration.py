@@ -671,88 +671,89 @@ def migrate_waypoint_excel(conn, excel_path: str) -> dict:
 def refresh_all_summaries(conn) -> dict:
     """Refresh all summary tables from trips data.
     IMPORTANT: Only uses trips with eta_data_status = 'available' for analytics.
+
+    Each summary table is written twice: a cnr_id = 0 "all consignors" rollup
+    (backward-compatible, what unscoped requests read) and one row per consignor
+    (cnr_id = trips.cnr_id) so consignor-scoped requests filter cheaply.
     """
     results = {}
 
-    # Driver summary - only trips with actual arrival data
-    with conn.cursor() as cur:
-        cur.execute("DELETE FROM driver_summary")
-        cur.execute("""
-            INSERT INTO driver_summary
-            (driver_id, driver_name, driver_mobile, total_trips, eta_met_count,
-             eta_success_rate, avg_duration_min, max_duration_min, min_duration_min,
-             avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min)
-            SELECT d.id, d.name, d.mobile1, COUNT(*),
-                   SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END),
-                   ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
-                   ROUND(AVG(t.trip_duration_minutes), 2), ROUND(MAX(t.trip_duration_minutes), 2),
-                   ROUND(MIN(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2),
-                   COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km), 2),
-                   ROUND(AVG(t.trip_km), 2), ROUND(AVG(t.eta_delay_minutes), 2)
-            FROM trips t JOIN drivers d ON t.driver_id = d.id
-            WHERE t.eta_data_status = 'available'
-              AND t.trip_duration_minutes IS NOT NULL
-              AND t.trip_duration_minutes > 0
-            GROUP BY d.id, d.name, d.mobile1
-        """)
-        results["driver_summary"] = cur.rowcount
-    conn.commit()
+    # Each entry: (table, insert_cols, select_exprs, from_join, base_where, group_dims)
+    # {cnr} in select_exprs is the consignor expression; group dims get cnr appended
+    # on the per-consignor pass.
+    BASE_WHERE = ("t.eta_data_status = 'available' "
+                  "AND t.trip_duration_minutes IS NOT NULL AND t.trip_duration_minutes > 0")
+    SUMMARIES = [
+        (
+            "driver_summary",
+            "driver_id, driver_name, driver_mobile, total_trips, eta_met_count, "
+            "eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
+            "avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min, cnr_id",
+            "d.id, d.name, d.mobile1, COUNT(*), "
+            "SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END), "
+            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2), "
+            "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(MAX(t.trip_duration_minutes), 2), "
+            "ROUND(MIN(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
+            "COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km), 2), "
+            "ROUND(AVG(t.trip_km), 2), ROUND(AVG(t.eta_delay_minutes), 2)",
+            "FROM trips t JOIN drivers d ON t.driver_id = d.id",
+            BASE_WHERE,
+            "d.id, d.name, d.mobile1",
+        ),
+        (
+            "route_summary",
+            "origin, destination, route_name, trip_count, "
+            "avg_duration_min, avg_speed_kmph, eta_success_rate, avg_distance_km, cnr_id",
+            "lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(*), "
+            "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
+            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2), "
+            "ROUND(AVG(t.trip_km), 2)",
+            "FROM trips t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id",
+            BASE_WHERE,
+            "lo.name, ld.name",
+        ),
+        (
+            "vehicle_summary",
+            "vehicle_id, asset_id, asset_type, total_trips, drivers_used, "
+            "avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate, cnr_id",
+            "v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id), "
+            "ROUND(AVG(t.avg_speed_kmph), 2), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.trip_km), 2), "
+            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2)",
+            "FROM trips t JOIN vehicles v ON t.vehicle_id = v.id",
+            BASE_WHERE,
+            "v.id, v.asset_id, v.asset_type",
+        ),
+        (
+            "daily_fleet_stats",
+            "stat_date, total_trips, total_distance_km, avg_speed, "
+            "eta_success_rate, active_drivers, active_vehicles, cnr_id",
+            "DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
+            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2), "
+            "COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)",
+            "FROM trips t",
+            "t.trip_start IS NOT NULL AND t.eta_data_status = 'available' "
+            "AND t.trip_duration_minutes IS NOT NULL",
+            "DATE(t.trip_start)",
+        ),
+    ]
 
-    # Route summary - with avg_speed
-    with conn.cursor() as cur:
-        cur.execute("DELETE FROM route_summary")
-        cur.execute("""
-            INSERT INTO route_summary (origin, destination, route_name, trip_count,
-                                       avg_duration_min, avg_speed_kmph, eta_success_rate, avg_distance_km)
-            SELECT lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(*),
-                   ROUND(AVG(t.trip_duration_minutes), 2),
-                   ROUND(AVG(t.avg_speed_kmph), 2),
-                   ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
-                   ROUND(AVG(t.trip_km), 2)
-            FROM trips t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id
-            WHERE t.eta_data_status = 'available'
-              AND t.trip_duration_minutes IS NOT NULL
-              AND t.trip_duration_minutes > 0
-            GROUP BY lo.name, ld.name ORDER BY COUNT(*) DESC
-        """)
-        results["route_summary"] = cur.rowcount
-    conn.commit()
-
-    # Vehicle summary
-    with conn.cursor() as cur:
-        cur.execute("DELETE FROM vehicle_summary")
-        cur.execute("""
-            INSERT INTO vehicle_summary (vehicle_id, asset_id, asset_type, total_trips, drivers_used,
-                                         avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate)
-            SELECT v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id),
-                   ROUND(AVG(t.avg_speed_kmph), 2), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.trip_km), 2),
-                   ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2)
-            FROM trips t JOIN vehicles v ON t.vehicle_id = v.id
-            WHERE t.eta_data_status = 'available'
-              AND t.trip_duration_minutes IS NOT NULL
-              AND t.trip_duration_minutes > 0
-            GROUP BY v.id, v.asset_id, v.asset_type
-        """)
-        results["vehicle_summary"] = cur.rowcount
-    conn.commit()
-
-    # Daily fleet stats
-    with conn.cursor() as cur:
-        cur.execute("DELETE FROM daily_fleet_stats")
-        cur.execute("""
-            INSERT INTO daily_fleet_stats (stat_date, total_trips, total_distance_km, avg_speed,
-                                           eta_success_rate, active_drivers, active_vehicles)
-            SELECT DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.avg_speed_kmph), 2),
-                   ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
-                   COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)
-            FROM trips t
-            WHERE t.trip_start IS NOT NULL
-              AND t.eta_data_status = 'available'
-              AND t.trip_duration_minutes IS NOT NULL
-            GROUP BY DATE(t.trip_start)
-        """)
-        results["daily_fleet_stats"] = cur.rowcount
-    conn.commit()
+    for table, cols, exprs, from_join, base_where, dims in SUMMARIES:
+        with conn.cursor() as cur:
+            cur.execute(f"DELETE FROM {table}")
+            # Rollup row (all consignors)
+            cur.execute(
+                f"INSERT INTO {table} ({cols}) "
+                f"SELECT {exprs}, 0 {from_join} WHERE {base_where} GROUP BY {dims}"
+            )
+            rolled = cur.rowcount
+            # Per-consignor rows
+            cur.execute(
+                f"INSERT INTO {table} ({cols}) "
+                f"SELECT {exprs}, t.cnr_id {from_join} "
+                f"WHERE {base_where} AND t.cnr_id IS NOT NULL GROUP BY {dims}, t.cnr_id"
+            )
+            results[table] = rolled + cur.rowcount
+        conn.commit()
 
     # Route time patterns
     with conn.cursor() as cur:

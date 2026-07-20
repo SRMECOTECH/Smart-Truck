@@ -4,6 +4,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 from backend.app.core.database import get_db
+from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
 from backend.app.schemas.driver import DriverSummaryOut
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,7 @@ def list_drivers(
     search: Optional[str] = None,
     sort_by: str = "total_trips",
     sort_order: str = "desc",
+    scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
     offset = (page - 1) * limit
@@ -77,11 +79,12 @@ def list_drivers(
     if sort_order not in ("asc", "desc"):
         sort_order = "desc"
 
-    where = ""
-    params = []
+    cnr_clause, params = summary_clause(scope)
+    conditions = [cnr_clause]
     if search:
-        where = "WHERE driver_name LIKE %s OR driver_mobile LIKE %s"
-        params = [f"%{search}%", f"%{search}%"]
+        conditions.append("(driver_name LIKE %s OR driver_mobile LIKE %s)")
+        params = params + [f"%{search}%", f"%{search}%"]
+    where = "WHERE " + " AND ".join(conditions)
 
     with conn.cursor() as cur:
         cur.execute(f"SELECT COUNT(*) AS cnt FROM driver_summary {where}", params)
@@ -115,12 +118,15 @@ def list_drivers(
 
 
 @router.get("/{driver_id}")
-def get_driver_detail(driver_id: int, conn=Depends(get_db)):
+def get_driver_detail(driver_id: int, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    cnr_sum, cnr_sum_p = summary_clause(scope)
+    tclause, tparams = base_clause(scope, "cnr_id", alias="t")
+    tfilter = f" AND {tclause}" if tclause else ""
     with conn.cursor() as cur:
-        # Driver summary
+        # Driver summary (one row: the rollup, or the per-consignor slice)
         cur.execute(
-            "SELECT * FROM driver_summary WHERE driver_id = %s",
-            (driver_id,),
+            f"SELECT * FROM driver_summary WHERE driver_id = %s AND {cnr_sum}",
+            [driver_id] + cnr_sum_p,
         )
         summary = cur.fetchone()
         if not summary:
@@ -132,7 +138,7 @@ def get_driver_detail(driver_id: int, conn=Depends(get_db)):
 
         # Recent trips
         cur.execute(
-            """
+            f"""
             SELECT t.id, t.dispatch_entry_no, lo.name AS origin_name, ld.name AS destination_name,
                    t.trip_start,
                    t.ata_in AS trip_end,
@@ -144,41 +150,41 @@ def get_driver_detail(driver_id: int, conn=Depends(get_db)):
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN vehicles v ON t.vehicle_id = v.id
-            WHERE t.driver_id = %s
+            WHERE t.driver_id = %s{tfilter}
             ORDER BY t.trip_start DESC
             LIMIT 20
             """,
-            (driver_id,),
+            [driver_id] + tparams,
         )
         recent_trips = cur.fetchall()
 
         # Vehicles used
         cur.execute(
-            """
+            f"""
             SELECT DISTINCT v.id, v.asset_id, v.asset_type, COUNT(*) AS trip_count
             FROM trips t
             JOIN vehicles v ON t.vehicle_id = v.id
-            WHERE t.driver_id = %s
+            WHERE t.driver_id = %s{tfilter}
             GROUP BY v.id, v.asset_id, v.asset_type
             ORDER BY trip_count DESC
             """,
-            (driver_id,),
+            [driver_id] + tparams,
         )
         vehicles_used = cur.fetchall()
 
         # Frequent routes
         cur.execute(
-            """
+            f"""
             SELECT lo.name AS origin, ld.name AS destination, COUNT(*) AS trip_count
             FROM trips t
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
-            WHERE t.driver_id = %s
+            WHERE t.driver_id = %s{tfilter}
             GROUP BY lo.name, ld.name
             ORDER BY trip_count DESC
             LIMIT 10
             """,
-            (driver_id,),
+            [driver_id] + tparams,
         )
         frequent_routes = cur.fetchall()
 
@@ -199,19 +205,22 @@ def get_driver_trips(
     driver_id: int,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
+    scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
     offset = (page - 1) * limit
+    tclause, tparams = base_clause(scope, "cnr_id", alias="t")
+    tfilter = f" AND {tclause}" if tclause else ""
 
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT COUNT(*) AS cnt FROM trips WHERE driver_id = %s",
-            (driver_id,),
+            f"SELECT COUNT(*) AS cnt FROM trips t WHERE t.driver_id = %s{tfilter}",
+            [driver_id] + tparams,
         )
         total = cur.fetchone()["cnt"]
 
         cur.execute(
-            """
+            f"""
             SELECT t.id, t.dispatch_entry_no, lo.name AS origin_name, ld.name AS destination_name,
                    t.trip_start,
                    t.ata_in AS trip_end,
@@ -222,11 +231,11 @@ def get_driver_trips(
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN vehicles v ON t.vehicle_id = v.id
-            WHERE t.driver_id = %s
+            WHERE t.driver_id = %s{tfilter}
             ORDER BY t.trip_start DESC
             LIMIT %s OFFSET %s
             """,
-            (driver_id, limit, offset),
+            [driver_id] + tparams + [limit, offset],
         )
         rows = cur.fetchall()
 
@@ -249,11 +258,17 @@ def get_driver_trend(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     group_by: str = Query("month", regex="^(month|week|day)$"),
+    scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
     """Get driver performance trend. Supports date range filtering and grouping by month/week/day."""
     where_parts = ["driver_id = %s", "trip_start IS NOT NULL"]
     params: list = [driver_id]
+
+    cnr_clause, cnr_params = base_clause(scope, "cnr_id")
+    if cnr_clause:
+        where_parts.append(cnr_clause)
+        params.extend(cnr_params)
 
     if date_from:
         where_parts.append("trip_start >= %s")
@@ -297,91 +312,26 @@ def get_driver_trend(
 
 
 @router.get("/{driver_id}/driving-pattern")
-def get_driver_driving_pattern(driver_id: int, conn=Depends(get_db)):
-    """Get aggregated driving pattern from waypoint data for all vehicles this driver has used."""
-    with conn.cursor() as cur:
-        # Get hourly speed pattern (aggregated across all waypoints for this driver's vehicles)
-        cur.execute(
-            """
-            SELECT
-                HOUR(w.recorded_at) AS hour_of_day,
-                ROUND(AVG(w.speed_kmph), 2) AS avg_speed,
-                ROUND(MAX(w.speed_kmph), 2) AS max_speed,
-                ROUND(MIN(CASE WHEN w.speed_kmph > 0 THEN w.speed_kmph END), 2) AS min_speed,
-                COUNT(*) AS data_points,
-                ROUND(SUM(CASE WHEN w.speed_kmph = 0 OR w.status LIKE '%%stop%%' THEN 1 ELSE 0 END) / COUNT(*) * 100, 2) AS stop_pct
-            FROM waypoints w
-            JOIN vehicles v ON w.vehicle_id = v.id
-            WHERE v.id IN (SELECT DISTINCT vehicle_id FROM trips WHERE driver_id = %s AND vehicle_id IS NOT NULL)
-            GROUP BY HOUR(w.recorded_at)
-            ORDER BY hour_of_day
-            """,
-            (driver_id,),
-        )
-        hourly_pattern = cur.fetchall()
+def get_driver_driving_pattern(
+    driver_id: int,
+    window: str = Query("all", regex="^(all|7d|15d|30d|90d|last3|last5|last10)$"),
+    scope: ConsignorScope = Depends(consignor_scope),
+    conn=Depends(get_db),
+):
+    """Driving pattern (hour-of-day travel share, speed & day-of-week profile)
+    computed from the trip-wise GPS of the trips this driver drove."""
+    from backend.app.services.driver_insights import build_driving_pattern
+    return build_driving_pattern(conn, driver_id, window, cnr_id=scope.id)
 
-        # Get speed distribution buckets
-        cur.execute(
-            """
-            SELECT
-                CASE
-                    WHEN w.speed_kmph = 0 THEN 'Stopped (0)'
-                    WHEN w.speed_kmph BETWEEN 1 AND 20 THEN 'Slow (1-20)'
-                    WHEN w.speed_kmph BETWEEN 21 AND 40 THEN 'Medium (21-40)'
-                    WHEN w.speed_kmph BETWEEN 41 AND 60 THEN 'Fast (41-60)'
-                    WHEN w.speed_kmph BETWEEN 61 AND 80 THEN 'Very Fast (61-80)'
-                    ELSE 'Over 80'
-                END AS speed_range,
-                COUNT(*) AS count
-            FROM waypoints w
-            JOIN vehicles v ON w.vehicle_id = v.id
-            WHERE v.id IN (SELECT DISTINCT vehicle_id FROM trips WHERE driver_id = %s AND vehicle_id IS NOT NULL)
-              AND w.speed_kmph IS NOT NULL
-            GROUP BY speed_range
-            ORDER BY FIELD(speed_range, 'Stopped (0)', 'Slow (1-20)', 'Medium (21-40)', 'Fast (41-60)', 'Very Fast (61-80)', 'Over 80')
-            """,
-            (driver_id,),
-        )
-        speed_distribution = cur.fetchall()
 
-        # Get daily driving pattern (day of week)
-        cur.execute(
-            """
-            SELECT
-                DAYOFWEEK(w.recorded_at) AS day_num,
-                DAYNAME(w.recorded_at) AS day_name,
-                ROUND(AVG(w.speed_kmph), 2) AS avg_speed,
-                COUNT(*) AS data_points
-            FROM waypoints w
-            JOIN vehicles v ON w.vehicle_id = v.id
-            WHERE v.id IN (SELECT DISTINCT vehicle_id FROM trips WHERE driver_id = %s AND vehicle_id IS NOT NULL)
-            GROUP BY DAYOFWEEK(w.recorded_at), DAYNAME(w.recorded_at)
-            ORDER BY day_num
-            """,
-            (driver_id,),
-        )
-        daily_pattern = cur.fetchall()
-
-        # Total waypoint stats
-        cur.execute(
-            """
-            SELECT
-                COUNT(*) AS total_points,
-                COUNT(DISTINCT DATE(w.recorded_at)) AS total_days,
-                ROUND(AVG(w.speed_kmph), 2) AS overall_avg_speed,
-                ROUND(MAX(w.speed_kmph), 2) AS top_speed,
-                ROUND(SUM(w.distance_from_prev), 2) AS total_distance_tracked
-            FROM waypoints w
-            JOIN vehicles v ON w.vehicle_id = v.id
-            WHERE v.id IN (SELECT DISTINCT vehicle_id FROM trips WHERE driver_id = %s AND vehicle_id IS NOT NULL)
-            """,
-            (driver_id,),
-        )
-        stats = cur.fetchone()
-
-    return {
-        "hourly_pattern": hourly_pattern,
-        "speed_distribution": speed_distribution,
-        "daily_pattern": daily_pattern,
-        "stats": stats,
-    }
+@router.get("/{driver_id}/alerts")
+def get_driver_alerts(
+    driver_id: int,
+    window: str = Query("all", regex="^(all|7d|15d|30d|90d|last3|last5|last10)$"),
+    scope: ConsignorScope = Depends(consignor_scope),
+    conn=Depends(get_db),
+):
+    """Safety alerts (overspeed, harsh driving, long stops, night driving)
+    derived from the driver's GPS pings and merged onto this driver."""
+    from backend.app.services.driver_insights import build_driver_alerts
+    return build_driver_alerts(conn, driver_id, window, cnr_id=scope.id)

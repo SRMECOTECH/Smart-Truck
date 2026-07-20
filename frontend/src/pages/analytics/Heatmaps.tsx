@@ -1,0 +1,85 @@
+import { useState } from 'react';
+import { Clock, Truck, MapPin, Sigma } from 'lucide-react';
+import PageContainer from '../../components/layout/PageContainer';
+import Spinner from '../../components/ui/Spinner';
+import ChartCard from '../../components/ui/ChartCard';
+import MatrixHeatmap from '../../components/charts/MatrixHeatmap';
+import { useApi } from '../../hooks/useApi';
+import { useTTAFilters } from '../../components/tta/dashboard/FilterContext';
+import { getDashCorrelation, getDashDowHour, getDashPivot } from '../../services/ttaDashboard';
+import type { ColorScheme } from '../../lib/colorScales';
+
+const PIVOT_METRICS = [
+  { key: 'otd_pct', label: 'OTD %', scheme: 'rdylgn' as ColorScheme },
+  { key: 'trips', label: 'Trips', scheme: 'viridis' as ColorScheme },
+  { key: 'transit_hours', label: 'Transit hours', scheme: 'rdylgn_r' as ColorScheme },
+  { key: 'detention_hours', label: 'Detention hours', scheme: 'rdylgn_r' as ColorScheme },
+  { key: 'gps_uptime', label: 'GPS uptime', scheme: 'rdylgn' as ColorScheme },
+];
+
+const METRIC_LABELS: Record<string, string> = {
+  transit_hours: 'Transit h', planned_transit_hours: 'Planned h', detention_hours: 'Detention h',
+  run_hours: 'Run h', stop_hours: 'Stop h', plant_vivo_hours: 'Plant vivo h',
+  delivery_delta_hours: 'Delay h', dispatch_lead_hours: 'Lead h', distance_km: 'Distance km',
+  avg_speed_kmph: 'Speed', speed_violations: 'Violations', gps_uptime: 'GPS %',
+};
+
+export default function Heatmaps() {
+  const { params, paramsKey } = useTTAFilters();
+  const [metric, setMetric] = useState('otd_pct');
+
+  const { data: dowHour, loading: l1 } = useApi(() => getDashDowHour(params), [paramsKey]);
+  const { data: transMonth } = useApi(() => getDashPivot('transporter', metric, 12, params), [paramsKey, metric]);
+  const { data: destMonth } = useApi(() => getDashPivot('destination', 'trips', 15, params), [paramsKey]);
+  const { data: corr } = useApi(() => getDashCorrelation(params), [paramsKey]);
+
+  const chosen = PIVOT_METRICS.find(m => m.key === metric)!;
+
+  return (
+    <PageContainer title="🔥 Heatmaps & Correlations">
+      <ChartCard title="🕐 Departure Rhythm — Weekday × Hour" icon={Clock} iconColor="text-blue-400"
+        explain="Trip departures by weekday and hour. Dark vertical bands = gate rush hours; spreading departures into pale cells reduces congestion for free.">
+        {l1 ? <Spinner /> : dowHour && (
+          <MatrixHeatmap rows={dowHour.rows} cols={dowHour.cols} values={dowHour.values}
+            scheme="blues" cellW={32} cellH={26} labelW={60}
+            valueFormatter={(v) => (v === 0 ? '' : v.toFixed(0))} />
+        )}
+      </ChartCard>
+
+      <ChartCard title="🚚 Top Transporters × Month" icon={Truck} iconColor="text-purple-400" className="mt-6"
+        explain="Read along a row — a carrier worsening month after month is deteriorating; catch the slide before customer complaints."
+        actions={
+          <select value={metric} onChange={e => setMetric(e.target.value)}
+            className="bg-gray-800 border border-gray-700 rounded-lg px-2 py-1.5 text-xs text-gray-300 outline-none">
+            {PIVOT_METRICS.map(m => <option key={m.key} value={m.key}>{m.label}</option>)}
+          </select>
+        }>
+        {transMonth ? (
+          <MatrixHeatmap rows={transMonth.rows} cols={transMonth.cols} values={transMonth.values}
+            scheme={chosen.scheme} cellW={64} cellH={30} labelW={210} />
+        ) : <Spinner />}
+      </ChartCard>
+
+      <ChartCard title="📍 Top Destinations × Month (Trip Volume)" icon={MapPin} iconColor="text-cyan-400" className="mt-6"
+        explain="Shifting dark cells = demand moving between regions; pre-position vehicles and carrier capacity.">
+        {destMonth ? (
+          <MatrixHeatmap rows={destMonth.rows} cols={destMonth.cols} values={destMonth.values}
+            scheme="blues" cellW={64} cellH={30} labelW={210}
+            valueFormatter={(v) => v.toFixed(0)} />
+        ) : <Spinner />}
+      </ChartCard>
+
+      <ChartCard title="🧮 Correlation Matrix" icon={Sigma} iconColor="text-red-400" className="mt-6"
+        explain="Pearson correlation between the numeric trip metrics — which lever moves which outcome. If Stop h correlates with Delay h but Speed doesn't, reduce stops rather than drive faster. Correlation ≠ causation.">
+        {corr && corr.labels.length >= 2 ? (
+          <MatrixHeatmap
+            rows={corr.labels.map(l => METRIC_LABELS[l] ?? l)}
+            cols={corr.labels.map(l => METRIC_LABELS[l] ?? l)}
+            values={corr.values} scheme="rdbu" diverging
+            cellW={64} cellH={30} labelW={110}
+            valueFormatter={(v) => v.toFixed(2)} />
+        ) : <p className="text-gray-500 text-sm py-6">Needs more than 10 trips with populated metrics to compute correlations.</p>}
+      </ChartCard>
+    </PageContainer>
+  );
+}

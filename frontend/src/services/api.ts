@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { parseConsignorPath, CONSIGNOR_PARAM } from '../lib/consignor';
 
 export const backendApi = axios.create({
   baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1',
@@ -8,6 +9,22 @@ export const backendApi = axios.create({
 export const mlApi = axios.create({
   baseURL: import.meta.env.VITE_ML_URL || 'http://localhost:8001',
   timeout: 60000,
+});
+
+// --------------- Consignor scoping ---------------
+// Every backend call is transparently scoped to the active consignor (from the
+// URL), so individual services never have to pass it. Empty = all consignors.
+let activeConsignorId: string | null = parseConsignorPath().consignorId;
+
+export function setActiveConsignorId(id: string | null) {
+  activeConsignorId = id;
+}
+
+backendApi.interceptors.request.use((config) => {
+  if (activeConsignorId) {
+    config.params = { ...(config.params ?? {}), [CONSIGNOR_PARAM]: activeConsignorId };
+  }
+  return config;
 });
 
 // --------------- Request / Response Logging ---------------
