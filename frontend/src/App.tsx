@@ -17,6 +17,7 @@ const ConsigneeDetail = lazy(() => import('./pages/ConsigneeDetail'));
 const ConsignorList = lazy(() => import('./pages/ConsignorList'));
 const ConsignorDetail = lazy(() => import('./pages/ConsignorDetail'));
 const Migration = lazy(() => import('./pages/Migration'));
+const EtlSync = lazy(() => import('./pages/EtlSync'));
 const TTAData = lazy(() => import('./pages/TTAData'));
 const TTATripDetail = lazy(() => import('./pages/TTATripDetail'));
 const TTATripAnalysis = lazy(() => import('./pages/TTATripAnalysis'));
@@ -77,6 +78,7 @@ export default function App() {
               <Route path="/consignors" element={<ConsignorList />} />
               <Route path="/consignors/:id" element={<ConsignorDetail />} />
               <Route path="/migration" element={<Migration />} />
+              <Route path="/etl-sync" element={<EtlSync />} />
               {/* Back-compat for old /tta URLs */}
               <Route path="/tta" element={<TTAData />} />
               <Route path="/tta/:tripNo" element={<TTATripDetail />} />

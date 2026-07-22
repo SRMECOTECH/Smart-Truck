@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Factory, Target, Truck, Users } from 'lucide-react';
+import { Factory, Truck, Users } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import DataTable from '../components/ui/DataTable';
 import { useApi } from '../hooks/useApi';

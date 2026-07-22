@@ -26,7 +26,7 @@ export default function DemandForecaster() {
   const [loading, setLoading] = useState(true);
   const [fleetData, setFleetData] = useState<any>(null);
   const [demandData, setDemandData] = useState<any>(null);
-  const [error, setError] = useState('');
+  const [error] = useState('');
 
   useEffect(() => {
     Promise.all([

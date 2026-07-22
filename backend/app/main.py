@@ -6,7 +6,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from config.logging_config import setup_logging
-from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees
+from config.settings import settings
+from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, tta_sync
 
 # --- Logging ---
 setup_logging(service_name="backend")
@@ -24,7 +25,30 @@ async def lifespan(app: FastAPI):
     except Exception:
         # Don't crash the app — log loudly so the DB problem is visible.
         logger.exception("Startup database bootstrap FAILED — check DB is reachable")
+
+    # Start the scheduled TMS API sync from the DB-persisted, screen-editable
+    # config (falls back to the .env seed on first boot).
+    if settings.TMS_SYNC_READY:
+        try:
+            from config.database import db_session
+            from backend.app.core.scheduler import apply_config
+            from backend.app.services.tta_sync_config import get_sync_config
+            with db_session() as conn:
+                cfg = get_sync_config(conn)
+            apply_config(bool(cfg.get("enabled")), int(cfg.get("interval_minutes", 60)))
+        except Exception:
+            logger.exception("TMS sync scheduler failed to start")
+    else:
+        logger.info("TMS sync not configured (TMS_SYNC_READY=False) — scheduler idle")
+
     yield
+
+    # Shutdown
+    try:
+        from backend.app.core.scheduler import stop_scheduler
+        stop_scheduler()
+    except Exception:
+        logger.exception("TMS sync scheduler failed to stop cleanly")
 
 
 app = FastAPI(
@@ -73,6 +97,7 @@ app.include_router(tta.router, prefix="/api/v1")
 app.include_router(tta_dashboard.router, prefix="/api/v1")
 app.include_router(consignors.router, prefix="/api/v1")
 app.include_router(consignees.router, prefix="/api/v1")
+app.include_router(tta_sync.router, prefix="/api/v1")
 app.include_router(locations.router)
 
 logger.info("Backend API ready  routes=%d", len(app.routes))

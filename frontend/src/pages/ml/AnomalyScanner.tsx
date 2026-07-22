@@ -7,7 +7,7 @@ import FeaturePills from '../../components/ml/FeaturePills';
 import ResultCard from '../../components/ml/ResultCard';
 import Badge from '../../components/ui/Badge';
 import { scanAnomalies } from '../../services/ml';
-import { formatDuration, formatDateTime } from '../../lib/formatters';
+import { formatDuration } from '../../lib/formatters';
 
 const SEV_STYLES: Record<string, string> = {
   critical: 'bg-red-500/20 text-red-400 border-red-500/30',

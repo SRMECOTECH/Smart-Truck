@@ -2,7 +2,7 @@ import axios from 'axios';
 import { parseConsignorPath, CONSIGNOR_PARAM } from '../lib/consignor';
 
 export const backendApi = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1',
+  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8090/api/v1',
   timeout: 30000,
 });
 

@@ -1,0 +1,81 @@
+import { backendApi } from './api';
+
+export interface SyncSettings {
+  enabled: boolean;
+  interval_minutes: number;
+  lookback_minutes: number;
+  entity_ids: number[];
+  ready?: boolean;
+  next_scheduled_run?: string | null;
+}
+
+export interface LastRun {
+  status?: string;
+  trigger?: string;
+  window_start?: string;
+  window_end?: string;
+  blocks_fetched?: number;
+  trips_upserted?: number;
+  gps_inserted?: number;
+  gps_skipped?: number;
+  error?: string;
+  finished_at?: string;
+  elapsed_seconds?: number;
+}
+
+export interface BackfillState {
+  status: string;
+  total_chunks?: number;
+  chunks_done?: number;
+  percent?: number;
+  trips_upserted?: number;
+  gps_inserted?: number;
+  gps_skipped?: number;
+  from_date?: string;
+  to_date?: string;
+  errors?: string[];
+  error?: string;
+  elapsed_seconds?: number;
+}
+
+export interface SyncStatus {
+  running: boolean;
+  enabled: boolean;
+  ready: boolean;
+  interval_minutes: number;
+  lookback_minutes: number;
+  entity_ids: number[];
+  watermark: string | null;
+  next_scheduled_run?: string | null;
+  auth: { authenticated: boolean; has_refresh_token: boolean; access_expires_at: string | null };
+  last_run: LastRun;
+  backfill: BackfillState;
+}
+
+export interface SyncRun {
+  id: number;
+  trigger_type: string;
+  status: string;
+  window_start: string | null;
+  window_end: string | null;
+  blocks_fetched: number;
+  trips_upserted: number;   // records into tta_trips
+  gps_inserted: number;     // records into tta_trip_gps
+  gps_skipped: number;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  elapsed_seconds: number | null;
+  created_at: string | null;
+}
+
+export const getSyncStatus = () => backendApi.get<SyncStatus>('/tta/sync/status');
+export const getSyncRuns = (limit = 10) =>
+  backendApi.get<{ runs: SyncRun[] }>('/tta/sync/runs', { params: { limit } });
+export const getSyncSettings = () => backendApi.get<SyncSettings>('/tta/sync/settings');
+export const updateSyncSettings = (body: Partial<SyncSettings>) =>
+  backendApi.put('/tta/sync/settings', body);
+export const runSyncNow = () => backendApi.post('/tta/sync/run');
+export const startBackfill = (from_date: string, to_date: string, chunk_days: number) =>
+  backendApi.post('/tta/sync/backfill', { from_date, to_date, chunk_days });
+export const getBackfillStatus = () => backendApi.get<BackfillState>('/tta/sync/backfill/status');

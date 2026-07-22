@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Clock, HelpCircle, BookOpen, Cpu, Calendar, ArrowRight, Zap } from 'lucide-react';
+import { Clock, HelpCircle, BookOpen, Cpu, Calendar, Zap } from 'lucide-react';
 import PageContainer from '../../components/layout/PageContainer';
 import ModelPageHeader from '../../components/ml/ModelPageHeader';
 import InfoCard from '../../components/ml/InfoCard';
@@ -8,7 +8,6 @@ import RouteStatsPreview from '../../components/ml/RouteStatsPreview';
 import FeaturePills from '../../components/ml/FeaturePills';
 import ResultCard from '../../components/ml/ResultCard';
 import { predictEta } from '../../services/ml';
-import { formatDuration } from '../../lib/formatters';
 
 const ETA_FEATURES = [
   { name: 'hour', description: 'Hour of departure (0-23)', importance: 'medium' as const },

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Gauge, BookOpen, HelpCircle, Zap, Cpu, Trophy, Medal, Search, User } from 'lucide-react';
+import { Gauge, BookOpen, HelpCircle, Cpu, Trophy, Medal, Search } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import PageContainer from '../../components/layout/PageContainer';
 import ModelPageHeader from '../../components/ml/ModelPageHeader';
@@ -25,7 +25,7 @@ export default function DriverScorer() {
   const [drivers, setDrivers] = useState<any[]>([]);
   const [search, setSearch] = useState('');
   const [error, setError] = useState('');
-  const [selectedDriver, setSelectedDriver] = useState<any>(null);
+  const [, setSelectedDriver] = useState<any>(null);
 
   useEffect(() => {
     setLoading(true);

@@ -497,7 +497,7 @@ export default function DriverDetail() {
                       <YAxis yAxisId="right" orientation="right" tick={{ fill: '#9ca3af', fontSize: 11 }} axisLine={false} tickLine={false} />
                       <Tooltip contentStyle={TOOLTIP_STYLE}
                         labelFormatter={(h: any) => `${String(h).padStart(2, '0')}:00 – ${String((Number(h) + 1) % 24).padStart(2, '0')}:00`}
-                        formatter={(val: any, name: string) => name === '% of distance' ? [`${val}%`, name] : [`${val} km/h`, name]} />
+                        formatter={(val: any, name: any) => name === '% of distance' ? [`${val}%`, name] : [`${val} km/h`, name]} />
                       <Bar yAxisId="left" dataKey="distance_share_pct" name="% of distance" fill="#3b82f6" radius={[4, 4, 0, 0]} />
                       <Line yAxisId="right" type="monotone" dataKey="avg_speed" name="Avg speed" stroke="#f59e0b" strokeWidth={2} dot={false} />
                     </ComposedChart>

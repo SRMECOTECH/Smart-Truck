@@ -1,5 +1,5 @@
 import { useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Truck, Users, Gauge, Target, Route, TrendingUp, BarChart3 } from 'lucide-react';
+import { ArrowLeft, Truck, Users, Gauge, Target, Route, BarChart3 } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import KPICard from '../components/ui/KPICard';
 import Badge from '../components/ui/Badge';
