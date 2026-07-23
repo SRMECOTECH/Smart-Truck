@@ -1,15 +1,19 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { MapPin, Users, Truck, Gauge, Target, TrendingUp, Clock, ShieldCheck, AlertTriangle, Brain, Sparkles, ArrowRight, Search } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import KPICard from '../components/ui/KPICard';
+import DateRangeFilter from '../components/ui/DateRangeFilter';
 import AreaChart from '../components/charts/AreaChart';
 import Spinner from '../components/ui/Spinner';
 import { useApi } from '../hooks/useApi';
-import { getFleetSummary, getDailyTrend, getTopDrivers } from '../services/dashboard';
+import { useDateRange } from '../hooks/useDateRange';
+import { useDrillDown } from '../context/DrillDownContext';
+import { getFleetSummary, getDailyTrend, getTopDrivers, getActiveDrivers, getActiveVehicles, getRecentTrips } from '../services/dashboard';
 import { predictEta, recommendDrivers } from '../services/ml';
 import { CHART_COLORS } from '../lib/colors';
-import { formatNumber, formatDistance, formatSpeed, formatPercent } from '../lib/formatters';
+import { KPI_INFO } from '../lib/kpiInfo';
+import { formatNumber, formatDistance, formatSpeed, formatPercent, formatDateTime } from '../lib/formatters';
 import type { FleetSummary, DailyTrend, TopDriver } from '../types/dashboard';
 
 const ML_SHORTCUTS = [
@@ -139,22 +143,86 @@ function QuickQuery() {
 
 export default function Dashboard() {
   const navigate = useNavigate();
-  const { data: summary, loading: sLoad } = useApi<FleetSummary>(() => getFleetSummary());
-  const { data: trend } = useApi<DailyTrend[]>(() => getDailyTrend(30));
-  const { data: drivers } = useApi<TopDriver[]>(() => getTopDrivers(10));
+  const { open } = useDrillDown();
+  const { from, to, preset, setPreset, setCustom } = useDateRange();
+
+  const { data: summary, loading: sLoad, refetch: rSummary } = useApi<FleetSummary>(() => getFleetSummary(from, to), [from, to]);
+  const { data: trend, refetch: rTrend } = useApi<DailyTrend[]>(() => getDailyTrend(90, from, to), [from, to]);
+  const { data: drivers, refetch: rDrivers } = useApi<TopDriver[]>(() => getTopDrivers(10, from, to), [from, to]);
+
+  // Auto-refresh every 5 minutes so the server-cached numbers refresh on their
+  // own — the dashboard "updates regularly" without a manual reload.
+  useEffect(() => {
+    const id = setInterval(() => { rSummary(); rTrend(); rDrivers(); }, 5 * 60 * 1000);
+    return () => clearInterval(id);
+  }, [rSummary, rTrend, rDrivers]);
+
+  const rangeLabel = preset === 'all' ? 'all time' : `${from} → ${to}`;
+
+  const drillTrips = () => open({
+    title: 'Trips in range',
+    subtitle: rangeLabel,
+    columns: [
+      { key: 'dispatch_entry_no', label: 'Trip' },
+      { key: 'route', label: 'Route', render: (r: any) => `${r.origin ?? '—'} → ${r.destination ?? '—'}` },
+      { key: 'driver_name', label: 'Driver' },
+      { key: 'trip_start', label: 'Departed', render: (r: any) => formatDateTime(r.trip_start) },
+      { key: 'eta_met', label: 'ETA', align: 'right', render: (r: any) => r.eta_met == null ? '—' : r.eta_met ? '✓' : '✗' },
+    ],
+    rowLink: (r: any) => `/trips/${r.dispatch_entry_no}`,
+    load: () => getRecentTrips(from, to).then(res => res.data),
+    empty: 'No trips in this range.',
+  });
+
+  const drillDrivers = () => open({
+    title: 'Active drivers',
+    subtitle: `Trips in ${rangeLabel}`,
+    columns: [
+      { key: 'driver_name', label: 'Driver' },
+      { key: 'total_trips', label: 'Trips', align: 'right' },
+      { key: 'eta_success_rate', label: 'ETA %', align: 'right', render: (r: any) => r.eta_success_rate != null ? `${r.eta_success_rate}%` : '—' },
+      { key: 'total_distance_km', label: 'Distance', align: 'right', render: (r: any) => formatDistance(r.total_distance_km) },
+    ],
+    rowLink: (r: any) => `/drivers/${r.driver_id}`,
+    load: () => getActiveDrivers(from, to).then(res => res.data),
+    empty: 'No drivers ran a trip in this range.',
+  });
+
+  const drillVehicles = () => open({
+    title: 'Active vehicles',
+    subtitle: `Trips in ${rangeLabel}`,
+    columns: [
+      { key: 'asset_id', label: 'Vehicle' },
+      { key: 'asset_type', label: 'Type' },
+      { key: 'total_trips', label: 'Trips', align: 'right' },
+      { key: 'total_distance_km', label: 'Distance', align: 'right', render: (r: any) => formatDistance(r.total_distance_km) },
+    ],
+    rowLink: (r: any) => `/vehicles/${r.vehicle_id}`,
+    load: () => getActiveVehicles(from, to).then(res => res.data),
+    empty: 'No vehicles ran a trip in this range.',
+  });
 
   const etaColor = summary ? (summary.eta_success_rate != null && summary.eta_success_rate >= 90 ? 'green' : summary.eta_success_rate != null && summary.eta_success_rate >= 80 ? 'amber' : 'red') : 'red';
 
   return (
     <PageContainer title="Dashboard">
+      <DateRangeFilter from={from} to={to} preset={preset} onPreset={setPreset} onCustom={setCustom}
+        note={summary ? `${formatNumber(summary.total_trips)} trips in range` : undefined} />
+
       {sLoad ? <Spinner /> : summary && (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
-          <KPICard label="Total Trips" value={formatNumber(summary.total_trips)} icon={MapPin} color="blue" />
-          <KPICard label="Active Drivers" value={formatNumber(summary.total_drivers)} icon={Users} color="green" />
-          <KPICard label="Vehicles" value={formatNumber(summary.total_vehicles)} icon={Truck} color="amber" />
-          <KPICard label="Total Distance" value={formatDistance(summary.total_distance_km)} icon={Gauge} color="purple" />
-          <KPICard label="Avg Speed" value={formatSpeed(summary.avg_speed_kmph)} icon={TrendingUp} color="cyan" />
-          <KPICard label="ETA Success Rate" value={formatPercent(summary.eta_success_rate)} icon={Target} color={etaColor} />
+          <KPICard label="Total Trips" value={formatNumber(summary.total_trips)} icon={MapPin} color="blue"
+            info={KPI_INFO.totalTrips} onDrill={drillTrips} drillLabel="See trips in range" />
+          <KPICard label="Active Drivers" value={formatNumber(summary.total_drivers)} icon={Users} color="green"
+            info={KPI_INFO.activeDrivers} onDrill={drillDrivers} drillLabel="See active drivers" />
+          <KPICard label="Vehicles" value={formatNumber(summary.total_vehicles)} icon={Truck} color="amber"
+            info={KPI_INFO.vehicles} onDrill={drillVehicles} drillLabel="See active vehicles" />
+          <KPICard label="Total Distance" value={formatDistance(summary.total_distance_km)} icon={Gauge} color="purple"
+            info={KPI_INFO.totalDistance} />
+          <KPICard label="Avg Speed" value={formatSpeed(summary.avg_speed_kmph)} icon={TrendingUp} color="cyan"
+            info={KPI_INFO.avgSpeed} />
+          <KPICard label="ETA Success Rate" value={formatPercent(summary.eta_success_rate)} icon={Target} color={etaColor}
+            info={KPI_INFO.etaSuccess} />
         </div>
       )}
 

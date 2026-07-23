@@ -9,6 +9,7 @@ import KPICard from '../components/ui/KPICard';
 import WaypointReport from '../components/tta/WaypointReport';
 import { useApi } from '../hooks/useApi';
 import { backendApi } from '../services/api';
+import { KPI_INFO } from '../lib/kpiInfo';
 import { formatNumber, formatDuration, formatDateTime } from '../lib/formatters';
 
 const getWaypoints = (page: number, search: string, sort: string) =>
@@ -63,11 +64,11 @@ export default function TTAWaypoints() {
       {/* KPIs */}
       {data?.kpis && (
         <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
-          <KPICard label="Waypoints Registered" value={formatNumber(data.kpis.waypoints)} icon={MapPin} color="blue" />
-          <KPICard label="Stop Events Stored" value={formatNumber(data.kpis.total_stop_events)} icon={Flame} color="amber" />
-          <KPICard label="Total Standstill" value={formatDuration(data.kpis.total_stopped_min)} icon={Clock} color="purple" />
-          <KPICard label="Longest Single Stop" value={formatDuration(data.kpis.longest_stop_min)} icon={Clock} color="red" />
-          <KPICard label="Worst Waypoint" value={data.kpis.worst_waypoint ? (data.kpis.worst_waypoint.length > 14 ? data.kpis.worst_waypoint.slice(0, 14) + '…' : data.kpis.worst_waypoint) : '-'} icon={Landmark} color="cyan" />
+          <KPICard label="Waypoints Registered" value={formatNumber(data.kpis.waypoints)} icon={MapPin} color="blue" info={KPI_INFO.waypointsRegistered} />
+          <KPICard label="Stop Events Stored" value={formatNumber(data.kpis.total_stop_events)} icon={Flame} color="amber" info={KPI_INFO.stopEvents} />
+          <KPICard label="Total Standstill" value={formatDuration(data.kpis.total_stopped_min)} icon={Clock} color="purple" info={KPI_INFO.totalStandstill} />
+          <KPICard label="Longest Single Stop" value={formatDuration(data.kpis.longest_stop_min)} icon={Clock} color="red" info={KPI_INFO.longestStop} />
+          <KPICard label="Worst Waypoint" value={data.kpis.worst_waypoint ? (data.kpis.worst_waypoint.length > 14 ? data.kpis.worst_waypoint.slice(0, 14) + '…' : data.kpis.worst_waypoint) : '-'} icon={Landmark} color="cyan" info={KPI_INFO.worstWaypoint} />
         </div>
       )}
 

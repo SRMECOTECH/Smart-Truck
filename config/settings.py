@@ -50,7 +50,9 @@ class Settings:
 
     # --- API ---
     API_HOST: str = os.getenv("API_HOST", "0.0.0.0")
-    API_PORT: int = int(os.getenv("API_PORT", "8090"))
+    # Default matches the documented .env (API_PORT=8000). Override via env to
+    # move the backend; the frontend derives its API URL from the same value.
+    API_PORT: int = int(os.getenv("API_PORT", "8000"))
     ML_SERVICE_URL: str = os.getenv("ML_SERVICE_URL", "http://localhost:8001")
     ML_SERVICE_PORT: int = int(os.getenv("ML_SERVICE_PORT", "8001"))
 

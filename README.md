@@ -1,5 +1,8 @@
 Here's a complete, easy-to-understand breakdown of your Smart-Truck project:
 
+> 📊 **[Charts, KPIs & Filters reference → docs/CHARTS.md](docs/CHARTS.md)** — every chart and KPI on the
+> Dashboard, Analytics suite and Waypoint Analysis, what each represents, and which date/filter controls it.
+
 ---
 
 ## Smart-Truck Project Architecture & Flow
