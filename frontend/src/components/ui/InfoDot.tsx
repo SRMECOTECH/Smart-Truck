@@ -13,20 +13,34 @@ interface Props {
 
 const POP_W = 248; // popover width (px)
 const MARGIN = 8;  // keep this far from the viewport edge
+const CLOSE_DELAY = 120; // ms grace so moving onto the popover keeps it open
 
 /**
  * The little "eye" button beside a KPI. Hover or click it to reveal a popover
- * explaining what the KPI means and how it's calculated.
+ * explaining what the KPI means and how it's calculated. It **auto-dismisses
+ * when the cursor moves away** (a short grace delay bridges the gap onto the
+ * popover itself), and also closes on outside click / Escape.
  *
- * The popover is rendered through a portal into <body> with fixed positioning,
- * so it floats above every card/section and is never clipped by a parent's
- * overflow — and it's clamped to the viewport so it can't get cut off left/right.
+ * The popover is portaled into <body> with fixed positioning, so it floats
+ * above every card/section and is clamped to the viewport — never clipped.
  */
 export default function InfoDot({ what, formula, title }: Props) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pos, setPos] = useState<{ top: number; left: number }>({ top: -9999, left: -9999 });
+
+  const cancelClose = () => {
+    if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null; }
+  };
+  const scheduleClose = () => {
+    cancelClose();
+    closeTimer.current = setTimeout(() => setOpen(false), CLOSE_DELAY);
+  };
+
+  // Clear any pending timer on unmount.
+  useEffect(() => cancelClose, []);
 
   // Position the portal popover relative to the button, clamped to the viewport.
   useLayoutEffect(() => {
@@ -71,13 +85,17 @@ export default function InfoDot({ what, formula, title }: Props) {
     <>
       <button ref={btnRef} type="button"
         aria-label={title ? `What "${title}" means` : 'What this means'}
-        onClick={(e) => { e.stopPropagation(); setOpen(o => !o); }}
-        onMouseEnter={() => setOpen(true)}
+        onClick={(e) => { e.stopPropagation(); cancelClose(); setOpen(o => !o); }}
+        onMouseEnter={() => { cancelClose(); setOpen(true); }}
+        onMouseLeave={scheduleClose}
         className="inline-flex text-gray-500 hover:text-blue-400 transition-colors">
         <Eye className="w-3.5 h-3.5" />
       </button>
       {open && createPortal(
-        <div ref={popRef} onClick={(e) => e.stopPropagation()}
+        <div ref={popRef}
+          onClick={(e) => e.stopPropagation()}
+          onMouseEnter={cancelClose}
+          onMouseLeave={scheduleClose}
           style={{ position: 'fixed', top: pos.top, left: pos.left, width: POP_W }}
           className="z-[9999] bg-gray-950 border border-gray-700 rounded-lg shadow-2xl p-3 text-left">
           {title && <p className="text-xs font-semibold text-gray-100 mb-1">{title}</p>}

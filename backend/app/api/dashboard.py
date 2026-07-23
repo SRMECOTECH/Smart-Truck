@@ -12,6 +12,10 @@ router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 # few minutes and refresh on their own as the TTL lapses. See core/cache.py.
 DASH_TTL = 600  # seconds (10 min)
 
+# Placeholder name that unidentified drivers are all mapped to. It's a bucket,
+# not a real driver, so it's excluded from driver lists and the driver count.
+UNKNOWN_DRIVER = "Unknown"
+
 
 def _date_frags(col: str, date_from: str, date_to: str) -> "list[tuple[str, list]]":
     """(clause, params) fragments restricting `col` to [date_from, date_to].
@@ -43,14 +47,15 @@ def get_fleet_summary(date_from: str = "", date_to: str = "",
             cur.execute(f"""
                 SELECT
                     COUNT(*) AS total_trips,
-                    COUNT(DISTINCT driver_id) AS total_drivers,
+                    COUNT(DISTINCT CASE WHEN driver_id NOT IN
+                          (SELECT id FROM drivers WHERE name = %s) THEN driver_id END) AS total_drivers,
                     COUNT(DISTINCT vehicle_id) AS total_vehicles,
                     ROUND(SUM(trip_km), 2) AS total_distance_km,
                     ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
                     ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate
                 FROM trips
                 {where}
-            """, params)
+            """, [UNKNOWN_DRIVER] + params)
             return cur.fetchone()
 
     row = cache_get_or_set(
@@ -111,6 +116,7 @@ def get_top_drivers(limit: int = 10, date_from: str = "", date_to: str = "",
                 where, params = and_where(
                     base_clause(scope, "cnr_id", "t"),
                     ("t.driver_id IS NOT NULL", []),
+                    ("d.name <> %s", [UNKNOWN_DRIVER]),
                     *_date_frags("t.trip_start", date_from, date_to),
                 )
                 cur.execute(f"""
@@ -132,10 +138,10 @@ def get_top_drivers(limit: int = 10, date_from: str = "", date_to: str = "",
                 SELECT driver_id, driver_name, driver_mobile, total_trips,
                        eta_success_rate, avg_speed_kmph, total_distance_km
                 FROM driver_summary
-                WHERE {clause} AND total_trips >= 5
+                WHERE {clause} AND total_trips >= 5 AND driver_name <> %s
                 ORDER BY total_trips DESC
                 LIMIT %s
-            """, cparams + [limit])
+            """, cparams + [UNKNOWN_DRIVER, limit])
             return cur.fetchall()
 
     return cache_get_or_set(
@@ -196,10 +202,12 @@ def get_route_heatmap(limit: int = 20, date_from: str = "", date_to: str = "",
 def get_active_drivers(date_from: str = "", date_to: str = "", limit: int = 200,
                        scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """Drivers with ≥1 trip in the window — backs the 'Active Drivers' KPI
-    drill-down. Each row → /drivers/:driver_id."""
+    drill-down. Each row → /drivers/:driver_id. Excludes the 'Unknown' bucket
+    so the list matches the KPI count."""
     where, params = and_where(
         base_clause(scope, "cnr_id", "t"),
         ("t.driver_id IS NOT NULL", []),
+        ("d.name <> %s", [UNKNOWN_DRIVER]),
         *_date_frags("t.trip_start", date_from, date_to),
     )
 
