@@ -1,18 +1,15 @@
-import { useState } from 'react';
-import { MapPin, RefreshCw, Clock, Flame, Landmark, Route as RouteIcon } from 'lucide-react';
+import { useState, useRef, useEffect } from 'react';
+import { MapPin, RefreshCw, Clock, Flame, Landmark } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import Spinner from '../components/ui/Spinner';
 import DataTable from '../components/ui/DataTable';
 import SearchInput from '../components/ui/SearchInput';
 import Pagination from '../components/ui/Pagination';
 import KPICard from '../components/ui/KPICard';
-import BarChart from '../components/charts/BarChart';
-import LeafletTrackMap from '../components/tta/LeafletTrackMap';
+import WaypointReport from '../components/tta/WaypointReport';
 import { useApi } from '../hooks/useApi';
 import { backendApi } from '../services/api';
 import { formatNumber, formatDuration, formatDateTime } from '../lib/formatters';
-
-const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 const getWaypoints = (page: number, search: string, sort: string) =>
   backendApi.get<any>('/tta/waypoints', { params: { page, page_size: 25, search, sort } });
@@ -40,6 +37,26 @@ export default function TTAWaypoints() {
   const onSort = (col: string) => { setSort(col); setPage(1); };
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
   const wp = detail?.waypoint;
+
+  // The detail panel renders below a 25-row table, so it opens off-screen.
+  // Flash a highlight the moment a waypoint is picked...
+  const detailRef = useRef<HTMLDivElement>(null);
+  const [justOpened, setJustOpened] = useState(false);
+  useEffect(() => {
+    if (!selectedId) return;
+    setJustOpened(true);
+    const t = setTimeout(() => setJustOpened(false), 1400);
+    return () => clearTimeout(t);
+  }, [selectedId]);
+
+  // ...but only scroll once the report has finished loading, so we scroll to the
+  // full-height panel (scrolling during the loading spinner gets cancelled by the
+  // reflow when the report renders in).
+  useEffect(() => {
+    if (selectedId && !detailLoading && wp) {
+      detailRef.current?.scrollIntoView({ block: 'start' });
+    }
+  }, [selectedId, detailLoading, wp]);
 
   return (
     <PageContainer title="Waypoint Analysis">
@@ -74,6 +91,7 @@ export default function TTAWaypoints() {
         <p className="text-xs text-gray-500 mb-4">
           Every waypoint ever seen in GPS data is stored here with its accumulated behaviour pattern — new waypoints
           register automatically on every upload. These stored patterns feed route analysis, driver analysis and ETA models.
+          <span className="text-cyan-400 font-medium"> Click any row to open its full analysis report ↓</span>
         </p>
         <DataTable
           columns={[
@@ -103,7 +121,7 @@ export default function TTAWaypoints() {
 
       {/* Drill-down */}
       {selectedId && (
-        <div className="bg-gray-900 rounded-xl border border-blue-900/60 p-5">
+        <div ref={detailRef} className={`bg-gray-900 rounded-xl border p-5 scroll-mt-4 transition-all duration-500 ${justOpened ? 'border-cyan-500 ring-2 ring-cyan-500/40' : 'border-blue-900/60'}`}>
           {detailLoading ? <Spinner /> : wp && (
             <>
               <div className="flex items-start justify-between flex-wrap gap-3 mb-4">
@@ -119,57 +137,7 @@ export default function TTAWaypoints() {
                 <button onClick={() => setSelectedId(null)} className="text-xs text-gray-500 hover:text-gray-300">✕ close</button>
               </div>
 
-              <div className="grid grid-cols-2 md:grid-cols-6 gap-3 mb-5">
-                <div className="bg-gray-800/50 rounded-lg p-3"><p className="text-xs text-gray-500 mb-1">Standstill</p><p className="text-lg font-bold text-amber-400">{formatDuration(wp.stopped_min)}</p></div>
-                <div className="bg-gray-800/50 rounded-lg p-3"><p className="text-xs text-gray-500 mb-1">Moving Time</p><p className="text-lg font-bold text-blue-400">{formatDuration(wp.moving_min)}</p></div>
-                <div className="bg-gray-800/50 rounded-lg p-3"><p className="text-xs text-gray-500 mb-1">Stop Events</p><p className="text-lg font-bold text-gray-100">{wp.stop_events}</p></div>
-                <div className="bg-gray-800/50 rounded-lg p-3"><p className="text-xs text-gray-500 mb-1">Avg Stop</p><p className="text-lg font-bold text-gray-100">{formatDuration(wp.avg_stop_min)}</p></div>
-                <div className="bg-gray-800/50 rounded-lg p-3"><p className="text-xs text-gray-500 mb-1">Longest Stop</p><p className="text-lg font-bold text-red-400">{formatDuration(wp.longest_stop_min)}</p></div>
-                <div className="bg-gray-800/50 rounded-lg p-3"><p className="text-xs text-gray-500 mb-1">Trips / Vehicles</p><p className="text-lg font-bold text-gray-100">{wp.total_trips} / {wp.total_vehicles}</p></div>
-              </div>
-
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-5">
-                <div>
-                  <BarChart
-                    data={(wp.hour_profile ?? []).map((v: number, h: number) => ({ hour: `${h}`, min: v }))}
-                    xKey="hour" series={[{ key: 'min', color: '#f59e0b', label: 'Standstill min' }]} height={200} />
-                  <p className="text-center text-xs text-gray-500">When trucks stand here — by hour of day</p>
-                </div>
-                <div>
-                  <BarChart
-                    data={(wp.dow_profile ?? []).map((v: number, d: number) => ({ day: DOW[d], min: v }))}
-                    xKey="day" series={[{ key: 'min', color: '#8b5cf6', label: 'Standstill min' }]} height={200} />
-                  <p className="text-center text-xs text-gray-500">By day of week</p>
-                </div>
-                <div>
-                  {wp.d_lat && wp.d_long && (
-                    <LeafletTrackMap
-                      points={[
-                        { lat: Number(wp.d_lat), lng: Number(wp.d_long), moving: false },
-                        { lat: Number(wp.d_lat) + 0.0001, lng: Number(wp.d_long) + 0.0001, moving: false },
-                      ]}
-                      hotZones={[{ lat: Number(wp.d_lat), lng: Number(wp.d_long), minutes: Number(wp.stopped_min) || 1, label: wp.s_wpnt, reason: 'Halt' }]}
-                      height={200}
-                    />
-                  )}
-                </div>
-              </div>
-
-              <h3 className="text-sm font-semibold text-gray-300 mb-2 flex items-center gap-2">
-                <RouteIcon className="w-4 h-4 text-blue-400" /> Trips through this waypoint
-              </h3>
-              <DataTable
-                columns={[
-                  { key: 'i_trip_no', label: 'Trip', render: (r: any) => <span className="text-blue-400">{r.i_trip_no}</span> },
-                  { key: 'vehicle', label: 'Vehicle' },
-                  { key: 'route', label: 'Route' },
-                  { key: 'driver', label: 'Driver' },
-                  { key: 'first_ping', label: 'Arrived', render: (r: any) => formatDateTime(r.first_ping) },
-                  { key: 'stopped_min', label: 'Stood Here', render: (r: any) => <span className="text-amber-400">{formatDuration(r.stopped_min)}</span> },
-                  { key: 'pings', label: 'Pings' },
-                ]}
-                data={detail?.visits ?? []}
-              />
+              <WaypointReport wp={wp} visits={detail?.visits ?? []} />
             </>
           )}
         </div>
