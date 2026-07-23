@@ -6,6 +6,7 @@ import LeafletTrackMap from './LeafletTrackMap';
 import { formatDuration, formatDateTime, formatNumber } from '../../lib/formatters';
 import { analyzeWaypoint } from '../../lib/waypointAnalysis';
 import type { WaypointLike, WaypointVisit, Zone } from '../../lib/waypointAnalysis';
+import { useDrillDown } from '../../context/DrillDownContext';
 
 const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -20,12 +21,13 @@ const SEV_STYLE: Record<string, { bg: string; text: string; ring: string }> = {
   expected: { bg: 'bg-blue-500/15', text: 'text-blue-400', ring: 'ring-blue-500/30' },
 };
 
-function Mini({ label, value, sub, accent = 'text-gray-100' }:
-  { label: string; value: React.ReactNode; sub?: string; accent?: string }) {
+function Mini({ label, value, sub, accent = 'text-gray-100', onClick }:
+  { label: string; value: React.ReactNode; sub?: string; accent?: string; onClick?: () => void }) {
   return (
-    <div className="bg-gray-800/50 rounded-lg p-3">
+    <div onClick={onClick}
+      className={`bg-gray-800/50 rounded-lg p-3 ${onClick ? 'cursor-pointer hover:bg-gray-800 transition-colors ring-1 ring-transparent hover:ring-cyan-500/30' : ''}`}>
       <p className="text-[11px] text-gray-500 mb-1">{label}</p>
-      <p className={`text-lg font-bold leading-tight ${accent}`}>{value}</p>
+      <p className={`text-lg font-bold leading-tight ${accent} ${onClick ? 'underline decoration-dotted underline-offset-4' : ''}`}>{value}</p>
       {sub && <p className="text-[10px] text-gray-500 mt-0.5">{sub}</p>}
     </div>
   );
@@ -64,6 +66,24 @@ export default function WaypointReport({ wp, visits }:
   { wp: WaypointLike & Record<string, any>; visits: WaypointVisit[] }) {
   const a = analyzeWaypoint(wp, visits);
   const sev = SEV_STYLE[a.severity] || SEV_STYLE.moderate;
+  const { open } = useDrillDown();
+
+  // Drill-down: reveal the actual vehicles/trips behind the "N trips / M vehicles"
+  // count as a clickable table — each row opens that trip.
+  const openVisits = () => open({
+    title: `Vehicles caught at ${wp.s_wpnt}`,
+    subtitle: `${a.detained.length} detained · ${a.passThrough.length} passed through`,
+    columns: [
+      { key: 'vehicle', label: 'Vehicle', render: (r: WaypointVisit) => r.vehicle || '—' },
+      { key: 'route', label: 'Route', render: (r: WaypointVisit) => r.route || '—' },
+      { key: 'driver', label: 'Driver', render: (r: WaypointVisit) => r.driver || '—' },
+      { key: 'first_ping', label: 'Arrived', render: (r: WaypointVisit) => formatDateTime(r.first_ping) },
+      { key: 'stopped_min', label: 'Stood here', align: 'right', render: (r: WaypointVisit) => formatDuration(r.stopped_min) },
+    ],
+    rowLink: (r: WaypointVisit) => r.i_trip_no ? `/trips/${r.i_trip_no}` : null,
+    rows: [...a.detained, ...a.passThrough],
+    empty: 'No trip-level visits stored for this waypoint.',
+  });
   const ZIcon = ZONE_ICON[a.zone];
   const hours = (wp.hour_profile && wp.hour_profile.length === 24) ? wp.hour_profile.map(Number) : new Array(24).fill(0);
   const dow = (wp.dow_profile && wp.dow_profile.length === 7) ? wp.dow_profile.map(Number) : new Array(7).fill(0);
@@ -101,7 +121,7 @@ export default function WaypointReport({ wp, visits }:
         <Mini label="Moving time" value={formatDuration(wp.moving_min)} accent="text-blue-400" sub="rolling through" />
         <Mini label="Stop events" value={wp.stop_events ?? '-'} sub={a.fragmentation >= 5 ? 'fragmented / queue' : 'sustained'} />
         <Mini label="Avg stop" value={formatDuration(wp.avg_stop_min)} sub={`longest ${formatDuration(wp.longest_stop_min)}`} accent="text-gray-100" />
-        <Mini label="Trips / vehicles" value={`${wp.total_trips ?? '-'} / ${wp.total_vehicles ?? '-'}`} sub={`${a.detained.length} detained, ${a.passThrough.length} passed`} />
+        <Mini label="Trips / vehicles" value={`${wp.total_trips ?? '-'} / ${wp.total_vehicles ?? '-'}`} sub={`${a.detained.length} detained, ${a.passThrough.length} passed · click to list`} onClick={openVisits} />
         <Mini label="Dominant vehicle" value={a.topVehicle || '-'} accent="text-gray-100" sub={a.topVehicle ? `${Math.round(a.topVehicleShare * 100)}% of standstill` : undefined} />
       </div>
 

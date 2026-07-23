@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import Sidebar from './components/layout/Sidebar';
 import Spinner from './components/ui/Spinner';
 import { ConsignorProvider } from './context/ConsignorContext';
+import { DrillDownProvider } from './context/DrillDownContext';
 import { parseConsignorPath } from './lib/consignor';
 
 const Dashboard = lazy(() => import('./pages/Dashboard'));
@@ -57,6 +58,7 @@ export default function App() {
   return (
     <BrowserRouter basename={basename}>
       <ConsignorProvider>
+      <DrillDownProvider>
       <div className="flex min-h-screen bg-gray-950 text-gray-100">
         <Sidebar />
         <main className="flex-1 overflow-y-auto p-6">
@@ -116,6 +118,7 @@ export default function App() {
           </Suspense>
         </main>
       </div>
+      </DrillDownProvider>
       </ConsignorProvider>
     </BrowserRouter>
   );

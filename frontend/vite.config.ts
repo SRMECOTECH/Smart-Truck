@@ -3,13 +3,28 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'node:path'
 
-// Read FRONTEND_PORT from the project-root .env (one level up). Keeps the
-// frontend port a single-source-of-truth alongside API_PORT / ML_SERVICE_PORT.
+// Ports are a single source of truth in the project-root .env
+// (API_PORT / ML_SERVICE_PORT / FRONTEND_PORT). The UI port and the API base
+// URLs the frontend talks to are all derived from there, so changing a port in
+// one place updates everything — no hard-coded ports drifting out of sync.
 export default defineConfig(({ mode }) => {
-  const rootEnv = loadEnv(mode, path.resolve(__dirname, '..'), '')
-  const port = Number(rootEnv.FRONTEND_PORT || process.env.FRONTEND_PORT || 5175)
+  const env = loadEnv(mode, path.resolve(__dirname, '..'), '')
+  const pick = (k: string, d: string) => env[k] || process.env[k] || d
+
+  const frontendPort = Number(pick('FRONTEND_PORT', '5173'))
+  const apiPort = pick('API_PORT', '8000')
+  const mlPort = pick('ML_SERVICE_PORT', '8001')
+
+  // Explicit VITE_API_URL / VITE_ML_URL win; otherwise derive from the ports.
+  const apiUrl = env.VITE_API_URL || `http://localhost:${apiPort}/api/v1`
+  const mlUrl = env.VITE_ML_URL || env.ML_SERVICE_URL || `http://localhost:${mlPort}`
+
   return {
     plugins: [react(), tailwindcss()],
-    server: { port, strictPort: true },
+    server: { port: frontendPort, strictPort: true },
+    define: {
+      'import.meta.env.VITE_API_URL': JSON.stringify(apiUrl),
+      'import.meta.env.VITE_ML_URL': JSON.stringify(mlUrl),
+    },
   }
 })

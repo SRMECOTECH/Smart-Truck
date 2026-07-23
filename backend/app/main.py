@@ -128,3 +128,11 @@ def api_root():
             },
         },
     }
+
+
+if __name__ == "__main__":
+    # Launch on the configured host/port so the backend port stays adjustable
+    # from the root .env: `python -m backend.app.main` (or set API_PORT).
+    import uvicorn
+
+    uvicorn.run("backend.app.main:app", host=settings.API_HOST, port=settings.API_PORT, reload=False)

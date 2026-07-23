@@ -1,8 +1,11 @@
 import axios from 'axios';
 import { parseConsignorPath, CONSIGNOR_PARAM } from '../lib/consignor';
 
+// VITE_API_URL / VITE_ML_URL are injected by vite.config.ts, derived from the
+// root .env ports (API_PORT / ML_SERVICE_PORT). The literals below are only a
+// last-resort fallback and must match the default ports in those configs.
 export const backendApi = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8090/api/v1',
+  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1',
   timeout: 30000,
 });
 

@@ -49,6 +49,7 @@ function Mini({ label, value, sub, accent = 'text-gray-100' }:
 export default function PlantDelaySection({ tripNo }: { tripNo: number | string }) {
   const { data, loading, error } = useApi(() => getTTAPlantDelay(tripNo), [tripNo]);
   const [showAll, setShowAll] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   const Shell = ({ children }: { children: React.ReactNode }) => (
     <div className="bg-gray-900 rounded-xl border border-gray-800 p-5 mb-6">
@@ -116,6 +117,16 @@ export default function PlantDelaySection({ tripNo }: { tripNo: number | string 
         </div>
       </div>
 
+      {/* Collapsible: headline (verdict) stays above; the full breakdown is a dropdown */}
+      <button onClick={() => setExpanded(v => !v)}
+        className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-medium text-gray-400 hover:text-gray-200 border border-gray-800 bg-gray-800/40 mb-5">
+        {expanded
+          ? <><ChevronUp className="w-4 h-4" /> Hide breakdown</>
+          : <><ChevronDown className="w-4 h-4" /> Show full breakdown — KPIs, station leaderboard &amp; AI insight</>}
+      </button>
+
+      {expanded && (
+      <>
       {/* KPI strip */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-5">
         <Mini label="Origin window" value={formatDuration(k.origin_window_min)} sub="first ping → left plant region" />
@@ -226,6 +237,8 @@ export default function PlantDelaySection({ tripNo }: { tripNo: number | string 
             </p>
           )}
         </div>
+      )}
+      </>
       )}
     </Shell>
   );
