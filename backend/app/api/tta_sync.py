@@ -66,6 +66,18 @@ def sync_runs(limit: int = 10, conn=Depends(get_db)):
     return {"runs": get_recent_runs(conn, min(max(limit, 1), 100))}
 
 
+@router.get("/logs")
+def sync_logs(limit: int = 200, kind: str = "", errors_only: bool = False):
+    """Today's ETL event log: each external call's payload (secrets masked),
+    time, response status and exception detail. Only same-day logs are kept."""
+    from backend.app.services.etl_log import read_events
+    return read_events(
+        limit=min(max(limit, 1), 2000),
+        kind=kind or None,
+        status_filter="error" if errors_only else None,
+    )
+
+
 # ---- Screen-editable schedule config ----------------------------------- #
 
 class SyncSettingsBody(BaseModel):

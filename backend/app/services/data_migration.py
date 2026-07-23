@@ -778,6 +778,151 @@ def refresh_all_summaries(conn) -> dict:
 
 
 # ============================================
+# INCREMENTAL SUMMARY REFRESH (scoped to touched entities)
+# ============================================
+
+_INCR_BASE_WHERE = ("t.eta_data_status = 'available' "
+                    "AND t.trip_duration_minutes IS NOT NULL AND t.trip_duration_minutes > 0")
+
+
+def refresh_summaries_incremental(conn, affected: dict) -> dict:
+    """Rebuild ONLY the summary rows for entities an ingest actually touched,
+    recomputing each fully from ALL its trips in the DB — so nothing is lost.
+
+    For every touched entity we DELETE its summary rows then re-INSERT both the
+    cnr_id=0 rollup row and the per-consignor rows, exactly like
+    refresh_all_summaries but filtered. Because each entity is recomputed from
+    scratch, previously-ingested trips are always included; untouched entities
+    keep their existing (correct) rows.
+
+    `affected` keys (values are iterables; falsy entries ignored):
+        driver_ids, vehicle_ids, customer_ids,
+        routes  -> (origin_id, destination_id) pairs,
+        dates   -> date/datetime of trip_start
+    """
+    driver_ids = sorted({i for i in affected.get("driver_ids", ()) if i})
+    vehicle_ids = sorted({i for i in affected.get("vehicle_ids", ()) if i})
+    routes = sorted({(o, d) for (o, d) in affected.get("routes", ()) if o and d})
+    dates = sorted({(x.date() if hasattr(x, "date") else x)
+                    for x in affected.get("dates", ()) if x})
+    bw = _INCR_BASE_WHERE
+    results = {}
+
+    # ---- driver_summary (PK: driver_id, cnr_id) ----
+    if driver_ids:
+        ph = ",".join(["%s"] * len(driver_ids))
+        cols = ("driver_id, driver_name, driver_mobile, total_trips, eta_met_count, "
+                "eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
+                "avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, "
+                "avg_eta_delay_min, cnr_id")
+        exprs = ("d.id, d.name, d.mobile1, COUNT(*), "
+                 "SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END), "
+                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2), "
+                 "ROUND(AVG(t.trip_duration_minutes),2), ROUND(MAX(t.trip_duration_minutes),2), "
+                 "ROUND(MIN(t.trip_duration_minutes),2), ROUND(AVG(t.avg_speed_kmph),2), "
+                 "COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km),2), "
+                 "ROUND(AVG(t.trip_km),2), ROUND(AVG(t.eta_delay_minutes),2)")
+        join = "FROM trips t JOIN drivers d ON t.driver_id=d.id"
+        with conn.cursor() as cur:
+            cur.execute(f"DELETE FROM driver_summary WHERE driver_id IN ({ph})", driver_ids)
+            cur.execute(f"INSERT INTO driver_summary ({cols}) SELECT {exprs}, 0 {join} "
+                        f"WHERE {bw} AND d.id IN ({ph}) GROUP BY d.id,d.name,d.mobile1", driver_ids)
+            n = cur.rowcount
+            cur.execute(f"INSERT INTO driver_summary ({cols}) SELECT {exprs}, t.cnr_id {join} "
+                        f"WHERE {bw} AND t.cnr_id IS NOT NULL AND d.id IN ({ph}) "
+                        f"GROUP BY d.id,d.name,d.mobile1,t.cnr_id", driver_ids)
+            results["driver_summary"] = n + cur.rowcount
+        conn.commit()
+
+    # ---- vehicle_summary (PK: vehicle_id, cnr_id) ----
+    if vehicle_ids:
+        ph = ",".join(["%s"] * len(vehicle_ids))
+        cols = ("vehicle_id, asset_id, asset_type, total_trips, drivers_used, "
+                "avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate, cnr_id")
+        exprs = ("v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id), "
+                 "ROUND(AVG(t.avg_speed_kmph),2), ROUND(SUM(t.trip_km),2), ROUND(AVG(t.trip_km),2), "
+                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2)")
+        join = "FROM trips t JOIN vehicles v ON t.vehicle_id=v.id"
+        with conn.cursor() as cur:
+            cur.execute(f"DELETE FROM vehicle_summary WHERE vehicle_id IN ({ph})", vehicle_ids)
+            cur.execute(f"INSERT INTO vehicle_summary ({cols}) SELECT {exprs}, 0 {join} "
+                        f"WHERE {bw} AND v.id IN ({ph}) GROUP BY v.id,v.asset_id,v.asset_type", vehicle_ids)
+            n = cur.rowcount
+            cur.execute(f"INSERT INTO vehicle_summary ({cols}) SELECT {exprs}, t.cnr_id {join} "
+                        f"WHERE {bw} AND t.cnr_id IS NOT NULL AND v.id IN ({ph}) "
+                        f"GROUP BY v.id,v.asset_id,v.asset_type,t.cnr_id", vehicle_ids)
+            results["vehicle_summary"] = n + cur.rowcount
+        conn.commit()
+
+    # ---- route_summary + route_time_patterns (keyed by location names) ----
+    if routes:
+        pair_ph = ",".join(["(%s,%s)"] * len(routes))
+        flat = [x for pair in routes for x in pair]
+        join = ("FROM trips t JOIN locations lo ON t.origin_id=lo.id "
+                "JOIN locations ld ON t.destination_id=ld.id")
+        rs_cols = ("origin, destination, route_name, trip_count, avg_duration_min, "
+                   "avg_speed_kmph, eta_success_rate, avg_distance_km, cnr_id")
+        rs_exprs = ("lo.name, ld.name, CONCAT(lo.name,' -> ',ld.name), COUNT(*), "
+                    "ROUND(AVG(t.trip_duration_minutes),2), ROUND(AVG(t.avg_speed_kmph),2), "
+                    "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2), "
+                    "ROUND(AVG(t.trip_km),2)")
+        with conn.cursor() as cur:
+            cur.execute(f"DELETE rs FROM route_summary rs "
+                        f"JOIN locations lo ON rs.origin=lo.name JOIN locations ld ON rs.destination=ld.name "
+                        f"WHERE (lo.id, ld.id) IN ({pair_ph})", flat)
+            cur.execute(f"INSERT INTO route_summary ({rs_cols}) SELECT {rs_exprs}, 0 {join} "
+                        f"WHERE {bw} AND (t.origin_id,t.destination_id) IN ({pair_ph}) "
+                        f"GROUP BY lo.name, ld.name", flat)
+            n = cur.rowcount
+            cur.execute(f"INSERT INTO route_summary ({rs_cols}) SELECT {rs_exprs}, t.cnr_id {join} "
+                        f"WHERE {bw} AND t.cnr_id IS NOT NULL AND (t.origin_id,t.destination_id) IN ({pair_ph}) "
+                        f"GROUP BY lo.name, ld.name, t.cnr_id", flat)
+            results["route_summary"] = n + cur.rowcount
+
+            # route_time_patterns has no cnr_id dimension
+            cur.execute(f"DELETE rtp FROM route_time_patterns rtp "
+                        f"JOIN locations lo ON rtp.origin=lo.name JOIN locations ld ON rtp.destination=ld.name "
+                        f"WHERE (lo.id, ld.id) IN ({pair_ph})", flat)
+            cur.execute(
+                f"INSERT INTO route_time_patterns "
+                f"(origin, destination, hour_of_day, day_of_week, avg_duration, trip_count, eta_success_rate) "
+                f"SELECT lo.name, ld.name, HOUR(t.trip_start), DAYOFWEEK(t.trip_start), "
+                f"ROUND(AVG(t.trip_duration_minutes),2), COUNT(*), "
+                f"ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2) "
+                f"{join} WHERE t.trip_start IS NOT NULL AND t.trip_duration_minutes IS NOT NULL "
+                f"AND t.eta_data_status='available' AND (t.origin_id,t.destination_id) IN ({pair_ph}) "
+                f"GROUP BY lo.name, ld.name, HOUR(t.trip_start), DAYOFWEEK(t.trip_start) HAVING COUNT(*)>=2",
+                flat)
+            results["route_time_patterns"] = cur.rowcount
+        conn.commit()
+
+    # ---- daily_fleet_stats (PK: stat_date, cnr_id) ----
+    if dates:
+        ph = ",".join(["%s"] * len(dates))
+        cols = ("stat_date, total_trips, total_distance_km, avg_speed, eta_success_rate, "
+                "active_drivers, active_vehicles, cnr_id")
+        exprs = ("DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km),2), ROUND(AVG(t.avg_speed_kmph),2), "
+                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2), "
+                 "COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)")
+        where = ("t.trip_start IS NOT NULL AND t.eta_data_status='available' "
+                 "AND t.trip_duration_minutes IS NOT NULL")
+        with conn.cursor() as cur:
+            cur.execute(f"DELETE FROM daily_fleet_stats WHERE stat_date IN ({ph})", dates)
+            cur.execute(f"INSERT INTO daily_fleet_stats ({cols}) SELECT {exprs}, 0 FROM trips t "
+                        f"WHERE {where} AND DATE(t.trip_start) IN ({ph}) GROUP BY DATE(t.trip_start)", dates)
+            n = cur.rowcount
+            cur.execute(f"INSERT INTO daily_fleet_stats ({cols}) SELECT {exprs}, t.cnr_id FROM trips t "
+                        f"WHERE {where} AND t.cnr_id IS NOT NULL AND DATE(t.trip_start) IN ({ph}) "
+                        f"GROUP BY DATE(t.trip_start), t.cnr_id", dates)
+            results["daily_fleet_stats"] = n + cur.rowcount
+        conn.commit()
+
+    logger.info("Incremental summaries refreshed (%d drivers, %d vehicles, %d routes, %d dates): %s",
+                len(driver_ids), len(vehicle_ids), len(routes), len(dates), results)
+    return results
+
+
+# ============================================
 # CLI ENTRY POINT
 # ============================================
 

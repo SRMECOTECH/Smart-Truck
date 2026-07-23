@@ -19,13 +19,20 @@ import base64
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timedelta
 
 import requests
 
 from config.settings import settings
+from backend.app.services.etl_log import log_event
 
 logger = logging.getLogger(__name__)
+
+
+def _err_status(e) -> object:
+    r = getattr(e, "response", None)
+    return getattr(r, "status_code", None) if r is not None else None
 
 # Response field names we accept for each token (upstreams differ).
 # eTrans nests tokens under `result`: result.auth / result.refreshToken.
@@ -108,12 +115,16 @@ class TmsAuthClient:
             self._login_locked()
             return self._access_token
 
-    def invalidate(self) -> None:
+    def invalidate(self, token: str | None = None) -> None:
         """Drop the cached access token so the next get_token() refreshes.
 
-        Used by the fetch layer's 401-retry path.
+        Used by the fetch layer's 401-retry path. Pass the token that got the
+        401 so concurrent callers don't stampede: if another thread already
+        refreshed (current token differs from the failed one), this is a no-op.
         """
         with self._lock:
+            if token is not None and token != self._access_token:
+                return  # someone already rotated the token
             self._access_token = None
             self._access_expiry = _EPOCH
 
@@ -141,17 +152,26 @@ class TmsAuthClient:
         if not (settings.TMS_AUTH_URL and settings.TMS_USERNAME and settings.TMS_AUTH_KEY):
             raise TmsAuthError("TMS auth is not configured (TMS_AUTH_URL/USERNAME/AUTH_KEY)")
         logger.info("TMS login as %s", settings.TMS_USERNAME)
-        resp = requests.post(
-            settings.TMS_AUTH_URL,
-            json={
-                "username": settings.TMS_USERNAME,
-                "authKey": settings.TMS_AUTH_KEY,
-                "accessMode": settings.TMS_ACCESS_MODE,
-            },
-            timeout=settings.TMS_API_TIMEOUT,
-        )
-        resp.raise_for_status()
-        self._store_tokens(resp.json(), context="login")
+        payload = {
+            "username": settings.TMS_USERNAME,
+            "authKey": settings.TMS_AUTH_KEY,
+            "accessMode": settings.TMS_ACCESS_MODE,
+        }
+        t0 = time.perf_counter()
+        try:
+            resp = requests.post(settings.TMS_AUTH_URL, json=payload,
+                                 timeout=settings.TMS_API_TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            log_event("auth", method="POST", url=settings.TMS_AUTH_URL, payload=payload,
+                      status=_err_status(e), elapsed_ms=round((time.perf_counter() - t0) * 1000),
+                      error=str(e), detail="login")
+            raise
+        log_event("auth", method="POST", url=settings.TMS_AUTH_URL, payload=payload,
+                  status=resp.status_code, elapsed_ms=round((time.perf_counter() - t0) * 1000),
+                  detail="login")
+        self._store_tokens(data, context="login")
 
     def _refresh_locked(self) -> None:
         # No refresh endpoint published yet — fall back to a full re-login,
@@ -159,13 +179,22 @@ class TmsAuthClient:
         if not settings.TMS_REFRESH_URL:
             self._login_locked()
             return
-        resp = requests.post(
-            settings.TMS_REFRESH_URL,
-            json={"refreshToken": self._refresh_token, "refresh_token": self._refresh_token},
-            timeout=settings.TMS_API_TIMEOUT,
-        )
-        resp.raise_for_status()
-        self._store_tokens(resp.json(), context="refresh")
+        payload = {"refreshToken": self._refresh_token, "refresh_token": self._refresh_token}
+        t0 = time.perf_counter()
+        try:
+            resp = requests.post(settings.TMS_REFRESH_URL, json=payload,
+                                 timeout=settings.TMS_API_TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            log_event("auth", method="POST", url=settings.TMS_REFRESH_URL, payload=payload,
+                      status=_err_status(e), elapsed_ms=round((time.perf_counter() - t0) * 1000),
+                      error=str(e), detail="refresh")
+            raise
+        log_event("auth", method="POST", url=settings.TMS_REFRESH_URL, payload=payload,
+                  status=resp.status_code, elapsed_ms=round((time.perf_counter() - t0) * 1000),
+                  detail="refresh")
+        self._store_tokens(data, context="refresh")
 
     def _store_tokens(self, data: dict, context: str) -> None:
         access = _extract(data, _ACCESS_KEYS)

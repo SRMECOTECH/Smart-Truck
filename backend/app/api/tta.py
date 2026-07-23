@@ -422,9 +422,10 @@ def waypoints_detail(waypoint_id: int, conn=Depends(get_db)):
 
 @router.post("/waypoints/refresh")
 def waypoints_refresh(conn=Depends(get_db)):
-    """Rebuild the waypoint registry from GPS data (also runs on every ingest)."""
-    from backend.app.services.tta_waypoints import refresh_waypoints
-    return refresh_waypoints(conn)
+    """Rebuild the waypoint registry from GPS data. Runs under the shared
+    waypoint lock so it never overlaps the scheduled rebuild."""
+    from backend.app.services.tta_api_sync import run_waypoint_refresh
+    return run_waypoint_refresh(conn)
 
 
 # ----------------------------------------------------------------------

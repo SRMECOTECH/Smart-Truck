@@ -62,6 +62,7 @@ export interface SyncRun {
   trips_upserted: number;   // records into tta_trips
   gps_inserted: number;     // records into tta_trip_gps
   gps_skipped: number;
+  gps_failed: number;       // trips whose GPS was deferred for retry
   error: string | null;
   started_at: string | null;
   finished_at: string | null;
@@ -69,9 +70,32 @@ export interface SyncRun {
   created_at: string | null;
 }
 
+export interface EtlLogEvent {
+  ts: string;
+  kind: string;               // auth | trips | gps | run
+  method?: string | null;
+  url?: string | null;
+  payload?: any;
+  params?: any;
+  status?: number | string | null;
+  elapsed_ms?: number | null;
+  error?: string | null;
+  detail?: string;
+  [k: string]: any;
+}
+
+export interface EtlLog {
+  date: string;
+  file: string;
+  total: number;
+  events: EtlLogEvent[];
+}
+
 export const getSyncStatus = () => backendApi.get<SyncStatus>('/tta/sync/status');
 export const getSyncRuns = (limit = 10) =>
   backendApi.get<{ runs: SyncRun[] }>('/tta/sync/runs', { params: { limit } });
+export const getSyncLogs = (limit = 200, kind = '', errors_only = false) =>
+  backendApi.get<EtlLog>('/tta/sync/logs', { params: { limit, kind, errors_only } });
 export const getSyncSettings = () => backendApi.get<SyncSettings>('/tta/sync/settings');
 export const updateSyncSettings = (body: Partial<SyncSettings>) =>
   backendApi.put('/tta/sync/settings', body);

@@ -128,6 +128,17 @@ class Settings:
     TMS_TRIP_DATE_FORMAT: str = os.getenv("TMS_TRIP_DATE_FORMAT", "%Y/%m/%d")        # fromDate/toDate
     TMS_GPS_DATETIME_FORMAT: str = os.getenv("TMS_GPS_DATETIME_FORMAT", "%d/%m/%Y %H:%M")  # fromDt/toDt
     TMS_API_TIMEOUT: int = int(os.getenv("TMS_API_TIMEOUT", "60"))
+    # Per-trip GPS fetch is the bottleneck (one GET per trip). Pull them in
+    # parallel with a bounded thread pool. Each trip is retried on transient
+    # failure; a trip whose GPS still can't be fetched holds the watermark so
+    # the window is retried next run (no GPS is ever silently dropped).
+    TMS_GPS_WORKERS: int = int(os.getenv("TMS_GPS_WORKERS", "8"))
+    TMS_GPS_RETRIES: int = int(os.getenv("TMS_GPS_RETRIES", "3"))
+    TMS_GPS_RETRY_BACKOFF: float = float(os.getenv("TMS_GPS_RETRY_BACKOFF", "1.5"))
+    # The derived waypoint registry (a full rebuild from all GPS) is refreshed
+    # on this cadence instead of after every sync, keeping runs fast. 0 disables
+    # the scheduled rebuild (use POST /tta/waypoints/refresh on demand).
+    TMS_WAYPOINT_REFRESH_HOURS: float = float(os.getenv("TMS_WAYPOINT_REFRESH_HOURS", "6"))
 
     @property
     def TMS_ENTITY_ID_LIST(self) -> list[int]:

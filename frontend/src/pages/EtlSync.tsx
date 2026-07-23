@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import {
   Cloud, Play, Save, History, CheckCircle, XCircle, Clock, ShieldCheck, RefreshCw,
+  FileText, AlertCircle,
 } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import ProgressBar from '../components/ui/ProgressBar';
@@ -9,8 +10,45 @@ import { useApi } from '../hooks/useApi';
 import { formatNumber } from '../lib/formatters';
 import {
   getSyncStatus, getSyncSettings, updateSyncSettings, runSyncNow, startBackfill, getSyncRuns,
-  type SyncSettings, type SyncStatus, type SyncRun,
+  getSyncLogs, type SyncSettings, type SyncStatus, type SyncRun, type EtlLog, type EtlLogEvent,
 } from '../services/etlSync';
+
+const KIND_STYLE: Record<string, string> = {
+  run: 'bg-blue-900/40 text-blue-300',
+  auth: 'bg-purple-900/40 text-purple-300',
+  trips: 'bg-emerald-900/40 text-emerald-300',
+  gps: 'bg-cyan-900/40 text-cyan-300',
+};
+
+function LogRow({ e }: { e: EtlLogEvent }) {
+  const [open, setOpen] = useState(false);
+  const isErr = !!e.error || (e.status != null && e.status !== 200 && e.status !== 'ok' && e.status !== 'started' && e.status !== 'partial');
+  const hasDetail = e.payload != null || e.params != null || e.error != null;
+  return (
+    <>
+      <tr className={`border-b border-gray-800/50 ${hasDetail ? 'cursor-pointer hover:bg-gray-800/30' : ''}`}
+        onClick={() => hasDetail && setOpen(o => !o)}>
+        <td className="py-1.5 pr-3 text-gray-400 whitespace-nowrap font-mono text-xs">{(e.ts || '').slice(11, 19)}</td>
+        <td className="py-1.5 pr-3"><span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${KIND_STYLE[e.kind] || 'bg-gray-800 text-gray-300'}`}>{e.kind}{e.detail ? `:${e.detail}` : ''}</span></td>
+        <td className="py-1.5 pr-3 text-gray-400 font-mono text-xs">{e.method || ''}</td>
+        <td className="py-1.5 pr-3 text-gray-300 text-xs truncate max-w-[280px]">{e.url || (e.kind === 'run' ? `${e.trips ?? '—'} trips / ${e.gps ?? '—'} gps` : '')}</td>
+        <td className="py-1.5 pr-3 text-right">
+          <span className={`text-xs font-medium ${isErr ? 'text-red-400' : 'text-emerald-400'}`}>{e.status ?? '—'}</span>
+        </td>
+        <td className="py-1.5 pr-3 text-right text-gray-500 text-xs whitespace-nowrap">{e.elapsed_ms != null ? `${e.elapsed_ms}ms` : ''}</td>
+      </tr>
+      {open && hasDetail && (
+        <tr className="bg-gray-950/60">
+          <td colSpan={6} className="px-3 py-2">
+            {e.error && <div className="text-red-400 text-xs mb-1"><AlertCircle className="w-3 h-3 inline mr-1" />{e.error}</div>}
+            {e.payload != null && <pre className="text-[11px] text-gray-400 overflow-x-auto">payload: {JSON.stringify(e.payload)}</pre>}
+            {e.params != null && <pre className="text-[11px] text-gray-400 overflow-x-auto">params: {JSON.stringify(e.params)}</pre>}
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
 
 function fmtDt(s?: string | null) {
   if (!s) return '—';
@@ -32,6 +70,10 @@ export default function EtlSync() {
   const status = usePolling<SyncStatus>(() => getSyncStatus(), 4000, true);
   const runsResp = usePolling<{ runs: SyncRun[] }>(() => getSyncRuns(10), 5000, true);
   const runs = runsResp?.runs || [];
+  const [logKind, setLogKind] = useState('');
+  const [logErrorsOnly, setLogErrorsOnly] = useState(false);
+  const logResp = usePolling<EtlLog>(() => getSyncLogs(300, logKind, logErrorsOnly), 4000, true);
+  const logEvents = logResp?.events || [];
 
   // Editable schedule form (seeded once from the server)
   const [form, setForm] = useState<SyncSettings | null>(null);
@@ -174,7 +216,7 @@ export default function EtlSync() {
                   <th className="py-2 pr-4 font-medium text-right">tta_trips</th>
                   <th className="py-2 pr-4 font-medium text-right">tta_trip_gps</th>
                   <th className="py-2 pr-4 font-medium text-right">dup-skipped</th>
-                  <th className="py-2 pr-4 font-medium text-right">blocks</th>
+                  <th className="py-2 pr-4 font-medium text-right">GPS deferred</th>
                   <th className="py-2 pr-4 font-medium text-right">took</th>
                 </tr>
               </thead>
@@ -184,14 +226,18 @@ export default function EtlSync() {
                     <td className="py-2 pr-4 text-gray-300 whitespace-nowrap">{fmtDt(r.started_at || r.created_at)}</td>
                     <td className="py-2 pr-4 text-gray-400">{r.trigger_type}</td>
                     <td className="py-2 pr-4">
-                      <span className={`px-2 py-0.5 rounded-full text-xs ${r.status === 'ok' ? 'bg-emerald-900/40 text-emerald-400' : 'bg-red-900/40 text-red-400'}`}>
+                      <span className={`px-2 py-0.5 rounded-full text-xs ${
+                        r.status === 'ok' ? 'bg-emerald-900/40 text-emerald-400'
+                        : r.status === 'partial' ? 'bg-amber-900/40 text-amber-400'
+                        : 'bg-red-900/40 text-red-400'}`}
+                        title={r.status === 'partial' ? 'Some GPS deferred — window will be retried automatically' : undefined}>
                         {r.status}
                       </span>
                     </td>
                     <td className="py-2 pr-4 text-right text-emerald-400 font-medium">{formatNumber(r.trips_upserted)}</td>
                     <td className="py-2 pr-4 text-right text-emerald-400 font-medium">{formatNumber(r.gps_inserted)}</td>
                     <td className="py-2 pr-4 text-right text-amber-400">{formatNumber(r.gps_skipped)}</td>
-                    <td className="py-2 pr-4 text-right text-gray-400">{formatNumber(r.blocks_fetched)}</td>
+                    <td className={`py-2 pr-4 text-right ${r.gps_failed > 0 ? 'text-amber-400 font-medium' : 'text-gray-500'}`}>{formatNumber(r.gps_failed || 0)}</td>
                     <td className="py-2 pr-4 text-right text-gray-400 whitespace-nowrap">{r.elapsed_seconds != null ? `${Math.round(r.elapsed_seconds)}s` : '—'}</td>
                   </tr>
                 ))}
@@ -298,6 +344,51 @@ export default function EtlSync() {
             {backfill.errors && backfill.errors.length > 0 && (
               <p className="text-red-400 text-xs mt-2">{backfill.errors.length} chunk error(s): {backfill.errors[0]}</p>
             )}
+          </div>
+        )}
+      </div>
+
+      {/* ---- ETL event log (today only) ---- */}
+      <div className="bg-gray-900 rounded-xl border border-gray-800 p-5 mt-5">
+        <div className="flex items-center justify-between mb-1 flex-wrap gap-2">
+          <div className="flex items-center gap-2">
+            <FileText className="w-5 h-5 text-blue-400" />
+            <h2 className="text-lg font-semibold text-white">ETL Log</h2>
+            <span className="text-xs text-gray-500">today only · {logResp?.total ?? 0} events</span>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            {['', 'run', 'auth', 'trips', 'gps'].map(k => (
+              <button key={k || 'all'} onClick={() => setLogKind(k)}
+                className={`px-2 py-1 rounded ${logKind === k ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-400 hover:text-gray-200'}`}>
+                {k || 'all'}
+              </button>
+            ))}
+            <label className="flex items-center gap-1 text-gray-400 ml-1 cursor-pointer">
+              <input type="checkbox" checked={logErrorsOnly} onChange={e => setLogErrorsOnly(e.target.checked)} className="accent-red-600" />
+              errors only
+            </label>
+          </div>
+        </div>
+        <p className="text-[11px] text-gray-600 mb-3">Each external call's payload (secrets masked), time, response status and exception. Click a row for payload detail. {logResp?.file && <span className="font-mono">{logResp.file}</span>}</p>
+        {logEvents.length === 0 ? (
+          <p className="text-gray-500 text-sm">No events today yet.</p>
+        ) : (
+          <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+            <table className="w-full text-sm">
+              <thead className="sticky top-0 bg-gray-900">
+                <tr className="text-left text-xs text-gray-500 uppercase tracking-wider border-b border-gray-800">
+                  <th className="py-2 pr-3 font-medium">Time</th>
+                  <th className="py-2 pr-3 font-medium">Kind</th>
+                  <th className="py-2 pr-3 font-medium">Method</th>
+                  <th className="py-2 pr-3 font-medium">URL / summary</th>
+                  <th className="py-2 pr-3 font-medium text-right">Status</th>
+                  <th className="py-2 pr-3 font-medium text-right">Elapsed</th>
+                </tr>
+              </thead>
+              <tbody>
+                {logEvents.map((e, i) => <LogRow key={`${e.ts}-${i}`} e={e} />)}
+              </tbody>
+            </table>
           </div>
         )}
       </div>

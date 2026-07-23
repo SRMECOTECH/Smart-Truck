@@ -422,8 +422,14 @@ def _lookup_or_insert(cur, select_sql, select_params, insert_sql, insert_params)
     return cur.lastrowid
 
 
-def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> None:
-    """Mirror one TTA trip into drivers/vehicles/locations/customers/trips."""
+def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> dict:
+    """Mirror one TTA trip into drivers/vehicles/locations/customers/trips.
+
+    Returns the set of legacy entities this trip touches (driver/vehicle/route/
+    customer/date) — INCLUDING the trip's prior values when it already existed —
+    so the caller can incrementally refresh exactly those summary rows without
+    losing data on a re-sync that moves the trip.
+    """
     # --- Dimensions ---
     driver_name = trip_row["s_driver_name"] or UNKNOWN_DRIVER
     mobile = trip_row["s_driver_mobile_no"]
@@ -519,7 +525,31 @@ def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> None:
         "cnr_id": trip_row["i_cnr_id"],
         "created_by": trip_row["s_created_by"],
     }
+    # Capture prior FKs BEFORE the upsert, so a re-sync that MOVES this trip
+    # (different driver/vehicle/route/date) also refreshes the entity it left.
+    cur.execute(
+        "SELECT driver_id, vehicle_id, origin_id, destination_id, customer_id, "
+        "DATE(trip_start) AS d FROM trips WHERE dispatch_entry_no=%s",
+        (row["dispatch_entry_no"],),
+    )
+    prev = cur.fetchone()
+
     _upsert(cur, "trips", row, key="dispatch_entry_no")
+
+    affected = {
+        "driver_ids": {driver_id},
+        "vehicle_ids": {vehicle_id},
+        "customer_ids": {customer_id},
+        "routes": {(origin_id, dest_id)},
+        "dates": {trip_start.date() if trip_start else None},
+    }
+    if prev:
+        affected["driver_ids"].add(prev["driver_id"])
+        affected["vehicle_ids"].add(prev["vehicle_id"])
+        affected["customer_ids"].add(prev["customer_id"])
+        affected["routes"].add((prev["origin_id"], prev["destination_id"]))
+        affected["dates"].add(prev["d"])
+    return affected
 
 
 # ============================================
@@ -552,8 +582,15 @@ def _upsert(cur, table: str, row: dict, key: str):
     cur.execute(sql, [row[c] for c in cols])
 
 
-def ingest_blocks(conn, blocks: list[dict]) -> dict:
-    """Insert parsed blocks into consignors / tta_trips / tta_trip_metrics / tta_trip_gps."""
+def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = True) -> dict:
+    """Insert parsed blocks into consignors / tta_trips / tta_trip_metrics / tta_trip_gps.
+
+    refresh_waypoint_registry: when True (default, e.g. file uploads) the derived
+    waypoint registry is rebuilt inline. The scheduled API sync passes False and
+    refreshes the registry on its own lower-frequency cadence, so per-run ingest
+    stays fast. Raw trips + GPS are always fully stored either way — the registry
+    is derived from tta_trip_gps and can be rebuilt any time without data loss.
+    """
     total_gps = sum(len(b["gps"]) for b in blocks)
     _update(running=True, phase="ingesting", total_rows=total_gps or len(blocks),
             processed_rows=0, inserted=0, skipped=0, percent=0,
@@ -562,6 +599,10 @@ def ingest_blocks(conn, blocks: list[dict]) -> dict:
     summary = {"trips_upserted": 0, "consignors_upserted": 0,
                "gps_inserted": 0, "gps_skipped": 0,
                "legacy_trips_synced": 0, "errors": []}
+    # Entities touched this ingest — drives the incremental summary refresh so we
+    # only rebuild what changed, without losing anything.
+    affected = {"driver_ids": set(), "vehicle_ids": set(),
+                "customer_ids": set(), "routes": set(), "dates": set()}
     try:
         with conn.cursor() as cur:
             for block in blocks:
@@ -590,7 +631,9 @@ def ingest_blocks(conn, blocks: list[dict]) -> dict:
                 # 4. Legacy sync — the trip shows up in Trips/Routes/Drivers
                 #    exactly like the Excel/CSV migration path
                 try:
-                    _sync_legacy_trip(cur, trip_row, metrics_row)
+                    touched = _sync_legacy_trip(cur, trip_row, metrics_row)
+                    for k, vals in touched.items():
+                        affected[k].update(v for v in vals if v)
                     summary["legacy_trips_synced"] += 1
                 except Exception as e:
                     summary["errors"].append(f"Legacy sync failed for trip {trip_no}: {e}")
@@ -616,8 +659,11 @@ def ingest_blocks(conn, blocks: list[dict]) -> dict:
                                 gps_points=summary["gps_inserted"])
                 conn.commit()
 
-        # 6. Waypoint registry: auto-discover new waypoints + accumulate patterns
-        if summary["gps_inserted"] > 0 or summary["trips_upserted"] > 0:
+        # 6. Waypoint registry: auto-discover new waypoints + accumulate patterns.
+        #    Skipped by the scheduled sync (refresh_waypoint_registry=False) — a
+        #    full rebuild from all GPS is too slow for the per-run critical path;
+        #    it runs on its own cadence instead. Raw GPS is already persisted.
+        if refresh_waypoint_registry and (summary["gps_inserted"] > 0 or summary["trips_upserted"] > 0):
             _update(phase="refreshing_waypoints")
             try:
                 from backend.app.services.tta_waypoints import refresh_waypoints
@@ -626,12 +672,15 @@ def ingest_blocks(conn, blocks: list[dict]) -> dict:
                 summary["errors"].append(f"Waypoint refresh failed: {e}")
                 logger.exception("Waypoint refresh failed")
 
-        # 7. Refresh summary tables so Dashboard/Routes/Drivers reflect the data
+        # 7. Refresh summary tables so Dashboard/Routes/Drivers reflect the data.
+        #    Incremental: rebuild only the entities this ingest touched (each
+        #    recomputed in full from all its trips → nothing lost), instead of a
+        #    full DELETE+rebuild of every summary table.
         if summary["legacy_trips_synced"] > 0:
             _update(phase="refreshing_summaries")
             try:
-                from backend.app.services.data_migration import refresh_all_summaries
-                summary["summaries"] = refresh_all_summaries(conn)
+                from backend.app.services.data_migration import refresh_summaries_incremental
+                summary["summaries"] = refresh_summaries_incremental(conn, affected)
             except Exception as e:
                 summary["errors"].append(f"Summary refresh failed: {e}")
                 logger.exception("Summary refresh failed")
