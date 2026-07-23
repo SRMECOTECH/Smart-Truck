@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Users, BookOpen, HelpCircle, Zap, Cpu, Star, TrendingUp, Clock, Target, Award, Route } from 'lucide-react';
+import { Users, BookOpen, HelpCircle, Cpu, Star, Award, Route } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import PageContainer from '../../components/layout/PageContainer';
 import ModelPageHeader from '../../components/ml/ModelPageHeader';

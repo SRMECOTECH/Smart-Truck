@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { BarChart3, Clock, Gauge, Target, TrendingUp, Route } from 'lucide-react';
+import { Clock, Gauge, Target, TrendingUp, Route } from 'lucide-react';
 import { getRouteStats } from '../../services/locations';
-import { formatDuration, formatDistance, formatSpeed, formatPercent, formatDateTime } from '../../lib/formatters';
+import { formatDuration, formatDistance, formatSpeed, formatPercent } from '../../lib/formatters';
 
 interface Props {
   origin: string;

@@ -1,10 +1,9 @@
 import { useState, useEffect } from 'react';
-import { Building2, BookOpen, HelpCircle, Zap, Cpu, Search, TrendingUp, ArrowUpRight, ArrowDownRight, Minus, Calendar, BarChart3 } from 'lucide-react';
+import { Building2, BookOpen, HelpCircle, Zap, Cpu, Search, ArrowUpRight, ArrowDownRight, Minus } from 'lucide-react';
 import PageContainer from '../../components/layout/PageContainer';
 import ModelPageHeader from '../../components/ml/ModelPageHeader';
 import InfoCard from '../../components/ml/InfoCard';
 import FeaturePills from '../../components/ml/FeaturePills';
-import Badge from '../../components/ui/Badge';
 import { getClients, getClientProfile } from '../../services/ml';
 
 const FEATURES = [

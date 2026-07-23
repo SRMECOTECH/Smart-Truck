@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { MapPin, Users, Truck, Gauge, Target, TrendingUp, Clock, ShieldCheck, AlertTriangle, Brain, Route, Building2, Sparkles, ArrowRight, Search } from 'lucide-react';
+import { MapPin, Users, Truck, Gauge, Target, TrendingUp, Clock, ShieldCheck, AlertTriangle, Brain, Sparkles, ArrowRight, Search } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import KPICard from '../components/ui/KPICard';
 import AreaChart from '../components/charts/AreaChart';
@@ -115,7 +115,7 @@ function QuickQuery() {
 
       {result?.type === 'recommend' && (
         <div className="mt-3 space-y-1.5 animate-scale-in">
-          {(result.data?.experienced_on_route || []).slice(0, 3).map((d: any, i: number) => (
+          {(result.data?.experienced_on_route || []).slice(0, 3).map((d: any) => (
             <div key={d.driver_id} onClick={() => navigate(`/drivers/${d.driver_id}`)}
               className="flex items-center justify-between bg-cyan-900/15 rounded-lg border border-cyan-800/25 px-3 py-2 cursor-pointer hover:bg-cyan-900/25 transition-colors">
               <div>

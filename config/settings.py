@@ -50,7 +50,7 @@ class Settings:
 
     # --- API ---
     API_HOST: str = os.getenv("API_HOST", "0.0.0.0")
-    API_PORT: int = int(os.getenv("API_PORT", "8000"))
+    API_PORT: int = int(os.getenv("API_PORT", "8090"))
     ML_SERVICE_URL: str = os.getenv("ML_SERVICE_URL", "http://localhost:8001")
     ML_SERVICE_PORT: int = int(os.getenv("ML_SERVICE_PORT", "8001"))
 
@@ -91,6 +91,71 @@ class Settings:
     MYSQL_BIN_DIR: str = os.getenv(
         "MYSQL_BIN_DIR", r"C:\Program Files\MySQL\MySQL Server 8.0\bin"
     )
+
+    # --- TMS source API (scheduled sync) ---
+    # Pulls trip + GPS data from the upstream TMS on an interval, as an
+    # alternative to CSV/Excel upload. The upstream exposes a JWT auth API
+    # (access token valid ~10 min + refresh token); the pipeline logs in,
+    # caches the tokens and auto-refreshes before expiry. See
+    # backend/app/services/tms_auth.py and tta_api_sync.py.
+    #
+    # Auth — eTrans /auth/authenticate: POST {username, authKey, accessMode}
+    #   -> result.auth (access JWT, ~10 min), result.refreshToken, result.expiration (epoch ms)
+    TMS_AUTH_URL: str = os.getenv(
+        "TMS_AUTH_URL", "https://v7.etranssolutions.com:9083/auth/authenticate"
+    )
+    TMS_REFRESH_URL: str = os.getenv("TMS_REFRESH_URL", "")     # token-refresh endpoint (if provided; else re-login)
+    TMS_USERNAME: str = os.getenv("TMS_USERNAME", "")
+    TMS_AUTH_KEY: str = os.getenv("TMS_AUTH_KEY", "")            # secret — never logged / masked in /config
+    TMS_ACCESS_MODE: str = os.getenv("TMS_ACCESS_MODE", "EXT")
+    # Refresh the access token this many seconds BEFORE its expiry.
+    TMS_TOKEN_SKEW_SECONDS: int = int(os.getenv("TMS_TOKEN_SKEW_SECONDS", "60"))
+    # Fallback access-token lifetime (sec) used only when the JWT carries no exp.
+    TMS_TOKEN_TTL_SECONDS: int = int(os.getenv("TMS_TOKEN_TTL_SECONDS", "600"))
+    # Data — eTrans endpoints (base host, no trailing slash)
+    TMS_API_BASE_URL: str = os.getenv("TMS_API_BASE_URL", "")
+    # Trip report: POST {base}{TMS_TRIP_ENDPOINT}/{entity_id}, JSON body with a
+    # fromDate/toDate window; returns a flat array of TTA trip records.
+    TMS_TRIP_ENDPOINT: str = os.getenv("TMS_TRIP_ENDPOINT", "/vehicle/track/ttaReport")
+    # GPS pings per trip: GET {base}{TMS_GPS_ENDPOINT}?vehicle=&fromDt=&toDt=
+    TMS_GPS_ENDPOINT: str = os.getenv("TMS_GPS_ENDPOINT", "/vehicle/trip-analysis/waypoints")
+    # Entity/consignor ids to pull (comma-separated). Path + payload use these.
+    TMS_ENTITY_IDS: str = os.getenv("TMS_ENTITY_IDS", "")
+    # Trip report request knobs (match the upstream report filters).
+    TMS_TRIP_STATUS: str = os.getenv("TMS_TRIP_STATUS", "Close")
+    TMS_CLOSED_REASON: str = os.getenv("TMS_CLOSED_REASON", "All")
+    # Date/time formats the upstream expects.
+    TMS_TRIP_DATE_FORMAT: str = os.getenv("TMS_TRIP_DATE_FORMAT", "%Y/%m/%d")        # fromDate/toDate
+    TMS_GPS_DATETIME_FORMAT: str = os.getenv("TMS_GPS_DATETIME_FORMAT", "%d/%m/%Y %H:%M")  # fromDt/toDt
+    TMS_API_TIMEOUT: int = int(os.getenv("TMS_API_TIMEOUT", "60"))
+
+    @property
+    def TMS_ENTITY_ID_LIST(self) -> list[int]:
+        out = []
+        for part in self.TMS_ENTITY_IDS.split(","):
+            part = part.strip()
+            if part:
+                try:
+                    out.append(int(part))
+                except ValueError:
+                    pass
+        return out
+    # Schedule (these are DEFAULTS/seed values — the live schedule is stored in
+    # the DB via tta_sync_config and editable from the ETL screen at runtime).
+    TMS_SYNC_ENABLED: bool = os.getenv("TMS_SYNC_ENABLED", "0") == "1"
+    TMS_SYNC_INTERVAL_MINUTES: int = int(os.getenv("TMS_SYNC_INTERVAL_MINUTES", "60"))
+    # Overlap window: each run re-fetches from (watermark - lookback) so no
+    # record slips through the gap between runs. DB dedup absorbs the overlap.
+    TMS_SYNC_LOOKBACK_MINUTES: int = int(os.getenv("TMS_SYNC_LOOKBACK_MINUTES", "30"))
+
+    @property
+    def TMS_SYNC_READY(self) -> bool:
+        """True when enough is configured to log in and fetch."""
+        return bool(
+            self.TMS_AUTH_URL and self.TMS_API_BASE_URL
+            and self.TMS_USERNAME and self.TMS_AUTH_KEY
+            and self.TMS_ENTITY_ID_LIST
+        )
 
     # --- Logging ---
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")

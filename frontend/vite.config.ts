@@ -7,7 +7,7 @@ import path from 'node:path'
 // frontend port a single-source-of-truth alongside API_PORT / ML_SERVICE_PORT.
 export default defineConfig(({ mode }) => {
   const rootEnv = loadEnv(mode, path.resolve(__dirname, '..'), '')
-  const port = Number(rootEnv.FRONTEND_PORT || process.env.FRONTEND_PORT || 5173)
+  const port = Number(rootEnv.FRONTEND_PORT || process.env.FRONTEND_PORT || 5175)
   return {
     plugins: [react(), tailwindcss()],
     server: { port, strictPort: true },

@@ -78,7 +78,7 @@ export default function FatigueMonitor() {
           {/* Summary KPIs */}
           {!loading && data && (
             <div className="grid grid-cols-4 gap-4 animate-fade-in-up stagger-2">
-              {RISK_ORDER.map((level, i) => {
+              {RISK_ORDER.map((level) => {
                 const style = RISK_STYLES[level];
                 const count = summary[level] || 0;
                 return (

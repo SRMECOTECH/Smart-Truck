@@ -163,7 +163,7 @@ export default function MLHub() {
                     {trained && (
                       <div className="flex items-center gap-3 text-[10px] text-gray-500 pt-2 border-t border-gray-700/30">
                         {topMetric && (
-                          <span>{topMetric[0]}: <span className="text-gray-300 font-medium">{typeof topMetric[1] === 'number' ? topMetric[1].toFixed(2) : topMetric[1]}</span></span>
+                          <span>{topMetric[0]}: <span className="text-gray-300 font-medium">{typeof topMetric[1] === 'number' ? topMetric[1].toFixed(2) : String(topMetric[1])}</span></span>
                         )}
                         {trained.trained_at && <span>Trained: {fmtDate(trained.trained_at)}</span>}
                       </div>

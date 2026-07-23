@@ -1,4 +1,4 @@
-import { LayoutDashboard, Users, MapPin, Route, Truck, Brain, Database, Building2, Factory, Satellite, Flame, GitCompareArrows, BarChart3 } from 'lucide-react';
+import { LayoutDashboard, Users, MapPin, Route, Truck, Brain, Database, Building2, Factory, Satellite, Flame, GitCompareArrows, BarChart3, Cloud } from 'lucide-react';
 
 export const NAV_ITEMS = [
   { path: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -13,6 +13,7 @@ export const NAV_ITEMS = [
   { path: '/consignors', label: 'Consignors', icon: Factory },
   { path: '/consignees', label: 'Consignees', icon: Building2 },
   { path: '/ml', label: 'ML Insights', icon: Brain },
+  { path: '/etl-sync', label: 'ETL Sync', icon: Cloud },
   { path: '/migration', label: 'Migration', icon: Database },
 ];
 

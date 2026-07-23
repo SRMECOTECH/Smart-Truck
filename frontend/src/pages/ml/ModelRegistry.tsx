@@ -3,7 +3,6 @@ import { Settings, BookOpen, Cpu, RefreshCw, Trash2, Play, Layers, CheckCircle2,
 import PageContainer from '../../components/layout/PageContainer';
 import ModelPageHeader from '../../components/ml/ModelPageHeader';
 import InfoCard from '../../components/ml/InfoCard';
-import Badge from '../../components/ui/Badge';
 import { useApi } from '../../hooks/useApi';
 import { listModels, trainModel, trainAllModels, trainTier, clearModelCache, checkTrainingReadiness } from '../../services/ml';
 
