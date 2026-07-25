@@ -2,8 +2,10 @@ import time
 import logging
 from contextlib import asynccontextmanager
 
+import pymysql
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from config.logging_config import setup_logging
 from config.settings import settings
@@ -66,6 +68,48 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# --- Database-availability handler: 503 instead of a bare 500 ---
+# When the analytics store is unreachable or not yet initialized (empty/unmigrated
+# host), every data endpoint would otherwise surface a pymysql error as a bare 500
+# — indistinguishable from a real code bug. Map ONLY those infrastructure
+# conditions to 503 + a short reason; genuine query bugs (bad SQL, unknown column)
+# still return 500 so they stay visible.
+#
+# MySQL error codes that mean "store unavailable / not initialized":
+_STORE_UNAVAILABLE_CODES = {
+    2002, 2003, 2005, 2006, 2013,  # can't connect / lost connection / server gone away
+    1045,                          # access denied for user
+    1049,                          # unknown database
+    1146,                          # base table or view doesn't exist (not migrated)
+}
+
+
+def _mysql_errno(exc: Exception):
+    args = getattr(exc, "args", None)
+    return args[0] if args else None
+
+
+@app.exception_handler(pymysql.err.OperationalError)
+@app.exception_handler(pymysql.err.InterfaceError)
+@app.exception_handler(pymysql.err.ProgrammingError)
+async def db_availability_handler(request: Request, exc: Exception):
+    errno = _mysql_errno(exc)
+    # InterfaceError is always a broken/closed connection -> unavailable.
+    unavailable = isinstance(exc, pymysql.err.InterfaceError) or errno in _STORE_UNAVAILABLE_CODES
+    if unavailable:
+        reason = (
+            "analytics store not initialized — database tables are missing (run the migration)"
+            if errno == 1146 else
+            "analytics store unavailable — the database is unreachable"
+        )
+        logger.error("STORE UNAVAILABLE (503) on %s %s: [%s] %s",
+                     request.method, request.url.path, errno, exc)
+        return JSONResponse(status_code=503, content={"detail": reason, "mysql_errno": errno})
+    # Any other DB error is a genuine fault — keep it a 500 (with full traceback).
+    logger.exception("Unhandled DB error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
 
 # --- Request logging middleware ---

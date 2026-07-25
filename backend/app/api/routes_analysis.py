@@ -70,16 +70,39 @@ def get_route_detail(origin: str, destination: str, scope: ConsignorScope = Depe
         )
         summary = cur.fetchone()
 
-        # Time patterns
-        cur.execute(
-            """
-            SELECT hour_of_day, day_of_week, avg_duration, trip_count, eta_success_rate
-            FROM route_time_patterns
-            WHERE origin = %s AND destination = %s
-            ORDER BY day_of_week, hour_of_day
-            """,
-            (origin, destination),
-        )
+        # Time patterns.
+        #   Unscoped -> read the pre-aggregated route_time_patterns table (a
+        #     fleet-wide rollup; it has no cnr_id dimension).
+        #   Scoped   -> that table would leak every consignor's timing, so
+        #     recompute this one route's pattern live from the consignor's own
+        #     trips (mirrors refresh_all_summaries' route_time_patterns query).
+        if scope.active:
+            cur.execute(
+                f"""
+                SELECT HOUR(t.trip_start) AS hour_of_day, DAYOFWEEK(t.trip_start) AS day_of_week,
+                       ROUND(AVG(t.trip_duration_minutes), 2) AS avg_duration, COUNT(*) AS trip_count,
+                       ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate
+                FROM trips t
+                JOIN locations lo ON t.origin_id = lo.id
+                JOIN locations ld ON t.destination_id = ld.id
+                WHERE lo.name = %s AND ld.name = %s
+                  AND t.trip_start IS NOT NULL AND t.trip_duration_minutes IS NOT NULL
+                  AND t.eta_data_status = 'available'{tfilter}
+                GROUP BY HOUR(t.trip_start), DAYOFWEEK(t.trip_start) HAVING COUNT(*) >= 2
+                ORDER BY day_of_week, hour_of_day
+                """,
+                [origin, destination] + tparams,
+            )
+        else:
+            cur.execute(
+                """
+                SELECT hour_of_day, day_of_week, avg_duration, trip_count, eta_success_rate
+                FROM route_time_patterns
+                WHERE origin = %s AND destination = %s
+                ORDER BY day_of_week, hour_of_day
+                """,
+                (origin, destination),
+            )
         time_patterns = cur.fetchall()
 
         # Top drivers on this route

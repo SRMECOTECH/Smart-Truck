@@ -26,30 +26,46 @@ def dashboard_filters(
     vehicle_categories: str = "",
     own_market: str = "",
     consignors: str = "",
+    # Additional exact-match list filters (all ||-joined, e.g. drivers=A||B).
+    consignees: str = "",       # customer receiving the load (s_cne_name; ≠ destination city)
+    vehicles: str = "",         # specific vehicle numbers (s_asset_id)
+    drivers: str = "",          # specific driver names (s_driver_name)
+    device_types: str = "",     # GPS/device type (m.s_tag)
+    asset_makes: str = "",      # vehicle make (m.s_asset_make)
     scope: ConsignorScope = Depends(consignor_scope),
 ) -> dict:
     def multi(v: str):
         return [x for x in v.split("||") if x.strip()] if v else None
 
-    # A route-based consignor scope is authoritative — it overrides any
-    # consignor picked in the dashboard filter bar.
-    consignor_list = [scope.name] if scope.active else multi(consignors)
-
+    # A route-based consignor scope is authoritative and enforced by id
+    # (cnr_id) — a scoped caller can never widen to other consignors, so any
+    # consignor picked in the dashboard filter bar is ignored while scoped.
     return {
+        "cnr_id": scope.id if scope.active else None,
         "date_from": date_from or None,
         "date_to": date_to or None,
         "transporters": multi(transporters),
         "destinations": multi(destinations),
         "vehicle_categories": multi(vehicle_categories),
         "own_market": multi(own_market),
-        "consignors": consignor_list,
+        "consignors": None if scope.active else multi(consignors),
+        "consignees": multi(consignees),
+        "vehicles": multi(vehicles),
+        "drivers": multi(drivers),
+        "device_types": multi(device_types),
+        "asset_makes": multi(asset_makes),
     }
 
 
 @router.get("/meta")
-def dashboard_meta(conn=Depends(get_db)):
-    """Filter option lists + dataset bounds."""
-    return svc.meta(conn)
+def dashboard_meta(scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    """Filter option lists + dataset bounds (scoped to the consignor when set).
+
+    Only the consignor scope is applied here — never the transient date/
+    transporter picks — so the dropdowns list every option available to this
+    consignor, not just those matching the current filter selection.
+    """
+    return svc.meta(conn, {"cnr_id": scope.id} if scope.active else None)
 
 
 @router.get("/kpis")
@@ -70,7 +86,13 @@ def dashboard_timeseries(granularity: str = Query("D", pattern="^[DWM]$"),
 def dashboard_group(by: str = "transporter", min_trips: int = 1,
                     f: dict = Depends(dashboard_filters), conn=Depends(get_db)):
     """Full scorecard per transporter / destination / vehicle_category /
-    own_market / consignor / device_type."""
+    own_market / consignor / consignee (customer) / ship_to_site / device_type.
+
+    `by` accepts UI aliases: customer -> consignee, ship-to-site -> ship_to_site.
+    Each row carries volume (trips), otd_pct, transit, detention, distance, speed,
+    GPS uptime and violations — enough for the "worst OTD" and scorecard panels.
+    """
+    by = svc.resolve_group_field(by)
     if by not in svc.GROUP_FIELDS:
         raise HTTPException(400, f"by must be one of {svc.GROUP_FIELDS}")
     return {"by": by, "rows": svc.group_summary(conn, f, by, min_trips)}

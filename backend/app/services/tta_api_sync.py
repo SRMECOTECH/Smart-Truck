@@ -397,26 +397,39 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
         else:
             set_watermark(conn, window_end)
 
+        # Per-run breakdown for the ETL log.
+        trips_fetched = len(blocks)                          # returned by trip API
+        trips_passed = summary.get("trips_upserted", 0)      # stored into tta_trips
+        trips_failed = max(0, trips_fetched - trips_passed)  # couldn't be ingested
+        trips_with_gps = sum(1 for b in blocks if b.get("gps"))  # got >=1 ping
+        gps_deferred = len(gps_failures)                     # GPS fetch failed → retry
+
         status = "partial" if gps_failures else "ok"
         result = {
             "status": status,
             "trigger": trigger,
             "window_start": window_start.isoformat(),
             "window_end": window_end.isoformat(),
-            "blocks_fetched": len(blocks),
-            "trips_upserted": summary.get("trips_upserted", 0),
+            "blocks_fetched": trips_fetched,
+            "trips_fetched": trips_fetched,
+            "trips_passed": trips_passed,
+            "trips_failed": trips_failed,
+            "trips_with_gps": trips_with_gps,
+            "trips_upserted": trips_passed,
             "gps_inserted": summary.get("gps_inserted", 0),
             "gps_skipped": summary.get("gps_skipped", 0),
-            "gps_failed": len(gps_failures),
+            "gps_failed": gps_deferred,
             "watermark_advanced": not gps_failures,
             "legacy_trips_synced": summary.get("legacy_trips_synced", 0),
             "errors": summary.get("errors", []),
             "finished_at": datetime.now().isoformat(),
             "elapsed_seconds": round((datetime.now() - started).total_seconds(), 1),
         }
-        logger.info("TMS sync %s (%s): %d blocks, %d trips, %d gps (+%d dup skipped, %d GPS failed)",
-                    status, trigger, result["blocks_fetched"], result["trips_upserted"],
-                    result["gps_inserted"], result["gps_skipped"], result["gps_failed"])
+        logger.info("TMS sync %s (%s): fetched=%d passed=%d failed=%d gps_for=%d/%d trips "
+                    "(%d pings, %d dup, %d GPS deferred)",
+                    status, trigger, trips_fetched, trips_passed, trips_failed,
+                    trips_with_gps, trips_fetched, result["gps_inserted"],
+                    result["gps_skipped"], gps_deferred)
         _record_run(conn, {
             "trigger": trigger, "status": status,
             "window_start": window_start, "window_end": window_end,
@@ -433,8 +446,10 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
         })
         log_event("run", status=status, detail=trigger,
                   elapsed_ms=round(result["elapsed_seconds"] * 1000),
-                  trips=result["trips_upserted"], gps=result["gps_inserted"],
-                  gps_skipped=result["gps_skipped"], gps_failed=result["gps_failed"],
+                  trips_fetched=trips_fetched, trips_passed=trips_passed,
+                  trips_failed=trips_failed, trips_with_gps=trips_with_gps,
+                  gps_records=result["gps_inserted"], gps_skipped=result["gps_skipped"],
+                  gps_deferred=gps_deferred,
                   error=(result["errors"][0] if result["errors"] else None))
         with _state_lock:
             _last_run.clear()

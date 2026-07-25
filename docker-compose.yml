@@ -1,0 +1,73 @@
+# Smart-Truck — VM deployment (connects to an EXTERNAL MySQL already on the VM).
+# Images are prebuilt & transferred as a tar (see build.sh / deploy.sh); this
+# file only RUNS them, it does not build. Config comes from ./.env.
+name: smart-truck
+
+services:
+  backend:
+    image: smart-truck-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      # Container-internal paths (override the Windows defaults in settings.py).
+      API_PORT: "8090"
+      DATA_DIR: /app/data
+      UPLOAD_DIR: /app/uploads
+      BACKUP_DIR: /app/backups
+      ML_MODELS_DIR: /app/ml_models
+    # Lets DB_HOST=host.docker.internal reach a MySQL that publishes 3306 on the
+    # VM host. If your MySQL is only on a docker network, use the `networks`
+    # block at the bottom instead and set DB_HOST=<mysql-container-name>.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - st_uploads:/app/uploads
+      - st_backups:/app/backups
+      - st_logs:/app/logs
+      - st_models:/app/ml_models
+      - ./data:/app/data          # drop trip_data.csv / Waypoint_*.xls here for CSV migration
+    ports:
+      - "${BACKEND_PORT:-8090}:8090"   # direct API access (chatbot/MCP); frontend also proxies it
+    networks: [st_net]
+
+  # frontend:
+  #   image: smart-truck-frontend:${IMAGE_TAG:-latest}
+  #   restart: unless-stopped
+  #   depends_on: [backend]
+  #   ports:
+  #     - "${WEB_PORT:-8080}:80"
+  #   networks: [st_net]
+
+  # # Optional, heavy (torch/xgboost/...). Enable with:  --profile ml
+  # ml:
+  #   image: smart-truck-ml:${IMAGE_TAG:-latest}
+  #   restart: unless-stopped
+  #   profiles: ["ml"]
+  #   env_file: [.env]
+  #   environment:
+  #     ML_SERVICE_PORT: "8001"
+  #     ML_MODELS_DIR: /app/ml_models
+  #   extra_hosts:
+  #     - "host.docker.internal:host-gateway"
+  #   volumes:
+  #     - st_models:/app/ml_models
+  #     - st_logs:/app/logs
+  #   networks: [st_net]
+
+volumes:
+  st_uploads:
+  st_backups:
+  st_logs:
+  st_models:
+
+networks:
+  st_net:
+    driver: bridge
+  # --- Alternative MySQL connectivity (container-to-container) ---------------
+  # If your MySQL is NOT published on the host but lives on its own docker
+  # network, uncomment below, set DB_HOST=<mysql-container-name> in .env, and
+  # add `mysql_net` to each service's `networks:` list above.
+  #
+  # mysql_net:
+  #   external: true
+  #   name: <the-network-your-mysql-container-is-on>

@@ -1,0 +1,33 @@
+# Smart-Truck Backend API (FastAPI / uvicorn) — connects to an EXTERNAL MySQL.
+# Build context = repo root:  docker build -f docker/Dockerfile.backend .
+FROM python:3.12-slim AS base
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app
+
+WORKDIR /app
+
+# Deps first (better layer caching). pymysql is pure-Python and pandas/numpy
+# ship manylinux wheels, so no system build toolchain is needed on slim.
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install --upgrade pip && pip install -r backend/requirements.txt
+
+# App code needed at runtime: the backend, shared config, and the migration
+# SQL files (bootstrap.py auto-applies them from /app/migrations on startup).
+COPY backend/ ./backend/
+COPY config/ ./config/
+COPY migrations/ ./migrations/
+
+# Writable runtime dirs (also mounted as volumes in compose).
+RUN mkdir -p /app/uploads /app/backups /app/logs /app/ml_models /app/data
+
+EXPOSE 8090
+
+# Liveness: /health does no DB work, so it stays 200 even if MySQL is down
+# (the app's own 503 handler distinguishes DB-down on data endpoints).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8090/health',timeout=4).status==200 else 1)" || exit 1
+
+CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8090"]

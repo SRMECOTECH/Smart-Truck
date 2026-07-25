@@ -289,18 +289,34 @@ def get_recent_trips(date_from: str = "", date_to: str = "", limit: int = 200,
 
 
 @router.get("/alerts/recent", response_model=List[AlertOut])
-def get_recent_alerts(limit: int = 20, conn=Depends(get_db)):
-    with conn.cursor() as cur:
-        cur.execute(
-            """
+def get_recent_alerts(limit: int = 20, scope: ConsignorScope = Depends(consignor_scope),
+                      conn=Depends(get_db)):
+    # The alerts table has no consignor column of its own; an alert's owner is
+    # the consignor of its trip. When scoped we INNER JOIN trips and filter that
+    # consignor, so a scoped caller only ever sees its own trip-linked alerts.
+    cnr_clause, cnr_params = base_clause(scope, "cnr_id", alias="t")
+    if cnr_clause:
+        sql = f"""
+            SELECT a.id, a.alert_type, a.severity, a.title, a.message, a.trip_id,
+                   a.driver_id, a.vehicle_id, a.is_acknowledged, a.created_at
+            FROM alerts a
+            JOIN trips t ON t.id = a.trip_id
+            WHERE {cnr_clause}
+            ORDER BY a.created_at DESC
+            LIMIT %s
+        """
+        params = cnr_params + [limit]
+    else:
+        sql = """
             SELECT id, alert_type, severity, title, message, trip_id,
                    driver_id, vehicle_id, is_acknowledged, created_at
             FROM alerts
             ORDER BY created_at DESC
             LIMIT %s
-            """,
-            (limit,),
-        )
+        """
+        params = [limit]
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
         rows = cur.fetchall()
     results = []
     for r in rows:

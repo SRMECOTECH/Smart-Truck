@@ -20,10 +20,19 @@ const KIND_STYLE: Record<string, string> = {
   gps: 'bg-cyan-900/40 text-cyan-300',
 };
 
+function runSummary(e: EtlLogEvent): string {
+  if (e.status === 'started')
+    return `window ${(e.window_start || '').slice(11, 16)}–${(e.window_end || '').slice(11, 16)}`;
+  return `fetched ${e.trips_fetched ?? 0} · passed ${e.trips_passed ?? 0} · failed ${e.trips_failed ?? 0}`
+    + ` · GPS for ${e.trips_with_gps ?? 0}/${e.trips_fetched ?? 0} trips (${e.gps_records ?? 0} pts`
+    + `${e.gps_deferred ? `, ${e.gps_deferred} deferred` : ''})`;
+}
+
 function LogRow({ e }: { e: EtlLogEvent }) {
   const [open, setOpen] = useState(false);
   const isErr = !!e.error || (e.status != null && e.status !== 200 && e.status !== 'ok' && e.status !== 'started' && e.status !== 'partial');
   const hasDetail = e.payload != null || e.params != null || e.error != null;
+  const isRun = e.kind === 'run';
   return (
     <>
       <tr className={`border-b border-gray-800/50 ${hasDetail ? 'cursor-pointer hover:bg-gray-800/30' : ''}`}
@@ -31,7 +40,7 @@ function LogRow({ e }: { e: EtlLogEvent }) {
         <td className="py-1.5 pr-3 text-gray-400 whitespace-nowrap font-mono text-xs">{(e.ts || '').slice(11, 19)}</td>
         <td className="py-1.5 pr-3"><span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${KIND_STYLE[e.kind] || 'bg-gray-800 text-gray-300'}`}>{e.kind}{e.detail ? `:${e.detail}` : ''}</span></td>
         <td className="py-1.5 pr-3 text-gray-400 font-mono text-xs">{e.method || ''}</td>
-        <td className="py-1.5 pr-3 text-gray-300 text-xs truncate max-w-[280px]">{e.url || (e.kind === 'run' ? `${e.trips ?? '—'} trips / ${e.gps ?? '—'} gps` : '')}</td>
+        <td className={`py-1.5 pr-3 text-xs ${isRun ? 'text-gray-300' : 'text-gray-400 truncate max-w-[280px]'}`}>{isRun ? runSummary(e) : (e.url || '')}</td>
         <td className="py-1.5 pr-3 text-right">
           <span className={`text-xs font-medium ${isErr ? 'text-red-400' : 'text-emerald-400'}`}>{e.status ?? '—'}</span>
         </td>

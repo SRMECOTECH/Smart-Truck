@@ -27,16 +27,32 @@ NUMERIC_METRICS = [
     "distance_km", "avg_speed_kmph", "speed_violations", "gps_uptime",
 ]
 GROUP_FIELDS = ["transporter", "destination", "vehicle_category", "own_market",
-                "consignor", "device_type", "origin"]
+                "consignor", "consignee", "ship_to_site", "device_type", "origin"]
+
+# UI/chatbot-friendly aliases -> canonical df column. Lets the Trip Analysis
+# board send by=customer / by=ship-to-site without knowing our column names.
+GROUP_ALIASES = {
+    "customer": "consignee",
+    "ship_to": "ship_to_site", "shipto": "ship_to_site",
+    "ship-to-site": "ship_to_site", "ship_to_party": "ship_to_site",
+    "ship-to": "ship_to_site",
+}
+
+
+def resolve_group_field(by: str) -> str:
+    """Map a UI/alias group name to its canonical df column (customer -> consignee)."""
+    return GROUP_ALIASES.get((by or "").strip().lower(), by)
 
 SPEED_CAP_KMPH = 110
 
 _LOAD_SQL = """
 SELECT t.i_trip_no                 AS trip_id,
+       t.i_cnr_id                  AS cnr_id,
        t.s_trans_name              AS transporter,
        t.s_asset_id                AS vehicle_no,
        t.s_asset_type              AS vehicle_type,
        t.s_cnr_name                AS consignor,
+       t.s_cne_name                AS consignee,
        t.s_org_node_name           AS origin,
        t.s_dest_node_name          AS destination,
        t.s_driver_name             AS driver_name,
@@ -163,6 +179,13 @@ def load_df(conn) -> pd.DataFrame:
     df["own_market"] = df["own_market"].map(_own_market)
     df["lane"] = df["origin"].fillna("?") + " → " + df["destination"].fillna("?")
 
+    # Ship-to site = a customer's specific delivery location. The TTA feed has no
+    # native ship-to-party code, so we key it on consignee + destination
+    # ("<customer> @ <city>"). Requires a consignee — a site without a customer
+    # isn't meaningful, so it stays null when consignee is missing.
+    df["ship_to_site"] = df["consignee"].fillna("?") + " @ " + df["destination"].fillna("?")
+    df.loc[df["consignee"].isna(), "ship_to_site"] = np.nan
+
     # calendar keys
     d = df["dept_dt"]
     df["dept_date"] = d.dt.strftime("%Y-%m-%d")
@@ -195,13 +218,22 @@ def load_df(conn) -> pd.DataFrame:
 # ----------------------------------------------------------------------
 
 def apply_filters(df: pd.DataFrame, f: dict) -> pd.DataFrame:
+    # Consignor scope is enforced by id (authoritative) — robust against
+    # consignor-name collisions/renames, unlike the name-based `consignors`
+    # filter below which serves the dashboard's own filter bar.
+    if f.get("cnr_id") is not None:
+        df = df[df["cnr_id"] == f["cnr_id"]]
     if f.get("date_from"):
         df = df[df["dept_dt"] >= pd.Timestamp(f["date_from"])]
     if f.get("date_to"):
         df = df[df["dept_dt"] < pd.Timestamp(f["date_to"]) + pd.Timedelta(days=1)]
     for param, col in [("transporters", "transporter"), ("destinations", "destination"),
                        ("vehicle_categories", "vehicle_category"), ("own_market", "own_market"),
-                       ("consignors", "consignor")]:
+                       ("consignors", "consignor"),
+                       # Additional exact-match list filters (partner Trip Analysis UI).
+                       ("consignees", "consignee"), ("vehicles", "vehicle_no"),
+                       ("drivers", "driver_name"), ("device_types", "device_type"),
+                       ("asset_makes", "asset_make")]:
         vals = f.get(param)
         if vals:
             df = df[df[col].isin(vals)]
@@ -304,7 +336,7 @@ def timeseries(conn, f: dict, granularity: str = "D") -> list[dict]:
 
 def group_summary(conn, f: dict, by: str, min_trips: int = 1) -> list[dict]:
     df = apply_filters(load_df(conn), f)
-    return _group_summary_df(df, by, min_trips)
+    return _group_summary_df(df, resolve_group_field(by), min_trips)
 
 
 def _group_summary_df(df: pd.DataFrame, by: str, min_trips: int = 1) -> list[dict]:
@@ -399,8 +431,12 @@ def heatmap_pivot(conn, f: dict, rows: str, cols: str = "dept_month",
         if metric not in NUMERIC_METRICS:
             return {"rows": [], "cols": [], "values": []}
         pivot = sub.pivot_table(index=rows, columns=cols, values=metric, aggfunc="mean")
-    pivot = pivot.reindex(top_rows)
-    vals = pivot.round(1).where(pd.notna(pivot), None).values.tolist()
+    pivot = pivot.reindex(top_rows).round(1)
+    # NaN cells must serialize as JSON null. Cast to object FIRST: on a float64
+    # frame `.where(..., None)` silently coerces None back to NaN, which then
+    # breaks response encoding (Starlette's JSONResponse uses allow_nan=False),
+    # 500-ing any metric whose pivot has gaps. Same idiom as records() (L230).
+    vals = pivot.astype(object).where(pd.notna(pivot), None).values.tolist()
     return {"rows": pivot.index.astype(str).tolist(),
             "cols": pivot.columns.astype(str).tolist(), "values": vals}
 
@@ -411,7 +447,10 @@ def correlation(conn, f: dict) -> dict:
     if len(cols) < 2:
         return {"labels": [], "values": []}
     corr = df[cols].corr().round(2)
-    return {"labels": cols, "values": corr.where(pd.notna(corr), None).values.tolist()}
+    # Cast to object before None-substitution so NaN correlations (a column with
+    # zero variance yields NaN) serialize as null, not a JSON-invalid NaN.
+    vals = corr.astype(object).where(pd.notna(corr), None).values.tolist()
+    return {"labels": cols, "values": vals}
 
 
 # ----------------------------------------------------------------------
@@ -528,8 +567,11 @@ def funnel(conn, f: dict) -> list[dict]:
     return [{"stage": s, "count": c} for s, c in stages]
 
 
-def meta(conn) -> dict:
-    df = load_df(conn)
+def meta(conn, f: dict | None = None) -> dict:
+    # Apply the (consignor-)scoped filter before deriving option lists, so a
+    # scoped caller never sees another consignor's transporters/destinations/
+    # names in the filter dropdowns.
+    df = apply_filters(load_df(conn), f) if f else load_df(conn)
     if df.empty:
         return {"rows": 0, "date_min": None, "date_max": None, "transporters": [],
                 "destinations": [], "vehicle_categories": [], "consignors": [],
@@ -548,7 +590,7 @@ def meta(conn) -> dict:
 
 RECORD_COLS = [
     "trip_id", "dept_dt", "transporter", "vehicle_no", "vehicle_category",
-    "own_market", "consignor", "origin", "destination", "driver_name",
+    "own_market", "consignor", "consignee", "origin", "destination", "driver_name",
     "eta_dt", "ata_dt", "closing_dt", "delivery_status", "transit_hours",
     "planned_transit_hours", "detention_hours", "distance_km", "avg_speed_kmph",
     "speed_violations", "gps_uptime", "trip_status",

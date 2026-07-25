@@ -22,7 +22,12 @@ from pydantic import BaseModel
 
 from backend.app.core.config import settings
 from backend.app.core.database import get_db
-from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause
+from backend.app.core.consignor import (
+    ConsignorScope,
+    consignor_scope,
+    base_clause,
+    enforce_tta_trip_scope,
+)
 from backend.app.services.tta_ingestion import (
     get_tta_progress,
     ingest_tta_file,
@@ -124,13 +129,26 @@ def tta_progress():
 
 
 @router.get("/status")
-def tta_status(conn=Depends(get_db)):
-    """Row counts for TTA tables."""
+def tta_status(scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    """Row counts for TTA tables (scoped to one consignor when a consignor id is given)."""
     counts = {}
+    # When scoped, count only this consignor's rows. tta_trips carries i_cnr_id;
+    # metrics/gps reach it by joining tta_trips on i_trip_no.
+    scoped_sql = {
+        "consignors": "SELECT COUNT(*) AS cnt FROM consignors WHERE i_cnr_id = %s",
+        "tta_trips": "SELECT COUNT(*) AS cnt FROM tta_trips WHERE i_cnr_id = %s",
+        "tta_trip_metrics": ("SELECT COUNT(*) AS cnt FROM tta_trip_metrics m "
+                             "JOIN tta_trips t ON t.i_trip_no = m.i_trip_no WHERE t.i_cnr_id = %s"),
+        "tta_trip_gps": ("SELECT COUNT(*) AS cnt FROM tta_trip_gps g "
+                         "JOIN tta_trips t ON t.i_trip_no = g.i_trip_no WHERE t.i_cnr_id = %s"),
+    }
     with conn.cursor() as cur:
         for table in TTA_TABLES:
             try:
-                cur.execute(f"SELECT COUNT(*) AS cnt FROM {table}")
+                if scope.active:
+                    cur.execute(scoped_sql[table], (scope.id,))
+                else:
+                    cur.execute(f"SELECT COUNT(*) AS cnt FROM {table}")
                 counts[table] = cur.fetchone()["cnt"]
             except Exception:
                 counts[table] = -1
@@ -188,8 +206,14 @@ def list_tta_trips(
         )
         kpis = cur.fetchone()
 
-        cur.execute(f"""SELECT DISTINCT t.c_trip_status FROM tta_trips t
-                        WHERE t.c_trip_status IS NOT NULL""")
+        # Status dropdown: restrict to the scoped consignor's own statuses so it
+        # never reveals labels that only exist in another consignor's data.
+        status_where = "WHERE t.c_trip_status IS NOT NULL"
+        status_params = []
+        if cnr_clause:
+            status_where += f" AND {cnr_clause}"
+            status_params += cnr_params
+        cur.execute(f"SELECT DISTINCT t.c_trip_status FROM tta_trips t {status_where}", status_params)
         statuses = [r["c_trip_status"] for r in cur.fetchall()]
 
         cur.execute(
@@ -215,7 +239,7 @@ def list_tta_trips(
 
 
 @router.get("/trips/{trip_no}")
-def get_tta_trip(trip_no: int, conn=Depends(get_db)):
+def get_tta_trip(trip_no: int, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """Full trip record + metrics + GPS summary.
     Also resolves LEGACY trip ids (old trips.id) so pre-merge links keep working."""
     with conn.cursor() as cur:
@@ -230,6 +254,9 @@ def get_tta_trip(trip_no: int, conn=Depends(get_db)):
                 cur.execute("SELECT * FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
                 trip = cur.fetchone()
         if not trip:
+            raise HTTPException(404, f"Trip {trip_no} not found")
+        # Out-of-scope trips are indistinguishable from missing ones (no leak).
+        if not scope.allows(trip["i_cnr_id"]):
             raise HTTPException(404, f"Trip {trip_no} not found")
 
         cur.execute("SELECT * FROM tta_trip_metrics WHERE i_trip_no = %s", (trip_no,))
@@ -255,9 +282,10 @@ def get_tta_trip(trip_no: int, conn=Depends(get_db)):
 
 
 @router.get("/trips/{trip_no}/analysis")
-def get_tta_trip_analysis(trip_no: int, conn=Depends(get_db)):
+def get_tta_trip_analysis(trip_no: int, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """Full GPS analysis bundle: lifecycle phases, stops, speed,
     driving pattern, waypoints, progress, cost."""
+    enforce_tta_trip_scope(conn, scope, trip_no)
     from backend.app.services.tta_analysis import build_trip_analysis
     result = build_trip_analysis(conn, trip_no)
     if result is None:
@@ -272,6 +300,7 @@ def get_tta_plant_delay(
     radius_km: float = 25.0,
     benchmark_min: float = 240.0,
     refresh: bool = False,
+    scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
     """GPS-reconstructed in-plant / pre-dispatch delay for a trip.
@@ -286,6 +315,7 @@ def get_tta_plant_delay(
     stored it is served back (``cached: true``) without re-calling the LLM.
     Pass ``refresh=true`` to force a fresh analysis + LLM call and overwrite.
     """
+    enforce_tta_trip_scope(conn, scope, trip_no)
     from backend.app.services.tta_plant_delay import build_plant_delay
     from backend.app.services import tta_plant_delay_cache as cache
 
@@ -323,9 +353,10 @@ def get_tta_plant_delay(
 
 
 @router.get("/trips/{trip_no}/weather")
-def get_tta_trip_weather(trip_no: int, conn=Depends(get_db)):
+def get_tta_trip_weather(trip_no: int, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """On-demand weather impact: hourly historical weather along the trip's
     own GPS path + timestamps, correlated against slow windows."""
+    enforce_tta_trip_scope(conn, scope, trip_no)
     from backend.app.services.tta_weather import weather_impact_for_trip
     try:
         return weather_impact_for_trip(conn, trip_no)
@@ -334,7 +365,7 @@ def get_tta_trip_weather(trip_no: int, conn=Depends(get_db)):
 
 
 @router.get("/compare")
-def compare_trips(trips: str, conn=Depends(get_db)):
+def compare_trips(trips: str, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """Side-by-side comparison bundle for 2-4 trips (?trips=1,2,3)."""
     from backend.app.services.tta_analysis import build_trip_analysis
     try:
@@ -346,6 +377,8 @@ def compare_trips(trips: str, conn=Depends(get_db)):
 
     out = []
     for no in trip_nos:
+        # Every compared trip must belong to the scoped consignor.
+        enforce_tta_trip_scope(conn, scope, no)
         a = build_trip_analysis(conn, no)
         if a is None:
             raise HTTPException(404, f"Trip {no} not found")
@@ -401,18 +434,37 @@ def save_cost_config_ep(body: CostConfigBody, conn=Depends(get_db)):
 # Waypoint registry (persistent pattern store)
 # ----------------------------------------------------------------------
 
+# The waypoint registry (tta_waypoints / tta_waypoint_stats) is a FLEET-WIDE
+# pattern store built by aggregating every consignor's GPS; it has no consignor
+# dimension. There is no way to return a single consignor's slice of it without a
+# schema change, so when a consignor is scoped we return an explicit empty result
+# rather than leak cross-consignor patterns. (Follow-up: add a cnr_id dimension to
+# the registry and rebuild per-consignor to support scoped access here.)
+_WAYPOINT_REGISTRY_SCOPED_NOTE = (
+    "The waypoint registry is a fleet-wide aggregate and is not partitioned by "
+    "consignor yet, so it is unavailable when scoped to a single consignor. "
+    "Use /tta/analytics/* for consignor-scoped waypoint analytics."
+)
+
+
 @router.get("/waypoints")
 def waypoints_list(search: str = "", sort: str = "stopped_min",
-                   page: int = 1, page_size: int = 25, conn=Depends(get_db)):
+                   page: int = 1, page_size: int = 25,
+                   scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """Registry of every waypoint ever seen in GPS data, with its stored
     behaviour pattern (dwell, stop events, profiles)."""
+    if scope.active:
+        return {"items": [], "total": 0, "page": page, "page_size": page_size,
+                "scoped_unavailable": True, "note": _WAYPOINT_REGISTRY_SCOPED_NOTE}
     from backend.app.services.tta_waypoints import list_waypoints
     return list_waypoints(conn, search, sort, page, page_size)
 
 
 @router.get("/waypoints/{waypoint_id}")
-def waypoints_detail(waypoint_id: int, conn=Depends(get_db)):
+def waypoints_detail(waypoint_id: int, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """Every stored detail for one waypoint: pattern profiles + per-trip visits."""
+    if scope.active:
+        raise HTTPException(404, _WAYPOINT_REGISTRY_SCOPED_NOTE)
     from backend.app.services.tta_waypoints import waypoint_detail
     d = waypoint_detail(conn, waypoint_id)
     if d is None:
@@ -433,29 +485,29 @@ def waypoints_refresh(conn=Depends(get_db)):
 # ----------------------------------------------------------------------
 
 @router.get("/analytics/waypoints")
-def analytics_waypoints(limit: int = 25, conn=Depends(get_db)):
+def analytics_waypoints(limit: int = 25, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     from backend.app.services.tta_network import fleet_waypoints
-    return fleet_waypoints(conn, limit)
+    return fleet_waypoints(conn, limit, cnr_id=scope.id)
 
 
 @router.get("/analytics/heatmap")
-def analytics_heatmap(mode: str = "all", conn=Depends(get_db)):
+def analytics_heatmap(mode: str = "all", scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     from backend.app.services.tta_network import density_heatmap
     if mode not in ("all", "stops"):
         raise HTTPException(400, "mode must be 'all' or 'stops'")
-    return density_heatmap(conn, mode)
+    return density_heatmap(conn, mode, cnr_id=scope.id)
 
 
 @router.get("/analytics/waypoint-hours")
-def analytics_waypoint_hours(top_n: int = 12, conn=Depends(get_db)):
+def analytics_waypoint_hours(top_n: int = 12, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     from backend.app.services.tta_network import waypoint_hour_heatmap
-    return waypoint_hour_heatmap(conn, min(max(top_n, 3), 30))
+    return waypoint_hour_heatmap(conn, min(max(top_n, 3), 30), cnr_id=scope.id)
 
 
 @router.get("/analytics/states")
-def analytics_states(conn=Depends(get_db)):
+def analytics_states(scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     from backend.app.services.tta_network import state_distribution
-    return {"states": state_distribution(conn)}
+    return {"states": state_distribution(conn, cnr_id=scope.id)}
 
 
 # ----------------------------------------------------------------------
@@ -487,8 +539,10 @@ def maintenance_purge(dry_run: bool = True, retention_days: int | None = None,
 
 
 @router.get("/trips/{trip_no}/gps")
-def get_tta_trip_gps(trip_no: int, max_points: int = 2000, conn=Depends(get_db)):
+def get_tta_trip_gps(trip_no: int, max_points: int = 2000,
+                     scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """GPS points for a trip, evenly decimated to max_points if needed."""
+    enforce_tta_trip_scope(conn, scope, trip_no)
     max_points = min(max(max_points, 10), 20000)
     with conn.cursor() as cur:
         cur.execute(

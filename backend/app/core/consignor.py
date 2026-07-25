@@ -49,6 +49,15 @@ class ConsignorScope:
         """cnr_id to match in summary tables (rollup sentinel when unscoped)."""
         return self.id if self.id is not None else ROLLUP_ID
 
+    def allows(self, cnr_id) -> bool:
+        """True when a row owned by `cnr_id` is visible under this scope.
+
+        Unscoped -> everything is visible. Scoped -> only this consignor's rows.
+        Used to guard per-record endpoints so one consignor can never read
+        another consignor's record by id.
+        """
+        return self.id is None or cnr_id == self.id
+
 
 # ----------------------------------------------------------------------
 # Resolution (FastAPI dependency)
@@ -104,6 +113,23 @@ def summary_clause(scope: ConsignorScope, column: str = "cnr_id", alias: str = "
     """Filter a summary table by its cnr_id dimension (rollup row when unscoped)."""
     col = f"{alias}.{column}" if alias else column
     return f"{col} = %s", [scope.summary_id]
+
+
+def enforce_tta_trip_scope(conn, scope: ConsignorScope, trip_no: int) -> None:
+    """Guard a per-trip TTA endpoint: 404 when the trip is out of the active scope.
+
+    TTA GPS/analysis tables carry no consignor column of their own; the trip's
+    owner lives on `tta_trips.i_cnr_id`. Rather than let a consignor fetch another
+    consignor's trip (and its GPS/analysis) by guessing `i_trip_no`, resolve the
+    owner and 404 on a mismatch. Unscoped requests are never blocked.
+    """
+    if not scope.active:
+        return
+    with conn.cursor() as cur:
+        cur.execute("SELECT i_cnr_id FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
+        row = cur.fetchone()
+    if not row or not scope.allows(row["i_cnr_id"]):
+        raise HTTPException(404, f"Trip {trip_no} not found")
 
 
 def and_where(*fragments: tuple[str, list]) -> tuple[str, list]:

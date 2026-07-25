@@ -9,6 +9,7 @@ from datetime import datetime, date, timedelta
 
 from fastapi import APIRouter, Depends
 from backend.app.core.database import get_db
+from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
 
 logger = logging.getLogger(__name__)
 
@@ -106,59 +107,66 @@ def list_locations(search: str = "", limit: int = 200, conn=Depends(get_db)):
 
 
 @router.get("/route-stats")
-def route_stats_preview(origin: str, destination: str, conn=Depends(get_db)):
+def route_stats_preview(origin: str, destination: str,
+                        scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """Return quick stats for a route pair — used to preview data before prediction."""
     logger.info("Route stats: %s → %s", origin, destination)
     result: dict = {"origin": origin, "destination": destination}
+
+    # Consignor filters: route_summary carries a cnr_id dimension (rollup when
+    # unscoped); the trips fact table carries cnr_id directly.
+    cnr_sum, cnr_sum_p = summary_clause(scope)
+    tclause, tparams = base_clause(scope, "cnr_id", alias="t")
+    tfilter = f" AND {tclause}" if tclause else ""
 
     try:
         with conn.cursor() as cur:
             # Route summary
             cur.execute(
-                """SELECT trip_count, avg_duration_min, avg_distance_km, avg_speed_kmph, eta_success_rate
-                   FROM route_summary WHERE origin = %s AND destination = %s""",
-                (origin, destination),
+                f"""SELECT trip_count, avg_duration_min, avg_distance_km, avg_speed_kmph, eta_success_rate
+                   FROM route_summary WHERE origin = %s AND destination = %s AND {cnr_sum}""",
+                [origin, destination] + cnr_sum_p,
             )
             rs = cur.fetchone()
             result["route_summary"] = _clean_row(rs) if rs else None
 
             # Recent 5 trips on this route (d.name is the column in drivers table)
             cur.execute(
-                """SELECT t.id, t.dispatch_entry_no, d.name AS driver_name,
+                f"""SELECT t.id, t.dispatch_entry_no, d.name AS driver_name,
                           t.trip_duration_minutes, t.avg_speed_kmph, t.trip_km, t.eta_met,
                           t.trip_start
                    FROM trips t
                    JOIN drivers d ON d.id = t.driver_id
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
-                   WHERE o.name = %s AND dest.name = %s AND t.trip_status = 'C'
+                   WHERE o.name = %s AND dest.name = %s AND t.trip_status = 'C'{tfilter}
                    ORDER BY t.trip_start DESC LIMIT 5""",
-                (origin, destination),
+                [origin, destination] + tparams,
             )
             result["recent_trips"] = [_clean_row(r) for r in cur.fetchall()]
 
             # Count total completed trips
             cur.execute(
-                """SELECT COUNT(*) as total
+                f"""SELECT COUNT(*) as total
                    FROM trips t
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
-                   WHERE o.name = %s AND dest.name = %s AND t.trip_status = 'C'""",
-                (origin, destination),
+                   WHERE o.name = %s AND dest.name = %s AND t.trip_status = 'C'{tfilter}""",
+                [origin, destination] + tparams,
             )
             row = cur.fetchone()
             result["total_trips"] = row["total"] if row else 0
 
             # Best / worst duration
             cur.execute(
-                """SELECT MIN(trip_duration_minutes) as fastest, MAX(trip_duration_minutes) as slowest,
+                f"""SELECT MIN(trip_duration_minutes) as fastest, MAX(trip_duration_minutes) as slowest,
                           STDDEV(trip_duration_minutes) as duration_stddev
                    FROM trips t
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
                    WHERE o.name = %s AND dest.name = %s AND t.trip_status = 'C'
-                     AND trip_duration_minutes > 0""",
-                (origin, destination),
+                     AND trip_duration_minutes > 0{tfilter}""",
+                [origin, destination] + tparams,
             )
             extremes = cur.fetchone()
             result["fastest_minutes"] = float(extremes["fastest"]) if extremes and extremes["fastest"] else None

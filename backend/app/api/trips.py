@@ -1,6 +1,7 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Optional
 from backend.app.core.database import get_db
+from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
 import math
 
 router = APIRouter(prefix="/trips", tags=["Trips"])
@@ -18,11 +19,17 @@ def list_trips(
     eta_met: Optional[bool] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
     offset = (page - 1) * limit
     conditions = []
     params = []
+
+    cnr_clause, cnr_params = base_clause(scope, "cnr_id", alias="t")
+    if cnr_clause:
+        conditions.append(cnr_clause)
+        params += cnr_params
 
     if driver_id:
         conditions.append("t.driver_id = %s")
@@ -103,9 +110,11 @@ def list_trips(
 
 
 @router.get("/stats")
-def get_trip_stats(conn=Depends(get_db)):
+def get_trip_stats(scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    cnr_clause, cnr_params = base_clause(scope, "cnr_id")
+    cnr_filter = f" AND {cnr_clause}" if cnr_clause else ""
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(f"""
             SELECT
                 COUNT(*) AS total_trips,
                 SUM(CASE WHEN trip_status = 'C' THEN 1 ELSE 0 END) AS completed_trips,
@@ -114,14 +123,18 @@ def get_trip_stats(conn=Depends(get_db)):
                 ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
                 ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate
             FROM trips
-            WHERE trip_start IS NOT NULL AND ata_in IS NOT NULL
-        """)
+            WHERE trip_start IS NOT NULL AND ata_in IS NOT NULL{cnr_filter}
+        """, cnr_params)
         row = cur.fetchone()
     return row
 
 
 @router.get("/{trip_id}")
-def get_trip_detail(trip_id: int, conn=Depends(get_db)):
+def get_trip_detail(trip_id: int, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    # Consignor-filter fragments reused across this endpoint's sub-queries.
+    cnr_sum, cnr_sum_p = summary_clause(scope)               # summary tables (rollup row when unscoped)
+    tclause, tparams = base_clause(scope, "cnr_id", alias="t")  # trips fact table
+    tfilter = f" AND {tclause}" if tclause else ""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -145,6 +158,9 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
         trip = cur.fetchone()
         if not trip:
             return {"error": "Trip not found"}
+        # Never let one consignor read another consignor's trip by id.
+        if not scope.allows(trip.get("cnr_id")):
+            raise HTTPException(404, "Trip not found")
 
         # Get waypoints if any
         cur.execute(
@@ -195,8 +211,8 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
         driver_stats = None
         if trip.get("driver_id"):
             cur.execute(
-                "SELECT * FROM driver_summary WHERE driver_id = %s",
-                (trip["driver_id"],),
+                f"SELECT * FROM driver_summary WHERE driver_id = %s AND {cnr_sum}",
+                [trip["driver_id"]] + cnr_sum_p,
             )
             driver_stats = cur.fetchone()
 
@@ -206,8 +222,8 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
         dest_name = trip.get("destination_name") or ""
         if origin_name and dest_name:
             cur.execute(
-                "SELECT * FROM route_summary WHERE origin = %s AND destination = %s",
-                (origin_name, dest_name),
+                f"SELECT * FROM route_summary WHERE origin = %s AND destination = %s AND {cnr_sum}",
+                [origin_name, dest_name] + cnr_sum_p,
             )
             route_stats = cur.fetchone()
 
@@ -215,8 +231,8 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
         vehicle_stats = None
         if trip.get("vehicle_id"):
             cur.execute(
-                "SELECT * FROM vehicle_summary WHERE vehicle_id = %s",
-                (trip["vehicle_id"],),
+                f"SELECT * FROM vehicle_summary WHERE vehicle_id = %s AND {cnr_sum}",
+                [trip["vehicle_id"]] + cnr_sum_p,
             )
             vehicle_stats = cur.fetchone()
 
@@ -224,7 +240,7 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
         driver_route_stats = None
         if trip.get("driver_id") and origin_name and dest_name:
             cur.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS route_trips,
                        ROUND(AVG(trip_duration_minutes), 2) AS avg_duration_min,
                        ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
@@ -234,9 +250,9 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
                 JOIN locations lo ON t.origin_id = lo.id
                 JOIN locations ld ON t.destination_id = ld.id
                 WHERE t.driver_id = %s AND lo.name = %s AND ld.name = %s
-                  AND t.trip_duration_minutes > 0
+                  AND t.trip_duration_minutes > 0{tfilter}
                 """,
-                (trip["driver_id"], origin_name, dest_name),
+                [trip["driver_id"], origin_name, dest_name] + tparams,
             )
             driver_route_stats = cur.fetchone()
             if driver_route_stats and driver_route_stats.get("route_trips", 0) == 0:
@@ -244,7 +260,7 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
 
         # ── Recent trips on same route (for comparison) ──
         cur.execute(
-            """
+            f"""
             SELECT t.id, t.dispatch_entry_no, d.name AS driver_name,
                    t.trip_start, t.trip_duration_minutes, t.avg_speed_kmph,
                    t.eta_met, t.trip_km
@@ -253,11 +269,11 @@ def get_trip_detail(trip_id: int, conn=Depends(get_db)):
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
             WHERE lo.name = %s AND ld.name = %s AND t.id != %s
-              AND t.trip_duration_minutes > 0
+              AND t.trip_duration_minutes > 0{tfilter}
             ORDER BY t.trip_start DESC
             LIMIT 10
             """,
-            (origin_name, dest_name, trip_id),
+            [origin_name, dest_name, trip_id] + tparams,
         )
         route_recent_trips = cur.fetchall()
 
