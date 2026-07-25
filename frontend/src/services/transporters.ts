@@ -104,6 +104,54 @@ export interface TransporterDetail {
   recent_trips: any[];
 }
 
+/** One point per period, plus one numeric column per carrier name. */
+export type PeriodPoint = { period: string } & Record<string, number | string | null>;
+
+export interface StackedMix {
+  categories: string[];
+  rows: ({ name: string } & Record<string, number | string>)[];
+}
+
+export interface BoxGroup {
+  group: string; count: number; min: number; max: number;
+  q1: number; median: number; q3: number;
+  whisker_lo: number; whisker_hi: number; mean: number; outliers: number[];
+}
+
+export interface MoverRow {
+  name: string; trips: number; prev_trips: number | null;
+  otd_pct: number | null; prev_otd_pct: number | null;
+  otd_delta: number | null; trips_delta: number | null;
+}
+
+export interface LaneDependencyRow {
+  lane: string; trips: number; carriers: number;
+  otd_pct: number | null; avg_transit_hours: number | null;
+  top_carrier: string; top_share_pct: number | null;
+}
+
+export interface TransporterAnalytics {
+  granularity: string;
+  top_names: string[];
+  trend_trips: PeriodPoint[];
+  trend_otd: PeriodPoint[];
+  trend_transit: PeriodPoint[];
+  heatmap_otd: { rows: string[]; cols: string[]; values: (number | null)[][] };
+  boxplot_transit: BoxGroup[];
+  boxplot_detention: BoxGroup[];
+  mix_own_market: StackedMix;
+  mix_category: StackedMix;
+  mix_delivery: StackedMix;
+  movers: MoverRow[];
+  lane_dependency: LaneDependencyRow[];
+}
+
+export const getTransporterAnalytics = (
+  f: TransporterFilters = {}, minTrips?: number, granularity = 'M', top = 8,
+) =>
+  backendApi.get<TransporterAnalytics>('/transporters/analytics/overview',
+    { params: { ...f, min_trips: minTrips, granularity, top } });
+
 export const listTransporters = (f: TransporterFilters = {}, minTrips?: number, search = '') =>
   backendApi.get<{ data: TransporterRow[]; total: number; fleet: FleetBenchmark; min_trips: number }>(
     '/transporters', { params: { ...f, search, min_trips: minTrips } });
