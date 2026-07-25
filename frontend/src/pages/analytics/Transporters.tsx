@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Trophy, ThumbsUp, ThumbsDown, Radar as RadarIcon, Box, Download, Target } from 'lucide-react';
 import PageContainer from '../../components/layout/PageContainer';
 import Spinner from '../../components/ui/Spinner';
@@ -16,6 +17,7 @@ import { getDashBoxplot, getDashGroup, type GroupRow } from '../../services/ttaD
 import { downloadCsv } from '../../lib/csv';
 
 export default function Transporters() {
+  const navigate = useNavigate();
   const { params, paramsKey } = useTTAFilters();
   const [minTrips, setMinTrips] = useState(20);
   const [picks, setPicks] = useState<string[]>([]);
@@ -95,10 +97,11 @@ export default function Transporters() {
       </div>
 
       <ChartCard title="🏆 League Table" icon={Trophy} iconColor="text-amber-400"
-        explain='One row per carrier over the filtered window. "Vs plan" positive = consistently behind promised schedule. Click headers to sort.'>
+        explain='One row per carrier over the filtered window. "Vs plan" positive = consistently behind promised schedule. Click headers to sort, or a row to open the full carrier profile.'>
         {loading ? <Spinner /> : (
           <div className="max-h-[420px] overflow-y-auto">
             <DataTable
+              onRowClick={(r: GroupRow) => navigate(`/transporters/${encodeURIComponent(r.name)}`)}
               sortBy={sortBy} sortOrder={sortOrder}
               onSort={(c) => { if (sortBy === c) setSortOrder(o => o === 'asc' ? 'desc' : 'asc'); else { setSortBy(c); setSortOrder('desc'); } }}
               columns={[
