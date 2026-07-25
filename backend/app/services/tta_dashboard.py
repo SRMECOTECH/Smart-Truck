@@ -400,7 +400,9 @@ def heatmap_pivot(conn, f: dict, rows: str, cols: str = "dept_month",
             return {"rows": [], "cols": [], "values": []}
         pivot = sub.pivot_table(index=rows, columns=cols, values=metric, aggfunc="mean")
     pivot = pivot.reindex(top_rows)
-    vals = pivot.round(1).where(pd.notna(pivot), None).values.tolist()
+    # .where(..., None) on a float frame yields NaN, not None, and NaN is not
+    # JSON-serialisable — go through object dtype so empty cells become null
+    vals = pivot.round(1).astype(object).where(pd.notna(pivot), None).values.tolist()
     return {"rows": pivot.index.astype(str).tolist(),
             "cols": pivot.columns.astype(str).tolist(), "values": vals}
 

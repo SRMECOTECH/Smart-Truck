@@ -6,6 +6,8 @@ own-market / vehicle category / calendar keys), so this module aggregates that
 same frame rather than re-deriving anything in SQL. Two levels:
 
     list_transporters()   -> one scored row per carrier + fleet benchmark
+    overview_analytics()  -> cross-carrier comparison (trends, spread, mix,
+                             movers, concentration, lane dependency)
     transporter_detail()  -> one carrier's full profile (trend, lanes, fleet,
                              drivers, mix, spread, rhythm, risk, insights)
 
@@ -16,6 +18,7 @@ import numpy as np
 import pandas as pd
 from fastapi import HTTPException
 
+from backend.app.services import tta_dashboard as tta
 from backend.app.services.tta_dashboard import (
     DOW_NAMES,
     _otd,
@@ -178,6 +181,146 @@ def list_transporters(conn, f: dict, search: str = "",
         score_df = score_df[score_df["name"].str.contains(search, case=False, na=False)]
     rows = clean_records(score_df.drop(columns=["qualified"]))
     return {"data": rows, "total": len(rows), "fleet": fleet, "min_trips": min_trips}
+
+
+# ----------------------------------------------------------------------
+# Cross-carrier comparison (the analytics behind the overview page)
+# ----------------------------------------------------------------------
+
+PERIOD_KEYS = {"D": "dept_date", "W": "dept_week", "M": "dept_month"}
+
+
+def _period_records(pivot: pd.DataFrame, names: list[str],
+                    fill_zero: bool = False) -> list[dict]:
+    """Wide pivot (period index x carrier columns) -> recharts-ready records."""
+    if pivot is None or pivot.empty:
+        return []
+    pivot = pivot.reindex(columns=names).sort_index().round(1)
+    out = []
+    for idx, row in pivot.iterrows():
+        rec: dict = {"period": str(idx)}
+        for c in names:
+            v = row.get(c)
+            rec[c] = (0 if fill_zero else None) if pd.isna(v) else float(v)
+        out.append(rec)
+    return out
+
+
+def _stack(df: pd.DataFrame, col: str, names: list[str]) -> dict:
+    """Carrier x category trip counts, for a stacked bar."""
+    sub = df[df["transporter"].isin(names)].dropna(subset=[col])
+    if sub.empty:
+        return {"categories": [], "rows": []}
+    ct = pd.crosstab(sub["transporter"], sub[col]).reindex(names).fillna(0).astype(int)
+    rows = [{"name": str(idx), **{str(c): int(v) for c, v in row.items()}}
+            for idx, row in ct.iterrows()]
+    return {"categories": [str(c) for c in ct.columns], "rows": rows}
+
+
+def _movers(df: pd.DataFrame, prev_df: pd.DataFrame, min_trips: int) -> list[dict]:
+    """Who improved and who slipped versus the previous equal-length window."""
+    if df.empty:
+        return []
+
+    def agg(d):
+        s = d.dropna(subset=["transporter"])
+        if s.empty:
+            return pd.DataFrame(columns=["trips", "otd_pct"])
+        return s.groupby("transporter").agg(
+            trips=("trip_id", "count"), otd_pct=("is_on_time", _otd))
+
+    cur, prev = agg(df), agg(prev_df)
+    if cur.empty:
+        return []
+    joined = cur.join(prev, how="left", rsuffix="_prev")
+    joined = joined[joined["trips"] >= min_trips]
+    if joined.empty:
+        return []
+    joined = joined.reset_index().rename(columns={
+        "transporter": "name", "trips_prev": "prev_trips", "otd_pct_prev": "prev_otd_pct"})
+    joined["otd_delta"] = (joined["otd_pct"] - joined["prev_otd_pct"]).round(1)
+    joined["trips_delta"] = joined["trips"] - joined["prev_trips"]
+    # only carriers that existed in both windows can be said to have moved
+    joined = joined[joined["otd_delta"].notna()]
+    return clean_records(joined.sort_values("otd_delta", ascending=False))
+
+
+def _lane_dependency(df: pd.DataFrame, limit: int = 15) -> list[dict]:
+    """Lanes ranked by single-carrier exposure — where one carrier walking away
+    would strand the freight."""
+    sub = df.dropna(subset=["destination", "transporter"]).copy()
+    if sub.empty:
+        return []
+    sub["lane"] = sub["origin"].fillna("?") + " → " + sub["destination"].fillna("?")
+    g = sub.groupby("lane").agg(
+        trips=("trip_id", "count"),
+        carriers=("transporter", "nunique"),
+        otd_pct=("is_on_time", _otd),
+        avg_transit_hours=("transit_hours", "mean"),
+    ).reset_index()
+    # dominant carrier and how much of the lane it holds
+    top = (sub.groupby(["lane", "transporter"]).size().rename("n").reset_index()
+           .sort_values("n", ascending=False).drop_duplicates("lane"))
+    g = g.merge(top, on="lane", how="left").rename(columns={"transporter": "top_carrier"})
+    g["top_share_pct"] = (100 * g["n"] / g["trips"]).round(1)
+    g["avg_transit_hours"] = g["avg_transit_hours"].round(1)
+    g = g.drop(columns=["n"])
+    # single-carrier lanes first, then by volume — that is the risk ordering
+    g = g.sort_values(["carriers", "trips"], ascending=[True, False])
+    return clean_records(g.head(limit))
+
+
+def overview_analytics(conn, f: dict, top: int = 8,
+                       granularity: str = "M",
+                       min_trips: int = DEFAULT_MIN_TRIPS) -> dict:
+    """Everything the transporter overview compares *across* carriers."""
+    df = apply_filters(load_df(conn), f)
+    key = PERIOD_KEYS.get(granularity, "dept_month")
+    empty = {"granularity": granularity, "top_names": [], "trend_trips": [],
+             "trend_otd": [], "trend_transit": [], "heatmap_otd": {"rows": [], "cols": [], "values": []},
+             "boxplot_transit": [], "boxplot_detention": [], "mix_own_market": {"categories": [], "rows": []},
+             "mix_category": {"categories": [], "rows": []}, "mix_delivery": {"categories": [], "rows": []},
+             "movers": [], "lane_dependency": []}
+    if df.empty:
+        return empty
+
+    names = df["transporter"].value_counts().head(top).index.tolist()
+    sub = df[df["transporter"].isin(names)].dropna(subset=[key])
+
+    trend_trips = trend_otd = trend_transit = []
+    if not sub.empty:
+        trend_trips = _period_records(
+            pd.crosstab(sub[key], sub["transporter"]), names, fill_zero=True)
+        trend_otd = _period_records(
+            sub.pivot_table(index=key, columns="transporter", values="is_on_time",
+                            aggfunc="mean") * 100, names)
+        trend_transit = _period_records(
+            sub.pivot_table(index=key, columns="transporter", values="transit_hours",
+                            aggfunc="mean"), names)
+
+    # previous equal-length window, for the movers table
+    prev_df = df.iloc[0:0]
+    if df["dept_dt"].notna().any():
+        start, end = df["dept_dt"].min(), df["dept_dt"].max()
+        span = max(end - start, pd.Timedelta(days=1))
+        full = apply_filters(load_df(conn), {**f, "date_from": None, "date_to": None})
+        prev_df = full[(full["dept_dt"] >= start - span) & (full["dept_dt"] < start)]
+
+    return {
+        "granularity": granularity,
+        "top_names": names,
+        "trend_trips": trend_trips,
+        "trend_otd": trend_otd,
+        "trend_transit": trend_transit,
+        "heatmap_otd": tta.heatmap_pivot(conn, f, "transporter", "dept_month", "otd_pct", top),
+        "boxplot_transit": tta.boxplot(conn, f, "transporter", "transit_hours", top),
+        "boxplot_detention": tta.boxplot(conn, f, "transporter", "detention_hours", top),
+        "mix_own_market": _stack(df, "own_market", names),
+        "mix_category": _stack(df, "vehicle_category", names),
+        "mix_delivery": _stack(df, "delivery_status", names),
+        "movers": _movers(df, prev_df, min_trips),
+        "lane_dependency": _lane_dependency(df),
+    }
 
 
 # ----------------------------------------------------------------------

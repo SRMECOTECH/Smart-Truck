@@ -3,7 +3,7 @@
 Shares the TTA dashboard filter dependency (date window, dimension filters and
 the active consignor scope), so the same URL params work here as on /analytics.
 """
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from backend.app.api.tta_dashboard import dashboard_filters
 from backend.app.core.database import get_db
@@ -18,6 +18,18 @@ def list_transporters(search: str = "", min_trips: int = svc.DEFAULT_MIN_TRIPS,
     """Every carrier with KPIs, composite score, grade and rank, plus the
     fleet-wide benchmark medians used to judge them."""
     return svc.list_transporters(conn, f, search, min_trips)
+
+
+# NOTE: must stay above the /{name:path} route below, which would otherwise
+# swallow "analytics" as a transporter name.
+@router.get("/analytics/overview")
+def transporter_analytics(top: int = 8, granularity: str = Query("M", pattern="^[DWM]$"),
+                          min_trips: int = svc.DEFAULT_MIN_TRIPS,
+                          f: dict = Depends(dashboard_filters), conn=Depends(get_db)):
+    """Cross-carrier comparison: volume/OTD/transit trends for the top carriers,
+    OTD consistency heatmap, transit + detention spread, fleet/outcome mix,
+    period-over-period movers and single-carrier lane exposure."""
+    return svc.overview_analytics(conn, f, min(max(top, 2), 20), granularity, min_trips)
 
 
 @router.get("/{name:path}")
