@@ -99,6 +99,7 @@ def bootstrap_database() -> dict:
             _apply_sql_file(conn, "schema_tta.sql"),
             _apply_sql_file(conn, "add_consignor_dimension.sql"),
             _apply_sql_file(conn, "schema_plant_delay_cache.sql"),
+            _apply_sql_file(conn, "add_gps_ping_count.sql"),
         ]
     finally:
         conn.close()

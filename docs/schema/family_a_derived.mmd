@@ -1,0 +1,29 @@
+erDiagram
+    route_summary {
+        int id PK
+        varchar origin
+        varchar destination
+        int trip_count
+        decimal avg_duration_min
+        decimal eta_success_rate
+    }
+    route_time_patterns {
+        int id PK
+        varchar origin
+        varchar destination
+        tinyint hour_of_day
+        tinyint day_of_week
+        decimal avg_duration
+    }
+    daily_fleet_stats {
+        date stat_date PK
+        int total_trips
+        decimal eta_success_rate
+        int active_drivers
+    }
+    file_uploads {
+        int id PK
+        varchar original_filename
+        varchar status
+        int total_records
+    }

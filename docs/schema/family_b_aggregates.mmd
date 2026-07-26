@@ -1,0 +1,40 @@
+erDiagram
+    gps_waypoint_agg {
+        int cnr_id PK
+        varchar waypoint PK
+        varchar state
+        int trips
+        bigint pings
+        decimal stopped_hours
+    }
+    gps_network_kpi {
+        int cnr_id PK
+        int waypoints
+        int trips
+        int vehicles
+        bigint pings
+    }
+    gps_grid_agg {
+        int cnr_id PK
+        varchar mode PK
+        decimal lat PK
+        decimal lng PK
+        bigint weight
+    }
+    gps_waypoint_hour_agg {
+        int cnr_id PK
+        varchar waypoint PK
+        tinyint hour PK
+        int stopped_min
+    }
+    gps_state_agg {
+        int cnr_id PK
+        varchar state PK
+        int trips
+        bigint pings
+        decimal stopped_hours
+    }
+    app_settings {
+        varchar s_key PK
+        json s_value
+    }

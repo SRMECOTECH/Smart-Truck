@@ -1,0 +1,62 @@
+erDiagram
+    consignors    |o--o{ tta_trips : "owns"
+    tta_trips     ||--o| tta_trip_metrics : "1:1 analytics"
+    tta_trips     ||--o{ tta_trip_gps : "GPS pings"
+    tta_waypoints ||--o| tta_waypoint_stats : "1:1 behaviour"
+
+    consignors {
+        int i_cnr_id PK
+        varchar s_cnr_name
+    }
+    tta_trips {
+        bigint i_trip_no PK
+        int i_cnr_id FK
+        varchar s_asset_id
+        varchar s_org_node_name
+        varchar s_dest_node_name
+        datetime dt_booking
+        datetime dt_trip_start
+        datetime dt_trip_ata
+        datetime dt_trip_end
+        varchar s_driver_name
+        varchar c_trip_status
+        int i_gps_ping_count
+    }
+    tta_trip_metrics {
+        bigint i_trip_no PK
+        datetime dt_ata_out
+        int i_transit_time_min
+        int i_detention_min
+        int i_moving_time_min
+        decimal d_distance_travelled_km
+        decimal d_uptime_pct
+        json raw_json
+    }
+    tta_trip_gps {
+        bigint id PK
+        bigint i_trip_no FK
+        datetime dt_message
+        decimal d_lat
+        decimal d_long
+        smallint i_speed
+        varchar s_wpnt1
+        bigint i_cdist
+        tinyint is_moving
+        smallint i_status_speed_kmph
+    }
+    tta_waypoints {
+        int id PK
+        varchar s_wpnt UK
+        varchar s_state
+        decimal d_lat
+        decimal d_long
+    }
+    tta_waypoint_stats {
+        int waypoint_id PK
+        int total_trips
+        int total_pings
+        decimal moving_min
+        decimal stopped_min
+        int stop_events
+        json hour_profile
+    }

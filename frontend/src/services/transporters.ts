@@ -159,3 +159,65 @@ export const listTransporters = (f: TransporterFilters = {}, minTrips?: number, 
 export const getTransporter = (name: string, f: TransporterFilters = {}, minTrips?: number) =>
   backendApi.get<TransporterDetail>(`/transporters/${encodeURIComponent(name)}`,
     { params: { ...f, min_trips: minTrips } });
+
+// ---------------------------------------------------------------------------
+// Head-to-head carrier comparison (Compare & benchmark → Transporters tab)
+// ---------------------------------------------------------------------------
+
+/** One carrier's numbers on one shared lane. */
+export interface LaneCell {
+  trips: number;
+  otd_pct: number | null;
+  avg_transit_hours: number | null;
+  avg_detention_hours: number | null;
+}
+
+export interface SharedLaneRow {
+  lane: string;
+  /** how many of the picked carriers run this lane (always ≥ 2) */
+  carriers: number;
+  trips: number;
+  avg_distance_km: number | null;
+  /** positional against `names` — null where that carrier never ran the lane */
+  cells: (LaneCell | null)[];
+}
+
+export interface CarrierCompare {
+  name: string;
+  trips: number;
+  /** empty object when the carrier has no trips in the window */
+  kpis: Partial<TransporterRow>;
+  insights: Insight[];
+  monthly: TransporterDetail['monthly'];
+  lanes: LaneRow[];
+  transit_spread: Spread;
+  detention_spread: Spread;
+  delivery: MixRow[];
+  own_market: MixRow[];
+  vehicle_category: MixRow[];
+}
+
+export interface TransporterComparison {
+  names: string[];
+  /** picked carriers with zero trips in the window — surfaced, not hidden */
+  missing: string[];
+  granularity: string;
+  min_trips: number;
+  fleet: FleetBenchmark;
+  carriers: CarrierCompare[];
+  box_transit: BoxGroup[];
+  box_detention: BoxGroup[];
+  trend_trips: PeriodPoint[];
+  trend_otd: PeriodPoint[];
+  trend_transit: PeriodPoint[];
+  shared_lanes: SharedLaneRow[];
+}
+
+/** Carrier names are ||-joined, not comma-joined — they contain commas. */
+export const compareTransporters = (
+  names: string[], f: TransporterFilters = {}, minTrips?: number, granularity = 'M',
+) =>
+  backendApi.get<TransporterComparison>('/transporters/compare', {
+    params: { ...f, names: names.join('||'), min_trips: minTrips, granularity },
+    timeout: 120000,
+  });

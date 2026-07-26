@@ -23,6 +23,16 @@ Browser → `http://<VM-IP>:8080`. Direct API → `http://<VM-IP>:8090/api/v1`.
 ```
 Produces `dist/smart-truck-<tag>.tar.gz`.
 
+> **Serving the UI from a subfolder instead of the root** (e.g. behind an existing app
+> at `/analytics/`): the base path is baked into the bundle at build time and cannot be
+> fixed by a server rewrite. Build the static files directly with
+> `cd frontend && npm run build:analytics`, then copy `frontend/dist` into that folder —
+> asset URLs become `/analytics/assets/...`, so nothing collides with the main app's
+> `/assets/`. Remember the SPA fallback (`try_files $uri $uri/ /analytics/index.html`)
+> and relative `VITE_API_URL`/`VITE_ML_URL`. Details in
+> [README.md → Building the Frontend](README.md#building-the-frontend). The image-based
+> deploy below is unaffected — it serves at the root.
+
 ## 2) Copy to the VM
 
 ```bash

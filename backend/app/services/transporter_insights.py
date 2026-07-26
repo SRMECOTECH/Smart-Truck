@@ -574,3 +574,168 @@ def transporter_detail(conn, name: str, f: dict,
         "recent_trips": clean_records(
             sub[RECENT_COLS].sort_values("dept_dt", ascending=False).head(25)),
     }
+
+
+# ----------------------------------------------------------------------
+# Head-to-head comparison of hand-picked carriers
+# ----------------------------------------------------------------------
+
+# Four is what the UI can render side by side and read at a glance; it also
+# matches the trip comparison on the same page.
+MAX_COMPARE = 4
+
+
+def _box(v: pd.Series, group: str) -> dict | None:
+    """Box-and-whisker stats for one carrier.
+
+    Same quartile / 1.5×IQR whisker maths as `tta_dashboard.boxplot`, so a box
+    drawn here is directly readable against the ones on /transporters — but for
+    hand-picked carriers rather than the top N by volume.
+    """
+    v = v.dropna().astype(float)
+    if len(v) < 2:
+        return None
+    q1, med, q3 = v.quantile(0.25), v.quantile(0.5), v.quantile(0.75)
+    iqr = q3 - q1
+    lo = float(v[v >= q1 - 1.5 * iqr].min())
+    hi = float(v[v <= q3 + 1.5 * iqr].max())
+    fliers = v[(v < lo) | (v > hi)]
+    return {
+        "group": group, "count": int(len(v)),
+        "min": _rnd(v.min(), 2), "max": _rnd(v.max(), 2),
+        "q1": _rnd(q1, 2), "median": _rnd(med, 2), "q3": _rnd(q3, 2),
+        "whisker_lo": _rnd(lo, 2), "whisker_hi": _rnd(hi, 2),
+        "mean": _rnd(v.mean(), 2),
+        "outliers": [_rnd(x, 2) for x in fliers.sample(min(len(fliers), 25), random_state=7)],
+    }
+
+
+def _shared_lanes(df: pd.DataFrame, names: list[str], limit: int = 20) -> list[dict]:
+    """Lanes that more than one of the picked carriers actually runs.
+
+    This is the only fair head-to-head. Comparing two carriers on overall
+    average transit mostly measures who holds the longer routes — same lane,
+    different carrier takes the route out of the comparison entirely. `cells` is
+    positional against `names` (None where that carrier never ran the lane) so
+    the UI can render it as a column-per-carrier table without lookups.
+    """
+    sub = df[df["transporter"].isin(names)].dropna(subset=["destination"]).copy()
+    if sub.empty:
+        return []
+    sub["lane"] = sub["origin"].fillna("?") + " → " + sub["destination"].fillna("?")
+
+    g = sub.groupby(["lane", "transporter"]).agg(
+        trips=("trip_id", "count"),
+        otd_pct=("is_on_time", _otd),
+        avg_transit_hours=("transit_hours", "mean"),
+        avg_detention_hours=("detention_hours", "mean"),
+        avg_distance_km=("distance_km", "mean"),
+    ).reset_index()
+
+    out = []
+    for lane, part in g.groupby("lane"):
+        if part["transporter"].nunique() < 2:
+            continue  # nothing to compare against on this lane
+        by = {r["transporter"]: r for r in part.to_dict("records")}
+        out.append({
+            "lane": str(lane),
+            "carriers": int(part["transporter"].nunique()),
+            "trips": int(part["trips"].sum()),
+            "avg_distance_km": _rnd(part["avg_distance_km"].mean(), 1),
+            "cells": [
+                None if n not in by else {
+                    "trips": int(by[n]["trips"]),
+                    "otd_pct": _rnd(by[n]["otd_pct"], 1),
+                    "avg_transit_hours": _rnd(by[n]["avg_transit_hours"], 1),
+                    "avg_detention_hours": _rnd(by[n]["avg_detention_hours"], 1),
+                }
+                for n in names
+            ],
+        })
+    # most-contested lanes first: every carrier present, then by volume
+    out.sort(key=lambda r: (-r["carriers"], -r["trips"]))
+    return out[:limit]
+
+
+def compare_transporters(conn, names: list[str], f: dict,
+                         min_trips: int = DEFAULT_MIN_TRIPS,
+                         granularity: str = "M") -> dict:
+    """Benchmark 2–4 hand-picked carriers against each other and the fleet.
+
+    Deliberately one endpoint rather than N calls to `transporter_detail`: that
+    would re-run `load_df` (a full read + re-derive of the trip frame) once per
+    carrier. Here the frame is loaded once and sliced per name, so comparing
+    four carriers costs about what profiling one does.
+    """
+    names = list(dict.fromkeys(n.strip() for n in names if n and n.strip()))[:MAX_COMPARE]
+    if len(names) < 2:
+        raise HTTPException(400, "Pick at least 2 transporters to compare")
+
+    df = apply_filters(load_df(conn), f)
+    if df.empty:
+        raise HTTPException(404, "No trips in the selected window")
+
+    # Carriers with no trips in the window are reported back rather than
+    # silently dropped — an empty column is a finding, not a glitch.
+    missing = [n for n in names if df[df["transporter"] == n].empty]
+    if len(missing) == len(names):
+        raise HTTPException(404, "None of the selected transporters ran in the selected window")
+
+    score_df = _scorecard(df, min_trips)
+    fleet = _fleet_benchmark(score_df, df)
+    rows = ({r["name"]: r for r in clean_records(score_df.drop(columns=["qualified"]))}
+            if not score_df.empty else {})
+
+    carriers = []
+    for n in names:
+        sub = df[df["transporter"] == n]
+        row = rows.get(n, {})
+        transit_spread = _spread(sub, "transit_hours")
+        carriers.append({
+            "name": n,
+            "trips": int(len(sub)),
+            "kpis": row,
+            "insights": _insights(row, fleet, transit_spread) if row else [],
+            "monthly": _monthly(sub),
+            "lanes": _lanes(sub),
+            "transit_spread": transit_spread,
+            "detention_spread": _spread(sub, "detention_hours"),
+            "delivery": _mix(sub, "delivery_status"),
+            "own_market": _mix(sub, "own_market"),
+            "vehicle_category": _mix(sub, "vehicle_category"),
+        })
+
+    # Trends over the same period grid, one column per picked carrier.
+    key = PERIOD_KEYS.get(granularity, "dept_month")
+    picked = df[df["transporter"].isin(names)].dropna(subset=[key])
+    trend_trips: list[dict] = []
+    trend_otd: list[dict] = []
+    trend_transit: list[dict] = []
+    if not picked.empty:
+        trend_trips = _period_records(
+            pd.crosstab(picked[key], picked["transporter"]), names, fill_zero=True)
+        trend_otd = _period_records(
+            picked.pivot_table(index=key, columns="transporter", values="is_on_time",
+                               aggfunc="mean") * 100, names)
+        trend_transit = _period_records(
+            picked.pivot_table(index=key, columns="transporter", values="transit_hours",
+                               aggfunc="mean"), names)
+
+    def boxes(metric: str) -> list[dict]:
+        made = (_box(df.loc[df["transporter"] == n, metric], n) for n in names)
+        return [b for b in made if b]
+
+    return {
+        "names": names,
+        "missing": missing,
+        "granularity": granularity,
+        "min_trips": min_trips,
+        "fleet": fleet,
+        "carriers": carriers,
+        "box_transit": boxes("transit_hours"),
+        "box_detention": boxes("detention_hours"),
+        "trend_trips": trend_trips,
+        "trend_otd": trend_otd,
+        "trend_transit": trend_transit,
+        "shared_lanes": _shared_lanes(df, names),
+    }

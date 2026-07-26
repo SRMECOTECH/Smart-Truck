@@ -198,7 +198,7 @@ def list_tta_trips(
                        ROUND(AVG(m.i_transit_time_min), 0) AS avg_transit_min,
                        ROUND(SUM(m.d_distance_travelled_km), 1) AS total_distance_km,
                        ROUND(AVG(m.i_detention_min), 0) AS avg_detention_min,
-                       ROUND(100 * SUM(EXISTS(SELECT 1 FROM tta_trip_gps g WHERE g.i_trip_no = t.i_trip_no)) / NULLIF(COUNT(*), 0), 0) AS gps_coverage_pct
+                       ROUND(100 * SUM(t.i_gps_ping_count > 0) / NULLIF(COUNT(*), 0), 0) AS gps_coverage_pct
                 FROM tta_trips t
                 LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
                 {where}""",
@@ -224,7 +224,7 @@ def list_tta_trips(
                        t.s_trans_name,
                        m.d_distance_travelled_km, m.s_delivery_status, m.i_speed_violation,
                        m.i_transit_time_min, m.i_moving_time_min, m.i_stoppage_time_min,
-                       (SELECT COUNT(*) FROM tta_trip_gps g WHERE g.i_trip_no = t.i_trip_no) AS gps_points
+                       t.i_gps_ping_count AS gps_points
                 FROM tta_trips t
                 LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
                 {where}
@@ -508,6 +508,28 @@ def analytics_waypoint_hours(top_n: int = 12, scope: ConsignorScope = Depends(co
 def analytics_states(scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     from backend.app.services.tta_network import state_distribution
     return {"states": state_distribution(conn, cnr_id=scope.id)}
+
+
+@router.post("/analytics/refresh")
+def analytics_refresh():
+    """Rebuild the Network-Analytics aggregate tables (and reconcile per-trip GPS
+    ping counts) from tta_trip_gps. Scans the raw pings ONCE; after this the
+    /tta/analytics/* reads serve pre-aggregated rows. Also runs on the scheduled
+    waypoint-refresh cadence — call this to force an immediate rebuild.
+
+    Heavy batch op (can take minutes on a large GPS table): runs on a dedicated
+    long-timeout connection, not the request connection."""
+    from backend.app.core.database import get_connection
+    from backend.app.services.tta_network import (
+        refresh_gps_ping_counts, refresh_network_aggregates,
+    )
+    conn = get_connection(read_timeout=3600, write_timeout=3600)
+    try:
+        ping_counts = refresh_gps_ping_counts(conn)
+        net = refresh_network_aggregates(conn)
+        return {"ping_counts_reconciled": ping_counts, "network_aggregates": net}
+    finally:
+        conn.close()
 
 
 # ----------------------------------------------------------------------

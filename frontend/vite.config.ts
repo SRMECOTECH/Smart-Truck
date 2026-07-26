@@ -15,11 +15,21 @@ export default defineConfig(({ mode }) => {
   const apiPort = pick('API_PORT', '8000')
   const mlPort = pick('ML_SERVICE_PORT', '8001')
 
+  // Public base path the bundle is served under. Default '/' keeps the
+  // origin-root deploy (docker/nginx.conf) byte-for-byte as before. Set it to
+  // deploy into a subfolder of another app without colliding on /assets:
+  //   BASE_PATH=/analytics/ npm run build      (or: npm run build:analytics)
+  // Every emitted URL then becomes /analytics/assets/..., and BASE_URL feeds the
+  // react-router basename in src/lib/consignor.ts so deep links still resolve.
+  const rawBase = pick('VITE_BASE_PATH', pick('BASE_PATH', '/'))
+  const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`
+
   // Explicit VITE_API_URL / VITE_ML_URL win; otherwise derive from the ports.
   const apiUrl = env.VITE_API_URL || `http://localhost:${apiPort}/api/v1`
   const mlUrl = env.VITE_ML_URL || env.ML_SERVICE_URL || `http://localhost:${mlPort}`
 
   return {
+    base,
     plugins: [react(), tailwindcss()],
     server: { port: frontendPort, strictPort: true },
     define: {

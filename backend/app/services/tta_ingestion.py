@@ -657,6 +657,16 @@ def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = Tr
                                 skipped=summary["gps_skipped"],
                                 trips=summary["trips_upserted"],
                                 gps_points=summary["gps_inserted"])
+                    # Maintain the denormalized ping count on the trip row so the
+                    # trips-list never runs a correlated COUNT over tta_trip_gps.
+                    # Authoritative COUNT (not +=) keeps re-uploads / incremental
+                    # syncs correct; it's a small per-trip indexed range scan.
+                    cur.execute(
+                        "UPDATE tta_trips SET i_gps_ping_count = "
+                        "(SELECT c FROM (SELECT COUNT(*) AS c FROM tta_trip_gps WHERE i_trip_no = %s) x) "
+                        "WHERE i_trip_no = %s",
+                        (trip_no, trip_no),
+                    )
                 conn.commit()
 
         # 6. Waypoint registry: auto-discover new waypoints + accumulate patterns.

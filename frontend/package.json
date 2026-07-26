@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:analytics": "tsc -b && vite build --base=/analytics/",
     "lint": "eslint .",
     "preview": "vite preview"
   },

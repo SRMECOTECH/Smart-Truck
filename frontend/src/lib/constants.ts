@@ -6,7 +6,8 @@ export const NAV_ITEMS = [
   { path: '/trips', label: 'Trips', icon: Satellite },
   { path: '/tta-waypoints', label: 'Waypoint Analysis', icon: MapPin },
   { path: '/tta-network', label: 'GPS Network', icon: Flame },
-  { path: '/tta-compare', label: 'Compare Trips', icon: GitCompareArrows },
+  // Trips + transporters benchmarking, tabbed on one page.
+  { path: '/tta-compare', label: 'Compare & Benchmark', icon: GitCompareArrows },
   { path: '/drivers', label: 'Drivers', icon: Users },
   { path: '/routes', label: 'Routes', icon: Route },
   { path: '/vehicles', label: 'Vehicles', icon: Truck },

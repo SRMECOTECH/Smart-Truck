@@ -290,6 +290,73 @@ Each model: saved as .joblib file + registered in ml_models table (versioned, is
 | ML Insights | `/ml` | ML Service `/ml/*` | Model management + 4 prediction tabs |
 | Migration | `/migration` | Backend `/migrate/*` | Data loading & progress tracking |
 
+URLs above are **relative to the mount point**. By default the SPA is served at the
+origin root, so they double as the absolute paths. Two things shift them: a consignor
+scope (`/consignor/540/drivers` — set by the URL prefix, no auth) and a subpath deploy
+(`/analytics/drivers`). Both are handled by the router `basename` in
+`src/lib/consignor.ts`, so the routes themselves never change.
+
+---
+
+### Building the Frontend
+
+```bash
+cd frontend
+npm run build              # -> frontend/dist, served at the origin root (the Docker default)
+npm run build:analytics    # -> frontend/dist, served at /analytics/
+```
+
+#### Deploying under a subpath (e.g. `/analytics/`)
+
+To drop `dist` into a folder of another app, the base path must be baked in **at
+build time** — a server-side rewrite can't fix it, because the asset URLs are
+already written into `index.html` and into every lazy-chunk import.
+
+| Build | Asset URLs | Router `basename` |
+|-------|-----------|-------------------|
+| `npm run build` | `/assets/index-*.js` | `/` |
+| `npm run build:analytics` | `/analytics/assets/index-*.js` | `/analytics` |
+
+Any of these produce the subpath build — `base` is read from `VITE_BASE_PATH`, then
+`BASE_PATH`, defaulting to `/`:
+
+```bash
+npm run build:analytics                        # the shortcut
+npx vite build --base=/analytics/              # one-off, skips tsc
+BASE_PATH=/analytics/ npm run build            # env-driven (also works in the root .env)
+```
+
+On Windows PowerShell the inline-env form is `$env:BASE_PATH='/analytics/'; npm run build`.
+
+Every URL then lives under `/analytics/`, so there is **zero collision** with a main
+app's own `/assets/`.
+
+**Why the router matters.** `base` only rebases assets; React Router is separate.
+`vite.config.ts` sets `base`, Vite bakes it into `import.meta.env.BASE_URL`, and
+`src/lib/consignor.ts` reads that into `APP_BASE` — which prefixes both the
+`BrowserRouter` basename and consignor navigation. Without it the assets would load
+but `/analytics/drivers` would match no route and render an empty page. One source of
+truth: change `base`, and the router follows.
+
+**Two things the build cannot do for you:**
+
+1. **API base URLs are also baked in.** A plain build reads `API_PORT`/`ML_SERVICE_PORT`
+   from the root `.env` and hard-codes absolute `http://localhost:...` URLs — fine
+   locally, useless behind a proxy. For a hosted subpath deploy, pass relative bases
+   that don't collide with the parent app's API:
+   ```bash
+   VITE_API_URL=/analytics-api/v1 VITE_ML_URL=/analytics-ml npm run build:analytics
+   ```
+2. **Deep links need an SPA fallback on the host server.** `/analytics/drivers` is not a
+   file, so the server must return `/analytics/index.html` for it:
+   ```nginx
+   location /analytics/ { try_files $uri $uri/ /analytics/index.html; }
+   ```
+
+The bundled Docker frontend ([`docker/Dockerfile.frontend`](docker/Dockerfile.frontend))
+serves at the root and needs none of this — it builds with the default base and already
+has the fallback in [`docker/nginx.conf`](docker/nginx.conf). See [DEPLOY.md](DEPLOY.md).
+
 ---
 
 This covers the full architecture. The key thing to remember: **CSV → MySQL (dimensions + trips) → Summary tables → ML models train on summaries + trips → Predictions served via API → Frontend displays results**. The `eta_data_status` flag is the critical quality gate ensuring only complete trip data feeds into analytics and ML.

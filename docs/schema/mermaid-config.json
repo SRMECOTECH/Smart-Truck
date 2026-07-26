@@ -1,0 +1,16 @@
+{
+  "theme": "base",
+  "themeVariables": {
+    "fontFamily": "ui-monospace, Consolas, monospace",
+    "primaryColor": "#fbfaf7",
+    "primaryTextColor": "#1b1e24",
+    "primaryBorderColor": "#2f6f9f",
+    "lineColor": "#7a8492",
+    "tertiaryColor": "#f4f2ee"
+  },
+  "er": {
+    "layoutDirection": "TB",
+    "entityPadding": 14,
+    "useMaxWidth": false
+  }
+}

@@ -493,12 +493,23 @@ def run_waypoint_refresh(conn=None) -> dict:
     started = datetime.now()
     try:
         if own_conn:
-            conn = get_connection()
+            # Batch aggregation over the whole GPS table can run for minutes —
+            # use a generous timeout, not the 300s request-oriented default.
+            conn = get_connection(read_timeout=3600, write_timeout=3600)
         from backend.app.services.tta_waypoints import refresh_waypoints
         res = refresh_waypoints(conn)
+        # Same "derived from all GPS" cadence: keep the per-trip ping counts and
+        # the Network-Analytics aggregates fresh so those reads never scan the
+        # billion-row tta_trip_gps live.
+        from backend.app.services.tta_network import (
+            refresh_gps_ping_counts, refresh_network_aggregates,
+        )
+        ping_counts = refresh_gps_ping_counts(conn)
+        net = refresh_network_aggregates(conn)
         elapsed = round((datetime.now() - started).total_seconds(), 1)
-        logger.info("Waypoint registry refreshed in %.1fs: %s", elapsed, res)
-        return {"status": "ok", "elapsed_seconds": elapsed, "result": res}
+        logger.info("Waypoint + network refresh in %.1fs: registry=%s net=%s", elapsed, res, net)
+        return {"status": "ok", "elapsed_seconds": elapsed, "result": res,
+                "ping_counts_reconciled": ping_counts, "network_aggregates": net}
     except Exception as e:
         logger.exception("Waypoint refresh failed")
         return {"status": "error", "error": str(e)}

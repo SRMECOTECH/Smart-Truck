@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   Handshake, Search, Truck, Target, Trophy, ThumbsDown, Download, Grid2X2, PieChart,
   TrendingUp, Activity, Box, Layers, Radar as RadarIcon, ArrowUpDown, Flame,
-  AlertTriangle, Satellite, Route as RouteIcon, ShieldAlert,
+  AlertTriangle, Satellite, Route as RouteIcon, ShieldAlert, GitCompareArrows,
 } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import DateRangeFilter from '../components/ui/DateRangeFilter';
@@ -431,8 +431,18 @@ export default function TransporterList() {
           <ChartCard title="🎯 Head-to-head Radar" icon={RadarIcon} iconColor="text-purple-400" className="mt-6"
             explain="Six axes normalised 0–100 across carriers; time, detention, alerts and schedule slip are inverted so bigger is always better. A lopsided shape is the weakness to raise at contract review."
             actions={
-              <MultiSelect label="Compare (2–4)" options={radarPool.map(r => r.name)}
-                selected={picks} onChange={v => setPicks(v.slice(0, 4))} />
+              <div className="flex items-center gap-2">
+                <MultiSelect label="Compare (2–4)" options={radarPool.map(r => r.name)}
+                  selected={picks} onChange={v => setPicks(v.slice(0, 4))} />
+                {/* Same carriers, full benchmark: KPI table, shared lanes, spread, trends. */}
+                <button onClick={() => navigate(
+                  `/tta-compare?tab=transporters&carriers=${encodeURIComponent(selected.join('||'))}`)}
+                  disabled={selected.length < 2}
+                  title="Open the full head-to-head benchmark for these carriers"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-700 bg-blue-600/10 text-blue-300 text-xs font-medium hover:bg-blue-600/20 disabled:opacity-40">
+                  <GitCompareArrows className="w-3.5 h-3.5" /> Full comparison
+                </button>
+              </div>
             }>
             {radarData.length && selected.length >= 2
               ? <RadarCompareChart data={radarData} entities={selected} />

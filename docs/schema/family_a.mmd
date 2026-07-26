@@ -1,0 +1,102 @@
+erDiagram
+    drivers   |o--o{ trips : "drives"
+    vehicles  |o--o{ trips : "carries"
+    locations |o--o{ trips : "origin"
+    locations |o--o{ trips : "destination"
+    customers |o--o{ trips : "books"
+    vehicles  |o--o{ waypoints : "device on"
+    trips     |o--o{ waypoints : "GPS pings"
+    ml_models ||--o{ predictions : "produces"
+    trips     |o--o{ predictions : "scored"
+    drivers   |o--o{ predictions : "about"
+    trips     |o--o{ alerts : "raises"
+    drivers   |o--o{ alerts : "about"
+    vehicles  |o--o{ alerts : "about"
+    drivers   ||--o| driver_summary   : "rolls up"
+    vehicles  ||--o| vehicle_summary  : "rolls up"
+    customers ||--o| customer_summary : "rolls up"
+
+    drivers {
+        int id PK
+        varchar name
+        varchar mobile1
+    }
+    vehicles {
+        int id PK
+        varchar asset_id UK
+        varchar asset_type
+    }
+    locations {
+        int id PK
+        varchar name UK
+    }
+    customers {
+        int id PK
+        varchar cne_name
+        varchar cust_login_id UK
+    }
+    trips {
+        int id PK
+        varchar dispatch_entry_no UK
+        int driver_id FK
+        int vehicle_id FK
+        int origin_id FK
+        int destination_id FK
+        int customer_id FK
+        datetime trip_start
+        datetime trip_eta
+        datetime ata_in
+        decimal trip_km
+        decimal trip_duration_minutes
+        tinyint eta_met
+        decimal avg_speed_kmph
+        int cnr_id
+    }
+    waypoints {
+        bigint id PK
+        int vehicle_id FK
+        int trip_id FK
+        decimal latitude
+        decimal longitude
+        decimal speed_kmph
+        datetime recorded_at
+    }
+    ml_models {
+        int id PK
+        varchar model_name
+        int version
+        json feature_columns
+        tinyint is_active
+    }
+    predictions {
+        bigint id PK
+        int model_id FK
+        int trip_id FK
+        int driver_id FK
+        decimal predicted_value
+        decimal actual_value
+    }
+    alerts {
+        int id PK
+        varchar alert_type
+        varchar severity
+        int trip_id FK
+        int driver_id FK
+        int vehicle_id FK
+    }
+    driver_summary {
+        int driver_id PK
+        int total_trips
+        decimal eta_success_rate
+        decimal avg_speed_kmph
+    }
+    vehicle_summary {
+        int vehicle_id PK
+        int total_trips
+        decimal eta_success_rate
+    }
+    customer_summary {
+        int customer_id PK
+        int total_trips
+        int unique_routes
+    }

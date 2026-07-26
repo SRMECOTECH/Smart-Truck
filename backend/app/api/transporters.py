@@ -21,7 +21,24 @@ def list_transporters(search: str = "", min_trips: int = svc.DEFAULT_MIN_TRIPS,
 
 
 # NOTE: must stay above the /{name:path} route below, which would otherwise
-# swallow "analytics" as a transporter name.
+# swallow "analytics" / "compare" as a transporter name.
+@router.get("/compare")
+def compare_transporters(
+    names: str = Query("", description="||-separated carrier names (2–4)"),
+    granularity: str = Query("M", pattern="^[DWM]$"),
+    min_trips: int = svc.DEFAULT_MIN_TRIPS,
+    f: dict = Depends(dashboard_filters), conn=Depends(get_db),
+):
+    """Head-to-head benchmark of 2–4 hand-picked carriers: KPIs, insights,
+    trends on a shared period grid, transit/detention spread, fleet & outcome
+    mix, and the lanes they both actually run.
+
+    Names are ||-separated (not comma) because carrier names contain commas.
+    """
+    return svc.compare_transporters(
+        conn, [n for n in names.split("||") if n.strip()], f, min_trips, granularity)
+
+
 @router.get("/analytics/overview")
 def transporter_analytics(top: int = 8, granularity: str = Query("M", pattern="^[DWM]$"),
                           min_trips: int = svc.DEFAULT_MIN_TRIPS,

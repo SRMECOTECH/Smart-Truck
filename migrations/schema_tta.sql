@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS tta_trips (
     -- Route
     i_route_id INT,
 
+    -- Denormalized GPS ping count (maintained at ingest). Avoids a correlated
+    -- COUNT(*) over the billion-row tta_trip_gps on every trips-list read.
+    i_gps_ping_count INT NOT NULL DEFAULT 0,
+
     -- Audit
     s_created_by VARCHAR(100),
     dt_created DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -264,4 +268,71 @@ CREATE TABLE IF NOT EXISTS tta_trip_gps (
     INDEX idx_gps_asset_time (s_asset_id, dt_message),
     INDEX idx_gps_moving (i_trip_no, is_moving),
     INDEX idx_gps_time (dt_message)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ============================================
+-- NETWORK-ANALYTICS AGGREGATES (pre-computed rollups of tta_trip_gps)
+--
+-- The /tta/analytics/* pages otherwise scan the whole tta_trip_gps (billions of
+-- rows) on every request. These tables are rebuilt on a schedule
+-- (refresh_network_aggregates) so those endpoints read tiny pre-aggregated rows
+-- instead. Convention (matches the *_summary tables): cnr_id = 0 is the
+-- "all consignors" rollup row; cnr_id > 0 is that consignor's slice.
+-- ============================================
+
+-- Dwell leaders: one row per (consignor, waypoint).
+CREATE TABLE IF NOT EXISTS gps_waypoint_agg (
+    cnr_id        INT NOT NULL,
+    waypoint      VARCHAR(255) NOT NULL,
+    state         VARCHAR(10),
+    trips         INT     DEFAULT 0,
+    vehicles      INT     DEFAULT 0,
+    pings         BIGINT  DEFAULT 0,
+    stopped_hours DECIMAL(12,1) DEFAULT 0,
+    moving_hours  DECIMAL(12,1) DEFAULT 0,
+    dt_refreshed  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (cnr_id, waypoint),
+    INDEX idx_wpagg_stopped (cnr_id, stopped_hours)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Headline KPIs for the waypoint page: one row per consignor (+ rollup).
+CREATE TABLE IF NOT EXISTS gps_network_kpi (
+    cnr_id       INT NOT NULL PRIMARY KEY,
+    waypoints    INT    DEFAULT 0,
+    states       INT    DEFAULT 0,
+    trips        INT    DEFAULT 0,
+    vehicles     INT    DEFAULT 0,
+    pings        BIGINT DEFAULT 0,
+    dt_refreshed TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- India density grid (0.01-deg cells) for the heatmap. mode: 'all' | 'stops'.
+CREATE TABLE IF NOT EXISTS gps_grid_agg (
+    cnr_id INT NOT NULL,
+    mode   VARCHAR(8) NOT NULL,
+    lat    DECIMAL(6,2) NOT NULL,
+    lng    DECIMAL(6,2) NOT NULL,
+    weight BIGINT DEFAULT 0,
+    PRIMARY KEY (cnr_id, mode, lat, lng)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Stopped-minutes per waypoint per hour-of-day.
+CREATE TABLE IF NOT EXISTS gps_waypoint_hour_agg (
+    cnr_id      INT NOT NULL,
+    waypoint    VARCHAR(255) NOT NULL,
+    hour        TINYINT NOT NULL,
+    stopped_min INT DEFAULT 0,
+    PRIMARY KEY (cnr_id, waypoint, hour)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- State-wise distribution.
+CREATE TABLE IF NOT EXISTS gps_state_agg (
+    cnr_id        INT NOT NULL,
+    state         VARCHAR(10) NOT NULL,
+    trips         INT     DEFAULT 0,
+    vehicles      INT     DEFAULT 0,
+    pings         BIGINT  DEFAULT 0,
+    moving_hours  DECIMAL(12,1) DEFAULT 0,
+    stopped_hours DECIMAL(12,1) DEFAULT 0,
+    PRIMARY KEY (cnr_id, state)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
