@@ -4,6 +4,8 @@ uvicorn[standard]==0.34.0
 
 # Database
 pymysql==1.1.1
+# Required by pymysql for MySQL 8's default caching_sha2_password auth.
+cryptography==44.0.0
 
 # Data Processing
 pandas==2.2.3

@@ -496,6 +496,62 @@ async def sync_logs(limit: int = 100, kind: str = "", errors_only: bool = False)
     return await _get("/tta/sync/logs", {"limit": limit, "kind": kind, "errors_only": errors_only})
 
 
+# ── Pilferage hotspots (read-only) ───────────────────────────────────────────
+#
+# IMPORTANT for any model calling these: the output is an INVESTIGATION QUEUE,
+# never a finding of theft. It ranks coordinates that attract repeated stops by
+# many vehicles across many carriers. Innocent explanations (dhabas, fuel stops,
+# driver rest, traffic, breakdowns, GPS outages) are common and are only partly
+# filtered. Present results as leads requiring physical verification, and never
+# assert or imply that a named carrier, driver or vehicle has stolen anything.
+#
+# Writes (extract / refresh / label) are deliberately NOT exposed: a rebuild is
+# a minutes-long batch op, and an investigator verdict is a human judgement with
+# an audit trail, not something a chatbot should record.
+
+@mcp.tool()
+async def get_pilferage_hotspots(consignor_id: int = 0, limit: int = 25,
+                                 include_low_support: bool = False,
+                                 include_amenities: bool = False) -> dict:
+    """Ranked queue of locations that attract unexplained repeated stops.
+
+    Each row is a coordinate where many distinct vehicles from many distinct
+    carriers stop repeatedly, after plants, consignees and named nodes have been
+    filtered out. Scored on distinct carriers, distinct vehicles, isolation from
+    any named node, dwell time in the 30-60 min band, and night share.
+
+    THIS IS NOT EVIDENCE OF THEFT — it is anomalous stopping. Report each as a
+    lead to investigate. `include_low_support` reveals clusters with too few
+    stops to be meaningful; `include_amenities` reveals ones next to a known
+    fuel stop, dhaba, toll or parking area. Both are hidden by default.
+    """
+    return await _get("/hotspots", _scope(consignor_id, limit=limit,
+                                          include_low_support=include_low_support,
+                                          include_amenities=include_amenities))
+
+
+@mcp.tool()
+async def get_pilferage_hotspot_detail(cluster_id: int, consignor_id: int = 0) -> dict:
+    """Evidence pack for one hotspot: member stops, the trips and vehicles
+    behind them, per-carrier mix, and the hour-of-day profile.
+
+    Use this before saying anything specific about a location — the queue row
+    alone does not show who stopped there or when.
+    """
+    return await _get(f"/hotspots/{cluster_id}", _scope(consignor_id))
+
+
+@mcp.tool()
+async def get_pilferage_hotspot_status(consignor_id: int = 0) -> dict:
+    """How much history the hotspot ranking rests on: stop corpus size, trips
+    covered, extraction backlog, cluster count and last build time.
+
+    Always check this before presenting the queue with confidence — a ranking
+    built from a few weeks of data is far weaker than one built from a year.
+    """
+    return await _get("/hotspots/status", _scope(consignor_id))
+
+
 # ── Admin (safe, idempotent) ─────────────────────────────────────────────────
 
 @mcp.tool()

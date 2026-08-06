@@ -26,6 +26,7 @@ const TTATripDetail = lazy(() => import('./pages/TTATripDetail'));
 const TTATripAnalysis = lazy(() => import('./pages/TTATripAnalysis'));
 const TTANetwork = lazy(() => import('./pages/TTANetwork'));
 const TTAWaypoints = lazy(() => import('./pages/TTAWaypoints'));
+const TTAHotspots = lazy(() => import('./pages/TTAHotspots'));
 const TTACompare = lazy(() => import('./pages/TTACompare'));
 
 // TTA Analytics (Master Reporting) pages
@@ -91,6 +92,7 @@ export default function App() {
               <Route path="/tta/:tripNo/analysis" element={<TTATripAnalysis />} />
               <Route path="/tta-network" element={<TTANetwork />} />
               <Route path="/tta-waypoints" element={<TTAWaypoints />} />
+              <Route path="/tta-hotspots" element={<TTAHotspots />} />
               <Route path="/tta-compare" element={<TTACompare />} />
 
               {/* TTA Analytics — master reporting suite (shared global filters) */}

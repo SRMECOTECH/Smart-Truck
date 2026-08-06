@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from config.logging_config import setup_logging
 from config.settings import settings
-from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, transporters, tta_sync
+from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, transporters, tta_sync, hotspots
 
 # --- Logging ---
 setup_logging(service_name="backend")
@@ -143,6 +143,7 @@ app.include_router(consignors.router, prefix="/api/v1")
 app.include_router(consignees.router, prefix="/api/v1")
 app.include_router(transporters.router, prefix="/api/v1")
 app.include_router(tta_sync.router, prefix="/api/v1")
+app.include_router(hotspots.router, prefix="/api/v1")
 app.include_router(locations.router)
 
 logger.info("Backend API ready  routes=%d", len(app.routes))

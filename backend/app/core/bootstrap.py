@@ -12,6 +12,7 @@ Every step is idempotent and safe to run on each boot:
   3. migrations/schema_tta.sql                    (TTA trips + GPS tables)
   4. migrations/add_consignor_dimension.sql       (cnr_id on summary tables)
   5. migrations/schema_plant_delay_cache.sql      (plant-delay + LLM insight cache)
+  6. migrations/schema_hotspots.sql               (stop events + pilferage hotspots)
 
 Controlled by settings.AUTO_MIGRATE (env AUTO_MIGRATE, default on).
 """
@@ -100,6 +101,11 @@ def bootstrap_database() -> dict:
             _apply_sql_file(conn, "add_consignor_dimension.sql"),
             _apply_sql_file(conn, "schema_plant_delay_cache.sql"),
             _apply_sql_file(conn, "add_gps_ping_count.sql"),
+            # Pilferage-hotspot tables. Without this a fresh deploy would 500 on
+            # GET /hotspots ("table doesn't exist") instead of returning an empty
+            # queue — the extract/refresh endpoints create the schema themselves,
+            # but a read must not depend on a write having run first.
+            _apply_sql_file(conn, "schema_hotspots.sql"),
         ]
     finally:
         conn.close()

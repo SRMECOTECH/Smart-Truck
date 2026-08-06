@@ -1,4 +1,4 @@
-import { LayoutDashboard, Users, MapPin, Route, Truck, Brain, Database, Building2, Factory, Satellite, Flame, GitCompareArrows, BarChart3, Cloud, Handshake } from 'lucide-react';
+import { LayoutDashboard, Users, MapPin, Route, Truck, Brain, Database, Building2, Factory, Satellite, Flame, GitCompareArrows, BarChart3, Cloud, Handshake, ShieldAlert } from 'lucide-react';
 
 export const NAV_ITEMS = [
   { path: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -6,6 +6,7 @@ export const NAV_ITEMS = [
   { path: '/trips', label: 'Trips', icon: Satellite },
   { path: '/tta-waypoints', label: 'Waypoint Analysis', icon: MapPin },
   { path: '/tta-network', label: 'GPS Network', icon: Flame },
+  { path: '/tta-hotspots', label: 'Pilferage Hotspots', icon: ShieldAlert },
   // Trips + transporters benchmarking, tabbed on one page.
   { path: '/tta-compare', label: 'Compare & Benchmark', icon: GitCompareArrows },
   { path: '/drivers', label: 'Drivers', icon: Users },
