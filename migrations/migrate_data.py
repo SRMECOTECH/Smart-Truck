@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from config.settings import settings
+from backend.app.services.trip_metrics import eta_outcome, journey_metrics
 from config.database import get_conn
 from config.logging_config import setup_logging
 
@@ -435,7 +436,8 @@ def insert_trips(conn, df, driver_map, vehicle_map, location_map, customer_map):
     insert_sql = """
         INSERT IGNORE INTO trips (
             dispatch_entry_no, driver_id, vehicle_id, origin_id, destination_id, customer_id,
-            trip_start, trip_end, trip_eta, ata_in, ata_out, dt_created, dt_updated,
+            trip_start, trip_end, trip_eta, ata_in, ata_out, trip_closed_at,
+            dt_created, dt_updated,
             trip_km, total_dist, cover_dist,
             trip_duration_minutes, eta_met, eta_delay_minutes, avg_speed_kmph,
             eta_data_status, is_5am_default,
@@ -490,39 +492,24 @@ def insert_trips(conn, df, driver_map, vehicle_map, location_map, customer_map):
 
                 # Parse timestamps
                 trip_start = parse_datetime(r.get("dt_trip_start"))
-                trip_end_raw = parse_datetime(r.get("dt_trip_end"))
                 trip_eta = parse_datetime(r.get("dt_trip_eta"))
                 ata_in = parse_datetime(r.get("dt_ata_in") or r.get("dt_trip_ata"))
                 ata_out = parse_datetime(r.get("dt_ata_out"))
                 dt_created = parse_datetime(r.get("dt_created"))
                 dt_updated = parse_datetime(r.get("dt_updated") or r.get("dt_modified"))
 
-                trip_end = ata_in if ata_in is not None else trip_end_raw
+                # trip_end IS the actual arrival. It used to fall back to
+                # dt_trip_end (the administrative closing stamp), which made
+                # the journey metrics below describe a trip that never ran.
+                # The closure keeps its own column so nothing is discarded.
+                trip_end = ata_in
+                trip_closed_at = parse_datetime(r.get("dt_trip_end"))
 
                 # eta_data_status flag
                 eta_data_status = "available" if ata_in is not None else "eta_data_unavailable"
 
-                # Computed fields
-                trip_duration_minutes = None
-                if trip_end is not None and trip_start is not None:
-                    try:
-                        delta = (trip_end - trip_start).total_seconds() / 60
-                        if delta >= 0:
-                            trip_duration_minutes = round(delta, 2)
-                    except Exception:
-                        pass
-
-                eta_met = None
-                eta_delay_minutes = None
-                if trip_end is not None and trip_eta is not None:
-                    try:
-                        eta_met = 1 if trip_end <= trip_eta else 0
-                        delay = (trip_end - trip_eta).total_seconds() / 60
-                        eta_delay_minutes = round(max(0, delay), 2)
-                    except Exception:
-                        pass
-
-                # Trip km - fill missing with route average
+                # Trip km - fill missing with route average.
+                # Resolved before the journey metrics below, which need it.
                 trip_km = safe_float(r.get("i_trip_km"))
                 if (trip_km is None or trip_km <= 0) and origin_str and dest_str:
                     trip_km = route_avg_km.get((origin_str, dest_str))
@@ -530,11 +517,10 @@ def insert_trips(conn, df, driver_map, vehicle_map, location_map, customer_map):
                 total_dist = safe_float(r.get("i_total_dist"))
                 cover_dist = safe_float(r.get("i_cover_dist"))
 
-                avg_speed = None
-                if trip_km and trip_duration_minutes and trip_duration_minutes > 0:
-                    hours = trip_duration_minutes / 60
-                    if hours > 0:
-                        avg_speed = round(trip_km / hours, 2)
+                # Derived from the actual arrival only, via the one shared
+                # definition every ingestion path uses — see trip_metrics.
+                trip_duration_minutes, avg_speed = journey_metrics(trip_start, ata_in, trip_km)
+                eta_met, eta_delay_minutes = eta_outcome(ata_in, trip_eta)
 
                 # ── Validate and clean ──
                 is_valid, cleaned, is_5am_default, reason = validate_trip_row(
@@ -556,7 +542,8 @@ def insert_trips(conn, df, driver_map, vehicle_map, location_map, customer_map):
                 rows.append((
                     dispatch_no,
                     driver_id, vehicle_id, origin_id, dest_id, customer_id,
-                    trip_start, trip_end, trip_eta, ata_in, ata_out, dt_created, dt_updated,
+                    trip_start, trip_end, trip_eta, ata_in, ata_out, trip_closed_at,
+                    dt_created, dt_updated,
                     trip_km,
                     total_dist,
                     cover_dist,
@@ -751,12 +738,14 @@ def refresh_summaries(conn):
         cur.execute("""
             INSERT INTO driver_summary
             (driver_id, driver_name, driver_mobile, total_trips, eta_met_count,
-             eta_success_rate, avg_duration_min, max_duration_min, min_duration_min,
+             eta_known_count, eta_success_rate, avg_duration_min, max_duration_min, min_duration_min,
              avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min)
             SELECT
                 d.id, d.name, d.mobile1, COUNT(*),
                 SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
+                -- Denominator of the rate below: trips with a KNOWN outcome.
+                COUNT(t.eta_met),
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2),
                 ROUND(AVG(t.trip_duration_minutes), 2),
                 ROUND(MAX(t.trip_duration_minutes), 2),
                 ROUND(MIN(t.trip_duration_minutes), 2),
@@ -785,7 +774,7 @@ def refresh_summaries(conn):
                 lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(*),
                 ROUND(AVG(t.trip_duration_minutes), 2),
                 ROUND(AVG(t.avg_speed_kmph), 2),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2),
                 ROUND(AVG(t.trip_km), 2)
             FROM trips t
             JOIN locations lo ON t.origin_id = lo.id
@@ -811,7 +800,7 @@ def refresh_summaries(conn):
                 ROUND(AVG(t.avg_speed_kmph), 2),
                 ROUND(SUM(t.trip_km), 2),
                 ROUND(AVG(t.trip_km), 2),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2)
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)
             FROM trips t
             JOIN vehicles v ON t.vehicle_id = v.id
             WHERE t.eta_data_status = 'available'
@@ -832,7 +821,7 @@ def refresh_summaries(conn):
                 DATE(t.trip_start), COUNT(*),
                 ROUND(SUM(t.trip_km), 2),
                 ROUND(AVG(t.avg_speed_kmph), 2),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2),
                 COUNT(DISTINCT t.driver_id),
                 COUNT(DISTINCT t.vehicle_id)
             FROM trips t
@@ -853,7 +842,7 @@ def refresh_summaries(conn):
             SELECT
                 lo.name, ld.name, HOUR(t.trip_start), DAYOFWEEK(t.trip_start),
                 ROUND(AVG(t.trip_duration_minutes), 2), COUNT(*),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2)
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)
             FROM trips t
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
@@ -881,7 +870,7 @@ def refresh_summaries(conn):
                 ROUND(SUM(t.trip_km), 2),
                 ROUND(AVG(t.trip_km), 2),
                 ROUND(AVG(t.trip_duration_minutes), 2),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2),
                 COUNT(DISTINCT CONCAT(t.origin_id, '-', t.destination_id)),
                 COUNT(DISTINCT t.driver_id),
                 COUNT(DISTINCT t.vehicle_id),

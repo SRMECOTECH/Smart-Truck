@@ -97,9 +97,16 @@ def train(conn, models_dir: Path) -> dict:
     # Bayesian-smoothed: a driver with 4/4 = 100% should NOT outrank
     # a driver with 375/500 = 75%. We shrink small-sample rates
     # toward the fleet average so experience earns trust.
-    global_eta_avg = df["eta_success_rate"].mean() or 55.0
+    # eta_success_rate is NULL when a driver has trips but none with a known
+    # outcome (the rate divides by COUNT(eta_met)). That is unknown, not 0% —
+    # coercing it to 0 sinks the driver at 35% weight for missing data. Fall
+    # back to the fleet prior instead, which is what the smoothing below does
+    # for a driver carrying no evidence. `.mean()` already skips NULLs; the
+    # explicit isna check is needed because `NaN or 55.0` returns NaN.
+    fleet_mean = df["eta_success_rate"].mean()
+    global_eta_avg = 55.0 if pd.isna(fleet_mean) else float(fleet_mean)
     confidence_trips = 15.0  # how many trips before we fully trust raw rate
-    raw_eta = df["eta_success_rate"].fillna(0).astype(float)
+    raw_eta = df["eta_success_rate"].astype(float).fillna(global_eta_avg)
     n_trips = df["total_trips"].astype(float)
     df["eta_score"] = (
         (n_trips * raw_eta + confidence_trips * global_eta_avg)

@@ -6,7 +6,7 @@ import Pagination from '../components/ui/Pagination';
 import { useApi } from '../hooks/useApi';
 import { usePagination } from '../hooks/usePagination';
 import { listDrivers } from '../services/drivers';
-import { formatNumber, formatPercent, formatSpeed, formatDistance } from '../lib/formatters';
+import { formatNumber, formatPercent, formatSpeed, formatDistance, rateTextClass } from '../lib/formatters';
 import type { PaginatedResponse } from '../types/common';
 import type { DriverSummaryRow } from '../types/driver';
 
@@ -38,8 +38,14 @@ export default function DriverList() {
     )},
     { key: 'total_trips', label: 'Total Trips', sortable: true, render: (r: DriverSummaryRow) => formatNumber(r.total_trips) },
     { key: 'eta_success_rate', label: 'ETA Rate', sortable: true, render: (r: DriverSummaryRow) => (
-      <span className={r.eta_success_rate >= 90 ? 'text-emerald-400' : r.eta_success_rate >= 80 ? 'text-amber-400' : 'text-red-400'}>
+      <span className={rateTextClass(r.eta_success_rate)}
+            title={r.eta_known_count != null && r.eta_known_count < r.total_trips
+              ? `Covers ${r.eta_known_count} of ${r.total_trips} trips — the rest never recorded an arrival`
+              : undefined}>
         {formatPercent(r.eta_success_rate)}
+        {r.eta_known_count != null && r.eta_known_count < r.total_trips && (
+          <span className="ml-1 text-xs text-gray-500">of {r.eta_known_count}</span>
+        )}
       </span>
     )},
     { key: 'avg_speed_kmph', label: 'Avg Speed', sortable: true, render: (r: DriverSummaryRow) => formatSpeed(r.avg_speed_kmph) },

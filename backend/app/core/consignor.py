@@ -130,18 +130,3 @@ def enforce_tta_trip_scope(conn, scope: ConsignorScope, trip_no: int) -> None:
         row = cur.fetchone()
     if not row or not scope.allows(row["i_cnr_id"]):
         raise HTTPException(404, f"Trip {trip_no} not found")
-
-
-def and_where(*fragments: tuple[str, list]) -> tuple[str, list]:
-    """Combine (clause, params) fragments into a single 'WHERE a AND b' string.
-
-    Empty clauses are dropped. Returns ('', []) when nothing applies.
-    """
-    clauses, params = [], []
-    for clause, p in fragments:
-        if clause:
-            clauses.append(clause)
-            params.extend(p)
-    if not clauses:
-        return "", []
-    return "WHERE " + " AND ".join(clauses), params

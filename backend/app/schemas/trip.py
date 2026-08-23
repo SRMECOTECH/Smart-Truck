@@ -25,6 +25,7 @@ class TripOut(BaseModel):
     avg_speed_kmph: Optional[float] = None
     trip_status: Optional[str] = None
     is_active: Optional[str] = None
+    trip_closed_at: Optional[datetime] = None
     trip_close_remark: Optional[str] = None
     material_desc: Optional[str] = None
 

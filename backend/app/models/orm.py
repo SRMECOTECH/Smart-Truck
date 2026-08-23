@@ -68,6 +68,9 @@ class Trip(Base):
     trip_eta = Column(DateTime)
     ata_in = Column(DateTime)
     ata_out = Column(DateTime)
+    # When the trip RECORD was closed administratively; distinct from the
+    # arrival (ata_in / trip_end), which stays NULL for trips that never ran.
+    trip_closed_at = Column(DateTime)
     dt_created = Column(DateTime)
     dt_updated = Column(DateTime)
 

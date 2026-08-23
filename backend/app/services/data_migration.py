@@ -33,6 +33,8 @@ import numpy as np
 import pymysql
 from pymysql.cursors import DictCursor
 
+from backend.app.services.trip_metrics import eta_outcome, journey_metrics
+
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
@@ -429,7 +431,8 @@ def _insert_trip_chunk(conn, chunk_df, driver_map, vehicle_map, location_map, ro
     insert_sql = """
         INSERT IGNORE INTO trips (
             dispatch_entry_no, driver_id, vehicle_id, origin_id, destination_id,
-            trip_start, trip_end, trip_eta, ata_in, ata_out, dt_created, dt_updated,
+            trip_start, trip_end, trip_eta, ata_in, ata_out, trip_closed_at,
+            dt_created, dt_updated,
             trip_km, total_dist, cover_dist,
             trip_duration_minutes, eta_met, eta_delay_minutes, avg_speed_kmph,
             eta_data_status,
@@ -475,12 +478,16 @@ def _insert_trip_chunk(conn, chunk_df, driver_map, vehicle_map, location_map, ro
             trip_eta = parse_datetime(r.get("dt_trip_eta"))
             ata_in = parse_datetime(r.get("dt_ata_in"))
             ata_out = parse_datetime(r.get("dt_ata_out"))
-            trip_end_raw = parse_datetime(r.get("dt_trip_end"))
             dt_created = parse_datetime(r.get("dt_created"))
             dt_updated = parse_datetime(r.get("dt_updated"))
 
-            # trip_end = dt_ata_in (primary), fallback to dt_trip_end
-            trip_end = ata_in if ata_in is not None else trip_end_raw
+            # trip_end IS the actual arrival (see this module's column mapping).
+            # It used to fall back to dt_trip_end, the administrative closing
+            # stamp, which made every journey metric below describe a trip that
+            # never ran. The closure is not discarded — it is stored whole in
+            # its own column, with its reason in trip_close_remark.
+            trip_end = ata_in
+            trip_closed_at = parse_datetime(r.get("dt_trip_end"))
 
             # eta_data_status flag
             eta_data_status = "available" if ata_in is not None else "eta_data_unavailable"
@@ -490,29 +497,16 @@ def _insert_trip_chunk(conn, chunk_df, driver_map, vehicle_map, location_map, ro
             if (trip_km is None or trip_km <= 0) and origin_str and dest_str:
                 trip_km = route_avg_km.get((origin_str, dest_str))
 
-            # Computed fields
-            duration = None
-            avg_speed = None
-            eta_met = None
-            eta_delay = None
-
-            if trip_end and trip_start:
-                delta = (trip_end - trip_start).total_seconds() / 60
-                if delta >= 0:
-                    duration = round(delta, 2)
-                    if trip_km and trip_km > 0 and duration > 0:
-                        hours = duration / 60
-                        if hours > 0:
-                            avg_speed = round(trip_km / hours, 2)
-
-            if trip_end and trip_eta:
-                eta_met = 1 if trip_end <= trip_eta else 0
-                delay = (trip_end - trip_eta).total_seconds() / 60
-                eta_delay = round(max(0, delay), 2)
+            # Computed fields — all derived from the actual arrival only, so a
+            # trip that never arrived carries no invented journey. See
+            # trip_metrics for why these are NULL rather than 0.
+            duration, avg_speed = journey_metrics(trip_start, ata_in, trip_km)
+            eta_met, eta_delay = eta_outcome(ata_in, trip_eta)
 
             rows.append((
                 dispatch_no, driver_id, vehicle_id, origin_id, dest_id,
-                trip_start, trip_end, trip_eta, ata_in, ata_out, dt_created, dt_updated,
+                trip_start, trip_end, trip_eta, ata_in, ata_out, trip_closed_at,
+                dt_created, dt_updated,
                 trip_km,
                 safe_float(r.get("i_total_dist")),
                 safe_float(r.get("i_cover_dist")),
@@ -687,11 +681,13 @@ def refresh_all_summaries(conn) -> dict:
         (
             "driver_summary",
             "driver_id, driver_name, driver_mobile, total_trips, eta_met_count, "
-            "eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
+            "eta_known_count, eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
             "avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min, cnr_id",
             "d.id, d.name, d.mobile1, COUNT(*), "
             "SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END), "
-            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2), "
+            # Denominator of the rate below: trips with a KNOWN outcome.
+            "COUNT(t.eta_met), "
+            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
             "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(MAX(t.trip_duration_minutes), 2), "
             "ROUND(MIN(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
             "COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km), 2), "
@@ -706,7 +702,7 @@ def refresh_all_summaries(conn) -> dict:
             "avg_duration_min, avg_speed_kmph, eta_success_rate, avg_distance_km, cnr_id",
             "lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(*), "
             "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
-            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2), "
+            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
             "ROUND(AVG(t.trip_km), 2)",
             "FROM trips t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id",
             BASE_WHERE,
@@ -718,7 +714,7 @@ def refresh_all_summaries(conn) -> dict:
             "avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate, cnr_id",
             "v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id), "
             "ROUND(AVG(t.avg_speed_kmph), 2), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.trip_km), 2), "
-            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2)",
+            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)",
             "FROM trips t JOIN vehicles v ON t.vehicle_id = v.id",
             BASE_WHERE,
             "v.id, v.asset_id, v.asset_type",
@@ -728,7 +724,7 @@ def refresh_all_summaries(conn) -> dict:
             "stat_date, total_trips, total_distance_km, avg_speed, "
             "eta_success_rate, active_drivers, active_vehicles, cnr_id",
             "DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
-            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2), "
+            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
             "COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)",
             "FROM trips t",
             "t.trip_start IS NOT NULL AND t.eta_data_status = 'available' "
@@ -763,7 +759,7 @@ def refresh_all_summaries(conn) -> dict:
                                              avg_duration, trip_count, eta_success_rate)
             SELECT lo.name, ld.name, HOUR(t.trip_start), DAYOFWEEK(t.trip_start),
                    ROUND(AVG(t.trip_duration_minutes), 2), COUNT(*),
-                   ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2)
+                   ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)
             FROM trips t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id
             WHERE t.trip_start IS NOT NULL
               AND t.trip_duration_minutes IS NOT NULL
@@ -812,12 +808,13 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
     if driver_ids:
         ph = ",".join(["%s"] * len(driver_ids))
         cols = ("driver_id, driver_name, driver_mobile, total_trips, eta_met_count, "
-                "eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
+                "eta_known_count, eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
                 "avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, "
                 "avg_eta_delay_min, cnr_id")
         exprs = ("d.id, d.name, d.mobile1, COUNT(*), "
                  "SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END), "
-                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2), "
+                 "COUNT(t.eta_met), "
+                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2), "
                  "ROUND(AVG(t.trip_duration_minutes),2), ROUND(MAX(t.trip_duration_minutes),2), "
                  "ROUND(MIN(t.trip_duration_minutes),2), ROUND(AVG(t.avg_speed_kmph),2), "
                  "COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km),2), "
@@ -841,7 +838,7 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
                 "avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate, cnr_id")
         exprs = ("v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id), "
                  "ROUND(AVG(t.avg_speed_kmph),2), ROUND(SUM(t.trip_km),2), ROUND(AVG(t.trip_km),2), "
-                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2)")
+                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2)")
         join = "FROM trips t JOIN vehicles v ON t.vehicle_id=v.id"
         with conn.cursor() as cur:
             cur.execute(f"DELETE FROM vehicle_summary WHERE vehicle_id IN ({ph})", vehicle_ids)
@@ -864,7 +861,7 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
                    "avg_speed_kmph, eta_success_rate, avg_distance_km, cnr_id")
         rs_exprs = ("lo.name, ld.name, CONCAT(lo.name,' -> ',ld.name), COUNT(*), "
                     "ROUND(AVG(t.trip_duration_minutes),2), ROUND(AVG(t.avg_speed_kmph),2), "
-                    "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2), "
+                    "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2), "
                     "ROUND(AVG(t.trip_km),2)")
         with conn.cursor() as cur:
             cur.execute(f"DELETE rs FROM route_summary rs "
@@ -888,7 +885,7 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
                 f"(origin, destination, hour_of_day, day_of_week, avg_duration, trip_count, eta_success_rate) "
                 f"SELECT lo.name, ld.name, HOUR(t.trip_start), DAYOFWEEK(t.trip_start), "
                 f"ROUND(AVG(t.trip_duration_minutes),2), COUNT(*), "
-                f"ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2) "
+                f"ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2) "
                 f"{join} WHERE t.trip_start IS NOT NULL AND t.trip_duration_minutes IS NOT NULL "
                 f"AND t.eta_data_status='available' AND (t.origin_id,t.destination_id) IN ({pair_ph}) "
                 f"GROUP BY lo.name, ld.name, HOUR(t.trip_start), DAYOFWEEK(t.trip_start) HAVING COUNT(*)>=2",
@@ -902,7 +899,7 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
         cols = ("stat_date, total_trips, total_distance_km, avg_speed, eta_success_rate, "
                 "active_drivers, active_vehicles, cnr_id")
         exprs = ("DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km),2), ROUND(AVG(t.avg_speed_kmph),2), "
-                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0)*100,2), "
+                 "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2), "
                  "COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)")
         where = ("t.trip_start IS NOT NULL AND t.eta_data_status='available' "
                  "AND t.trip_duration_minutes IS NOT NULL")

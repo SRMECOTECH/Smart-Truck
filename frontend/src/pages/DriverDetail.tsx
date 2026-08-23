@@ -10,7 +10,7 @@ import { useApi } from '../hooks/useApi';
 import { getDriverDetail, getDriverTrend, getDriverDrivingPattern, getDriverAlerts } from '../services/drivers';
 import { getDriverScore } from '../services/ml';
 import { CHART_COLORS } from '../lib/colors';
-import { formatNumber, formatPercent, formatSpeed, formatDuration, formatDistance, formatDateTime } from '../lib/formatters';
+import { formatNumber, formatPercent, formatSpeed, formatDuration, formatDistance, formatDateTime, rateKpiColor } from '../lib/formatters';
 import type { DriverDetail as DriverDetailType, DriverTrend, DrivingPattern, DriverAlerts } from '../types/driver';
 
 const TOOLTIP_STYLE = { backgroundColor: CHART_COLORS.tooltipBg, border: '1px solid #374151', borderRadius: 8, color: '#f3f4f6' };
@@ -201,7 +201,7 @@ export default function DriverDetail() {
       {/* ===== KPI CARDS ===== */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <KPICard label="Total Trips" value={formatNumber(s.total_trips)} icon={MapPin} color="blue" />
-        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={s.eta_success_rate >= 90 ? 'green' : s.eta_success_rate >= 80 ? 'amber' : 'red'} />
+        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate)} />
         <KPICard label="Avg Speed" value={formatSpeed(s.avg_speed_kmph)} icon={Gauge} color="cyan" />
         <KPICard label="Avg Delay" value={`${(s.avg_eta_delay_min || 0).toFixed(0)} min`} icon={Clock} color={s.avg_eta_delay_min <= 30 ? 'green' : 'amber'} />
       </div>
@@ -221,7 +221,7 @@ export default function DriverDetail() {
               </div>
               <div className="w-full bg-gray-800 rounded-full h-3">
                 <div className="bg-gradient-to-r from-emerald-600 to-emerald-400 h-3 rounded-full transition-all duration-700"
-                  style={{ width: `${Math.min(s.eta_success_rate, 100)}%` }} />
+                  style={{ width: `${Math.min(s.eta_success_rate ?? 0, 100)}%` }} />
               </div>
             </div>
             <div>

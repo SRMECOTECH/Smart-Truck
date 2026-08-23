@@ -122,12 +122,14 @@ def _refresh_drivers_incremental(conn, driver_ids: list):
             cur.execute(f"""
                 INSERT INTO driver_summary
                 (driver_id, driver_name, driver_mobile, total_trips, eta_met_count,
-                 eta_success_rate, avg_duration_min, max_duration_min, min_duration_min,
+                 eta_known_count, eta_success_rate, avg_duration_min, max_duration_min, min_duration_min,
                  avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min)
                 SELECT
                     d.id, d.name, d.mobile1, COUNT(*),
                     SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END),
-                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
+                    -- Denominator of the rate below: trips with a KNOWN outcome.
+                    COUNT(t.eta_met),
+                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2),
                     ROUND(AVG(t.trip_duration_minutes), 2),
                     ROUND(MAX(t.trip_duration_minutes), 2),
                     ROUND(MIN(t.trip_duration_minutes), 2),
@@ -180,7 +182,7 @@ def _refresh_routes_incremental(conn, changed_routes: list):
                     lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(*),
                     ROUND(AVG(t.trip_duration_minutes), 2),
                     ROUND(AVG(t.avg_speed_kmph), 2),
-                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
+                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2),
                     ROUND(AVG(t.trip_km), 2)
                 FROM trips t
                 JOIN locations lo ON t.origin_id = lo.id
@@ -217,7 +219,7 @@ def _refresh_vehicles_incremental(conn, vehicle_ids: list):
                     ROUND(AVG(t.avg_speed_kmph), 2),
                     ROUND(SUM(t.trip_km), 2),
                     ROUND(AVG(t.trip_km), 2),
-                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2)
+                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)
                 FROM trips t
                 JOIN vehicles v ON t.vehicle_id = v.id
                 WHERE t.eta_data_status = 'available'
@@ -247,7 +249,7 @@ def _refresh_customer_summary(conn):
                 ROUND(SUM(t.trip_km), 2),
                 ROUND(AVG(t.trip_km), 2),
                 ROUND(AVG(t.trip_duration_minutes), 2),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2),
                 COUNT(DISTINCT CONCAT(t.origin_id, '-', t.destination_id)),
                 COUNT(DISTINCT t.driver_id),
                 COUNT(DISTINCT t.vehicle_id),
@@ -276,7 +278,7 @@ def _refresh_daily_stats(conn):
                 DATE(t.trip_start), COUNT(*),
                 ROUND(SUM(t.trip_km), 2),
                 ROUND(AVG(t.avg_speed_kmph), 2),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2),
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2),
                 COUNT(DISTINCT t.driver_id),
                 COUNT(DISTINCT t.vehicle_id)
             FROM trips t
@@ -299,7 +301,7 @@ def _refresh_time_patterns(conn):
             SELECT
                 lo.name, ld.name, HOUR(t.trip_start), DAYOFWEEK(t.trip_start),
                 ROUND(AVG(t.trip_duration_minutes), 2), COUNT(*),
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2)
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)
             FROM trips t
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id

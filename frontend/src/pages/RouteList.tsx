@@ -6,7 +6,7 @@ import Pagination from '../components/ui/Pagination';
 import { useApi } from '../hooks/useApi';
 import { usePagination } from '../hooks/usePagination';
 import { listRoutes } from '../services/routes';
-import { formatNumber, formatPercent, formatDuration, formatDistance } from '../lib/formatters';
+import { formatNumber, formatPercent, formatDuration, formatDistance, rateTextClass } from '../lib/formatters';
 import type { PaginatedResponse } from '../types/common';
 import type { RouteSummaryRow } from '../types/route';
 
@@ -25,7 +25,7 @@ export default function RouteList() {
     { key: 'trip_count', label: 'Trip Count', sortable: true, render: (r: RouteSummaryRow) => formatNumber(r.trip_count) },
     { key: 'avg_duration_min', label: 'Avg Duration', sortable: true, render: (r: RouteSummaryRow) => formatDuration(r.avg_duration_min) },
     { key: 'eta_success_rate', label: 'ETA Rate', sortable: true, render: (r: RouteSummaryRow) => (
-      <span className={r.eta_success_rate >= 90 ? 'text-emerald-400' : r.eta_success_rate >= 80 ? 'text-amber-400' : 'text-red-400'}>
+      <span className={rateTextClass(r.eta_success_rate)}>
         {formatPercent(r.eta_success_rate)}
       </span>
     )},

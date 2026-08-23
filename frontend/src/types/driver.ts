@@ -4,7 +4,10 @@ export interface DriverSummaryRow {
   driver_mobile: string;
   total_trips: number;
   eta_met_count: number;
-  eta_success_rate: number;
+  // Denominator of eta_success_rate: trips with a KNOWN outcome. Lower than
+  // total_trips whenever some trips never arrived.
+  eta_known_count: number | null;
+  eta_success_rate: number | null;
   avg_duration_min: number;
   max_duration_min: number;
   min_duration_min: number;
@@ -47,7 +50,7 @@ export interface DriverTrend {
   period: string;
   trip_count: number;
   avg_duration: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
   avg_speed: number;
   avg_distance: number;
   avg_delay: number;

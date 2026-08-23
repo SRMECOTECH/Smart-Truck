@@ -33,7 +33,7 @@ def fetch_driver_route_performance(conn) -> pd.DataFrame:
                 ROUND(AVG(t.trip_duration_minutes), 2) AS avg_duration_min,
                 ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed_kmph,
                 ROUND(AVG(t.trip_km), 2) AS avg_distance_km,
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / COUNT(*) * 100, 2) AS eta_success_rate,
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate,
                 ROUND(AVG(t.eta_delay_minutes), 2) AS avg_delay_min,
                 ROUND(STDDEV(t.trip_duration_minutes), 2) AS duration_stddev
             FROM trips t
@@ -175,7 +175,12 @@ def _score_route_driver(route_data: dict, driver_overall: dict = None, global_av
     Key fix: Bayesian smoothing on ETA so 1-trip drivers don't rank above veterans.
     """
     route_trips = float(route_data.get("route_trips", 0))
-    eta_rate = float(route_data.get("eta_success_rate", 0))
+    # `.get(key, 0)` only defends against a MISSING key. eta_success_rate is
+    # now NULL/NaN when no trip on this route has a known outcome, and
+    # float(nan) succeeds — so NaN would propagate into total_score and the
+    # driver would sort unpredictably. Treat unknown as the neutral 50.
+    _eta = route_data.get("eta_success_rate")
+    eta_rate = 50.0 if _eta is None or _eta != _eta else float(_eta)
     speed = float(route_data.get("avg_speed_kmph", 0))
     stddev = float(route_data.get("duration_stddev", 0) or 0)
     avg_dur = float(route_data.get("avg_duration_min", 1) or 1)

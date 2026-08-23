@@ -16,6 +16,9 @@ class DriverSummaryOut(BaseModel):
     driver_mobile: Optional[str] = None
     total_trips: int = 0
     eta_met_count: int = 0
+    # Denominator of eta_success_rate: trips with a KNOWN outcome. Differs
+    # from total_trips, which also counts trips that never arrived.
+    eta_known_count: Optional[int] = None
     eta_success_rate: Optional[float] = None
     avg_duration_min: Optional[float] = None
     max_duration_min: Optional[float] = None

@@ -57,6 +57,7 @@ SELECT t.i_trip_no                 AS trip_id,
        t.s_dest_node_name          AS destination,
        t.s_driver_name             AS driver_name,
        t.c_trip_status             AS trip_status,
+       t.s_close_reason            AS trip_closed_reason,
        t.dt_booking                AS booking_dt,
        t.dt_trip_start             AS dept_dt,
        t.dt_trip_eta               AS eta_dt,
@@ -593,7 +594,7 @@ RECORD_COLS = [
     "own_market", "consignor", "consignee", "origin", "destination", "driver_name",
     "eta_dt", "ata_dt", "closing_dt", "delivery_status", "transit_hours",
     "planned_transit_hours", "detention_hours", "distance_km", "avg_speed_kmph",
-    "speed_violations", "gps_uptime", "trip_status",
+    "speed_violations", "gps_uptime", "trip_status", "trip_closed_reason",
 ]
 
 

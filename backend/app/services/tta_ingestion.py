@@ -32,6 +32,8 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from backend.app.services.trip_metrics import eta_outcome, journey_metrics
+
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
@@ -480,21 +482,20 @@ def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> dict:
     trip_start = trip_row["dt_trip_start"]
     trip_eta = trip_row["dt_trip_eta"]
     ata_in = trip_row["dt_trip_ata"]
-    trip_end = ata_in if ata_in is not None else trip_row["dt_trip_end"]
+    # trip_end IS the actual arrival, per this schema's documented mapping.
+    # It used to fall back to dt_trip_end (the administrative closing stamp),
+    # which made every journey metric below describe a trip that never ran.
+    # The closing stamp is not lost: it stays on tta_trips.dt_trip_end, and
+    # its reason on trips.trip_close_remark.
+    trip_end = ata_in
     eta_data_status = "available" if ata_in is not None else "eta_data_unavailable"
 
     trip_km = metrics_row.get("d_distance_travelled_km")
 
-    duration = avg_speed = eta_met = eta_delay = None
-    if trip_end and trip_start:
-        delta = (trip_end - trip_start).total_seconds() / 60
-        if delta >= 0:
-            duration = round(delta, 2)
-            if trip_km and trip_km > 0 and duration > 0:
-                avg_speed = round(trip_km / (duration / 60), 2)
-    if trip_end and trip_eta:
-        eta_met = 1 if trip_end <= trip_eta else 0
-        eta_delay = round(max(0.0, (trip_end - trip_eta).total_seconds() / 60), 2)
+    # Both derived from the actual arrival only — see trip_metrics. The same
+    # no-arrival condition already sets eta_data_status='eta_data_unavailable'.
+    duration, avg_speed = journey_metrics(trip_start, ata_in, trip_km)
+    eta_met, eta_delay = eta_outcome(ata_in, trip_eta)
 
     row = {
         "dispatch_entry_no": str(trip_row["i_trip_no"]),
@@ -505,6 +506,8 @@ def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> dict:
         "customer_id": customer_id,
         "trip_start": trip_start,
         "trip_end": trip_end,
+        # The administrative closure, kept whole and separate from the arrival.
+        "trip_closed_at": trip_row["dt_trip_end"],
         "trip_eta": trip_eta,
         "ata_in": ata_in,
         "ata_out": metrics_row.get("dt_ata_out"),

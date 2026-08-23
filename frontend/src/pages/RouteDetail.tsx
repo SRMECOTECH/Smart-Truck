@@ -7,7 +7,7 @@ import Badge from '../components/ui/Badge';
 import Spinner from '../components/ui/Spinner';
 import { useApi } from '../hooks/useApi';
 import { getRouteDetail } from '../services/routes';
-import { formatNumber, formatPercent, formatDuration, formatDistance, formatDateTime, formatSpeed } from '../lib/formatters';
+import { formatNumber, formatPercent, formatDuration, formatDistance, formatDateTime, formatSpeed, rateKpiColor, rateTextClass } from '../lib/formatters';
 import type { RouteDetail as RouteDetailType } from '../types/route';
 
 export default function RouteDetail() {
@@ -36,7 +36,7 @@ export default function RouteDetail() {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <KPICard label="Trip Count" value={formatNumber(s.trip_count)} icon={Hash} color="blue" />
         <KPICard label="Avg Duration" value={formatDuration(s.avg_duration_min)} icon={Clock} color="purple" />
-        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={s.eta_success_rate >= 90 ? 'green' : s.eta_success_rate >= 80 ? 'amber' : 'red'} />
+        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate)} />
         <KPICard label="Avg Distance" value={formatDistance(s.avg_distance_km)} icon={MapPin} color="cyan" />
       </div>
 
@@ -69,7 +69,7 @@ export default function RouteDetail() {
                   <td className="px-3 py-2 text-right text-gray-300">{formatNumber(d.trip_count)}</td>
                   <td className="px-3 py-2 text-right text-gray-300">{formatDuration(d.avg_duration)}</td>
                   <td className="px-3 py-2 text-right">
-                    <span className={d.eta_rate >= 90 ? 'text-emerald-400' : d.eta_rate >= 80 ? 'text-amber-400' : 'text-red-400'}>
+                    <span className={rateTextClass(d.eta_rate)}>
                       {formatPercent(d.eta_rate)}
                     </span>
                   </td>

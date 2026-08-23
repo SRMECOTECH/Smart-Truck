@@ -35,7 +35,8 @@ def _detail(cur, where: str, params: list) -> dict:
                ROUND(SUM(t.trip_km), 1) AS total_km,
                ROUND(AVG(t.avg_speed_kmph), 1) AS avg_speed,
                ROUND(AVG(t.trip_duration_minutes), 1) AS avg_duration_min,
-               ROUND(SUM(t.eta_met) / NULLIF(COUNT(*), 0) * 100, 1) AS otd_pct,
+               ROUND(SUM(t.eta_met) / NULLIF(COUNT(t.eta_met), 0) * 100, 1) AS otd_pct,
+               COUNT(t.eta_met) AS otd_known_trips,
                ROUND(AVG(t.eta_delay_minutes), 1) AS avg_delay_min,
                COUNT(DISTINCT t.destination_id) AS destinations,
                COUNT(DISTINCT t.vehicle_id) AS vehicles,
@@ -51,7 +52,8 @@ def _detail(cur, where: str, params: list) -> dict:
         SELECT lo.name AS origin, ld.name AS destination, COUNT(*) AS trips,
                ROUND(AVG(t.trip_duration_minutes), 1) AS avg_duration_min,
                ROUND(AVG(t.trip_km), 1) AS avg_km,
-               ROUND(SUM(t.eta_met) / NULLIF(COUNT(*), 0) * 100, 1) AS otd_pct
+               ROUND(SUM(t.eta_met) / NULLIF(COUNT(t.eta_met), 0) * 100, 1) AS otd_pct,
+               COUNT(t.eta_met) AS otd_known_trips
         FROM trips t
         JOIN locations lo ON t.origin_id = lo.id
         JOIN locations ld ON t.destination_id = ld.id
@@ -62,7 +64,8 @@ def _detail(cur, where: str, params: list) -> dict:
 
     cur.execute(f"""
         SELECT v.id AS vehicle_id, v.asset_id, v.asset_type, COUNT(*) AS trips,
-               ROUND(SUM(t.eta_met) / NULLIF(COUNT(*), 0) * 100, 1) AS otd_pct,
+               ROUND(SUM(t.eta_met) / NULLIF(COUNT(t.eta_met), 0) * 100, 1) AS otd_pct,
+               COUNT(t.eta_met) AS otd_known_trips,
                ROUND(SUM(t.trip_km), 1) AS total_km
         FROM trips t JOIN vehicles v ON t.vehicle_id = v.id
         {where}
@@ -72,7 +75,8 @@ def _detail(cur, where: str, params: list) -> dict:
 
     cur.execute(f"""
         SELECT d.id AS driver_id, d.name AS driver_name, COUNT(*) AS trips,
-               ROUND(SUM(t.eta_met) / NULLIF(COUNT(*), 0) * 100, 1) AS otd_pct,
+               ROUND(SUM(t.eta_met) / NULLIF(COUNT(t.eta_met), 0) * 100, 1) AS otd_pct,
+               COUNT(t.eta_met) AS otd_known_trips,
                ROUND(AVG(t.avg_speed_kmph), 1) AS avg_speed
         FROM trips t JOIN drivers d ON t.driver_id = d.id
         {where}
@@ -91,7 +95,8 @@ def _detail(cur, where: str, params: list) -> dict:
 
     cur.execute(f"""
         SELECT DATE_FORMAT(t.trip_start, '%%Y-%%m') AS month, COUNT(*) AS trips,
-               ROUND(SUM(t.eta_met) / NULLIF(COUNT(*), 0) * 100, 1) AS otd_pct,
+               ROUND(SUM(t.eta_met) / NULLIF(COUNT(t.eta_met), 0) * 100, 1) AS otd_pct,
+               COUNT(t.eta_met) AS otd_known_trips,
                ROUND(SUM(t.trip_km), 1) AS total_km,
                ROUND(AVG(t.avg_speed_kmph), 1) AS avg_speed
         FROM trips t {where} AND t.trip_start IS NOT NULL
@@ -149,7 +154,8 @@ def list_consignees(conn, scope, search: str = "") -> dict:
                    ROUND(SUM(t.trip_km), 1) AS total_km,
                    ROUND(AVG(t.avg_speed_kmph), 1) AS avg_speed,
                    ROUND(AVG(t.trip_duration_minutes), 1) AS avg_duration_min,
-                   ROUND(SUM(t.eta_met) / NULLIF(COUNT(*), 0) * 100, 1) AS otd_pct,
+                   ROUND(SUM(t.eta_met) / NULLIF(COUNT(t.eta_met), 0) * 100, 1) AS otd_pct,
+                   COUNT(t.eta_met) AS otd_known_trips,
                    ROUND(AVG(t.eta_delay_minutes), 1) AS avg_delay_min,
                    COUNT(DISTINCT t.destination_id) AS destinations,
                    COUNT(DISTINCT t.vehicle_id) AS vehicles,
@@ -194,7 +200,8 @@ def list_consignors(conn, scope) -> dict:
                    COUNT(*) AS trips,
                    ROUND(SUM(t.trip_km), 1) AS total_km,
                    ROUND(AVG(t.avg_speed_kmph), 1) AS avg_speed,
-                   ROUND(SUM(t.eta_met) / NULLIF(COUNT(*), 0) * 100, 1) AS otd_pct,
+                   ROUND(SUM(t.eta_met) / NULLIF(COUNT(t.eta_met), 0) * 100, 1) AS otd_pct,
+                   COUNT(t.eta_met) AS otd_known_trips,
                    COUNT(DISTINCT t.customer_id) AS consignees,
                    COUNT(DISTINCT t.destination_id) AS destinations,
                    COUNT(DISTINCT t.vehicle_id) AS vehicles,
@@ -225,7 +232,8 @@ def consignor_detail(conn, cnr_id: int, scope) -> dict:
         # top consignees for this consignor (the extra dimension)
         cur.execute(f"""
             SELECT c.cne_name AS consignee, COUNT(*) AS trips,
-                   ROUND(SUM(t.eta_met) / NULLIF(COUNT(*), 0) * 100, 1) AS otd_pct,
+                   ROUND(SUM(t.eta_met) / NULLIF(COUNT(t.eta_met), 0) * 100, 1) AS otd_pct,
+                   COUNT(t.eta_met) AS otd_known_trips,
                    ROUND(SUM(t.trip_km), 1) AS total_km
             FROM trips t JOIN customers c ON t.customer_id = c.id
             {where} AND c.cne_name IS NOT NULL AND c.cne_name <> ''

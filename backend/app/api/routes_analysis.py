@@ -81,7 +81,7 @@ def get_route_detail(origin: str, destination: str, scope: ConsignorScope = Depe
                 f"""
                 SELECT HOUR(t.trip_start) AS hour_of_day, DAYOFWEEK(t.trip_start) AS day_of_week,
                        ROUND(AVG(t.trip_duration_minutes), 2) AS avg_duration, COUNT(*) AS trip_count,
-                       ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate
+                       ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate
                 FROM trips t
                 JOIN locations lo ON t.origin_id = lo.id
                 JOIN locations ld ON t.destination_id = ld.id
@@ -110,7 +110,7 @@ def get_route_detail(origin: str, destination: str, scope: ConsignorScope = Depe
             f"""
             SELECT d.id AS driver_id, d.name AS driver_name, COUNT(*) AS trip_count,
                    ROUND(AVG(t.trip_duration_minutes), 2) AS avg_duration,
-                   ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_rate
+                   ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_rate
             FROM trips t
             JOIN drivers d ON t.driver_id = d.id
             JOIN locations lo ON t.origin_id = lo.id

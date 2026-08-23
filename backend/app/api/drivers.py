@@ -4,7 +4,9 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 from backend.app.core.database import get_db
-from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
+from backend.app.core.consignor import (ConsignorScope, consignor_scope, base_clause,
+                                        summary_clause)
+from backend.app.core.sql import date_frags
 from backend.app.schemas.driver import DriverSummaryOut
 
 logger = logging.getLogger(__name__)
@@ -18,17 +20,20 @@ def _compute_scores(rows: list) -> list:
     if not rows:
         return rows
 
-    # Global priors
-    all_eta = [float(r.get("eta_success_rate") or 0) for r in rows]
+    # Global priors. A NULL eta_success_rate means the driver has no trip with
+    # a known outcome — unknown, not 0% — so it is left out of the fleet
+    # average here and falls back to that average per driver below.
+    known_eta = [float(r["eta_success_rate"]) for r in rows
+                 if r.get("eta_success_rate") is not None]
     all_trips = [int(r.get("total_trips") or 0) for r in rows]
-    all_speed = [float(r.get("avg_speed_kmph") or 0) for r in rows]
 
-    global_eta_avg = sum(all_eta) / len(all_eta) if all_eta else 55.0
+    global_eta_avg = sum(known_eta) / len(known_eta) if known_eta else 55.0
     max_trips = max(all_trips) if all_trips else 1
     confidence_trips = 15.0  # Bayesian smoothing constant
 
     for r in rows:
-        eta_raw = float(r.get("eta_success_rate") or 0)
+        raw = r.get("eta_success_rate")
+        eta_raw = float(raw) if raw is not None else global_eta_avg
         n_trips = int(r.get("total_trips") or 0)
         speed = float(r.get("avg_speed_kmph") or 0)
 
@@ -93,7 +98,7 @@ def list_drivers(
         cur.execute(
             f"""
             SELECT driver_id, driver_name, driver_mobile, total_trips,
-                   eta_met_count, eta_success_rate, avg_duration_min,
+                   eta_met_count, eta_known_count, eta_success_rate, avg_duration_min,
                    max_duration_min, min_duration_min, avg_speed_kmph,
                    vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min
             FROM driver_summary
@@ -270,12 +275,9 @@ def get_driver_trend(
         where_parts.append(cnr_clause)
         params.extend(cnr_params)
 
-    if date_from:
-        where_parts.append("trip_start >= %s")
-        params.append(date_from)
-    if date_to:
-        where_parts.append("trip_start <= %s")
-        params.append(date_to + " 23:59:59")
+    for clause, p in date_frags("trip_start", date_from or "", date_to or ""):
+        where_parts.append(clause)
+        params.extend(p)
 
     where_clause = " AND ".join(where_parts)
 
@@ -296,7 +298,7 @@ def get_driver_trend(
                 {date_format} AS period,
                 COUNT(*) AS trip_count,
                 ROUND(AVG(trip_duration_minutes), 2) AS avg_duration,
-                ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate,
+                ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(eta_met), 0) * 100, 2) AS eta_success_rate,
                 ROUND(AVG(avg_speed_kmph), 2) AS avg_speed,
                 ROUND(AVG(trip_km), 2) AS avg_distance,
                 ROUND(AVG(eta_delay_minutes), 2) AS avg_delay

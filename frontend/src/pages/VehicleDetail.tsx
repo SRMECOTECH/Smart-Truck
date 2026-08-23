@@ -6,7 +6,7 @@ import Badge from '../components/ui/Badge';
 import Spinner from '../components/ui/Spinner';
 import { useApi } from '../hooks/useApi';
 import { getVehicleDetail } from '../services/vehicles';
-import { formatNumber, formatPercent, formatSpeed, formatDistance, formatDuration, formatDateTime } from '../lib/formatters';
+import { formatNumber, formatPercent, formatSpeed, formatDistance, formatDuration, formatDateTime, rateKpiColor, rateBadgeVariant } from '../lib/formatters';
 import type { VehicleDetail as VehicleDetailType } from '../types/vehicle';
 
 export default function VehicleDetail() {
@@ -35,7 +35,7 @@ export default function VehicleDetail() {
         <KPICard label="Total Trips" value={formatNumber(s.total_trips)} icon={Truck} color="blue" />
         <KPICard label="Drivers Used" value={formatNumber(s.drivers_used)} icon={Users} color="green" />
         <KPICard label="Avg Speed" value={formatSpeed(s.avg_speed_kmph)} icon={Gauge} color="cyan" />
-        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={s.eta_success_rate >= 60 ? 'green' : s.eta_success_rate >= 40 ? 'amber' : 'red'} />
+        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate, 60, 40)} />
       </div>
 
       {/* Distance Summary + Drivers */}
@@ -101,7 +101,12 @@ export default function VehicleDetail() {
                   const bench = data.route_benchmarks?.[routeKey];
                   const durDiff = bench && vr.avg_duration_min && bench.avg_duration_min
                     ? vr.avg_duration_min - bench.avg_duration_min : null;
+                  // Both sides must be guarded: eta_success_rate is null when
+                  // no trip on the route has a known outcome, and in JS
+                  // `null - 85.5` is -85.5 — a red "massively behind fleet"
+                  // badge for a route we simply have no outcome data for.
                   const etaDiff = bench && bench.eta_success_rate != null
+                    && vr.eta_success_rate != null
                     ? vr.eta_success_rate - bench.eta_success_rate : null;
                   return (
                     <tr key={i} className="border-b border-gray-800/50">
@@ -167,7 +172,7 @@ export default function VehicleDetail() {
                     <td className="px-3 py-2 text-right text-gray-300">{formatDistance(m.total_km)}</td>
                     <td className="px-3 py-2 text-right text-gray-300">{formatSpeed(m.avg_speed)}</td>
                     <td className="px-3 py-2 text-right">
-                      <Badge label={`${m.eta_rate?.toFixed(1)}%`} variant={m.eta_rate >= 60 ? 'success' : m.eta_rate >= 40 ? 'warning' : 'danger'} />
+                      <Badge label={formatPercent(m.eta_rate)} variant={rateBadgeVariant(m.eta_rate, 60, 40)} />
                     </td>
                   </tr>
                 ))}

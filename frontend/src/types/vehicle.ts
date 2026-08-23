@@ -7,7 +7,7 @@ export interface VehicleSummaryRow {
   avg_speed_kmph: number;
   total_distance_km: number;
   avg_distance_km: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
 }
 
 export interface VehicleDriver {
@@ -23,14 +23,14 @@ export interface VehicleRoutePerf {
   avg_duration_min: number;
   avg_speed_kmph: number;
   avg_distance_km: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
 }
 
 export interface RouteBenchmark {
   avg_duration_min: number;
   avg_speed_kmph: number;
   avg_distance_km: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
   trip_count: number;
 }
 
@@ -38,7 +38,7 @@ export interface MonthlyTrend {
   month: string;
   trips: number;
   avg_speed: number;
-  eta_rate: number;
+  eta_rate: number | null;
   total_km: number;
 }
 

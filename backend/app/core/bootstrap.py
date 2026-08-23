@@ -12,7 +12,8 @@ Every step is idempotent and safe to run on each boot:
   3. migrations/schema_tta.sql                    (TTA trips + GPS tables)
   4. migrations/add_consignor_dimension.sql       (cnr_id on summary tables)
   5. migrations/schema_plant_delay_cache.sql      (plant-delay + LLM insight cache)
-  6. migrations/schema_hotspots.sql               (stop events + pilferage hotspots)
+  6. migrations/add_trip_closed_at.sql            (closure split off trips.trip_end)
+  7. migrations/schema_hotspots.sql               (stop events + pilferage hotspots)
 
 Controlled by settings.AUTO_MIGRATE (env AUTO_MIGRATE, default on).
 """
@@ -101,6 +102,13 @@ def bootstrap_database() -> dict:
             _apply_sql_file(conn, "add_consignor_dimension.sql"),
             _apply_sql_file(conn, "schema_plant_delay_cache.sql"),
             _apply_sql_file(conn, "add_gps_ping_count.sql"),
+            # Splits the administrative closure off trips.trip_end, which now
+            # means the arrival only. Must be applied before any request is
+            # served: /trips selects trip_closed_at.
+            _apply_sql_file(conn, "add_trip_closed_at.sql"),
+            # Denominator of driver_summary.eta_success_rate, so consumers can
+            # tell "100% of 10" from "100% of the 2 we know about".
+            _apply_sql_file(conn, "add_eta_known_count.sql"),
             # Pilferage-hotspot tables. Without this a fresh deploy would 500 on
             # GET /hotspots ("table doesn't exist") instead of returning an empty
             # queue — the extract/refresh endpoints create the schema themselves,

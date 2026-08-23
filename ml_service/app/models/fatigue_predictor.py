@@ -107,12 +107,25 @@ def build_fatigue_features(driver_df: pd.DataFrame) -> list:
         night_trips_7d = night_mask.sum()
 
         # ETA delay patterns
-        eta_delay_rate = (recent["eta_met"] == 0).mean() * 100 if not recent.empty else 0
-        avg_delay = recent["eta_delay_minutes"].fillna(0).mean()
+        # Rate over trips with a known outcome only — unknowns (no arrival)
+        # are excluded from both sides rather than counted as on-time.
+        known_eta = recent["eta_met"].dropna()
+        eta_delay_rate = (known_eta == 0).mean() * 100 if len(known_eta) else 0
+        # Same rule as eta_met above: a trip with no known outcome has no delay
+        # to report. fillna(0) would average it in as perfectly punctual and
+        # drag this feature down — unknown must drop out, not read as good news.
+        avg_delay = recent["eta_delay_minutes"].dropna().mean()
+        if pd.isna(avg_delay):
+            avg_delay = 0.0
 
         # Hours since last trip
         if len(group) >= 2:
-            last_trip_end = group.iloc[0]["trip_end"] or group.iloc[0]["trip_start"]
+            # `x or y` does NOT work here: bool(pd.NaT) is True, so a missing
+            # trip_end would slip through, make hours_since NaN, and later be
+            # zeroed into "back-to-back trips, no rest". trip_end is now NULL
+            # for any trip that never arrived, so this must be an isna check.
+            _end = group.iloc[0]["trip_end"]
+            last_trip_end = group.iloc[0]["trip_start"] if pd.isna(_end) else _end
             second_last = group.iloc[1]["trip_start"]
             hours_since = (pd.to_datetime(last_trip_end) - pd.to_datetime(second_last)).total_seconds() / 3600
             hours_since = max(0, hours_since)
@@ -197,7 +210,10 @@ def train(conn, models_dir: Path) -> dict:
     driver_df["trip_end"] = pd.to_datetime(driver_df["trip_end"])
     driver_df["trip_duration_minutes"] = driver_df["trip_duration_minutes"].astype(float)
     driver_df["avg_speed_kmph"] = driver_df["avg_speed_kmph"].astype(float).fillna(0)
-    driver_df["eta_met"] = driver_df["eta_met"].fillna(0).astype(int)
+    # Keep NULL as NaN, never 0: eta_met is NULL when the trip has no recorded
+    # arrival, which means "outcome unknown", not "late". Coercing it to 0 would
+    # score every administratively closed trip as a delay against its driver.
+    driver_df["eta_met"] = pd.to_numeric(driver_df["eta_met"], errors="coerce")
     driver_df["eta_delay_minutes"] = driver_df["eta_delay_minutes"].astype(float).fillna(0)
 
     logger.info(f"Processing {driver_df['driver_id'].nunique()} drivers...")

@@ -35,7 +35,7 @@ export interface TopDriver {
   driver_name: string;
   driver_mobile: string;
   total_trips: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
   avg_speed_kmph: number;
   total_distance_km: number;
 }
@@ -46,6 +46,6 @@ export interface RouteHeatmapItem {
   route_name: string;
   trip_count: number;
   avg_duration_min: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
   avg_distance_km: number;
 }

@@ -81,6 +81,29 @@ def clean_mobile_series(s):
     return s
 
 
+def duration_minutes(start, arrival):
+    """Vectorized trip_duration_minutes — the bulk-load twin of
+    backend.app.services.trip_metrics.journey_metrics.
+
+    This loader works on whole columns for speed, so it cannot call the scalar
+    rule per row; duplicating the arithmetic is how the four ingestion paths
+    drifted apart in the first place. It is therefore pinned to the scalar rule
+    by test_fast_migrate_matches_the_shared_rule — change one, change both.
+
+    Measured to the ACTUAL ARRIVAL only, so a trip that never arrived carries
+    no invented journey. Negative intervals (arrival before departure) are
+    corrupt rather than unknown and are dropped, not stored.
+    """
+    valid = arrival.notna() & start.notna()
+    minutes = np.where(valid, (arrival - start).dt.total_seconds() / 60, None)
+    # `pd.to_numeric` first: np.where with None yields an object column, and
+    # comparing that with >= raises. The old code indexed with
+    # `Series is not None` — a plain True — which raises KeyError on pandas
+    # >= 2.0 and silently filtered nothing before that.
+    minutes = pd.to_numeric(pd.Series(minutes, index=start.index), errors="coerce")
+    return minutes.where(minutes >= 0)
+
+
 def preprocess_trips(df, driver_map, vehicle_map, location_map, customer_map):
     logger.info("Pre-processing trip data (vectorized)...")
     start = datetime.now()
@@ -115,33 +138,30 @@ def preprocess_trips(df, driver_map, vehicle_map, location_map, customer_map):
         if col in df.columns:
             df[col + "_parsed"] = pd.to_datetime(df[col], dayfirst=True, errors="coerce")
 
-    # trip_end = ata if available, else dt_trip_end
-    df["trip_end_final"] = df["dt_trip_ata_parsed"].fillna(df["dt_trip_end_parsed"])
+    # trip_end IS the actual arrival. It used to fall back to dt_trip_end (the
+    # administrative closing stamp), which made the duration below describe a
+    # trip that never ran. The closure is loaded into its own trip_closed_at
+    # column instead, so nothing is discarded.
+    df["trip_end_final"] = df["dt_trip_ata_parsed"]
 
-    # Computed: trip_duration_minutes
-    valid_times = df["trip_end_final"].notna() & df["dt_trip_start_parsed"].notna()
-    df["trip_duration_minutes"] = np.where(
-        valid_times,
-        (df["trip_end_final"] - df["dt_trip_start_parsed"]).dt.total_seconds() / 60,
-        None,
-    )
-    # Remove negative durations
-    df.loc[df["trip_duration_minutes"] is not None, "trip_duration_minutes"] = (
-        df["trip_duration_minutes"].where(df["trip_duration_minutes"] >= 0)
-    )
+    df["trip_duration_minutes"] = duration_minutes(
+        df["dt_trip_start_parsed"], df["trip_end_final"])
 
-    # Computed: eta_met
-    valid_eta = df["trip_end_final"].notna() & df["dt_trip_eta_parsed"].notna()
+    # Computed: eta_met — against the ACTUAL ARRIVAL only. It used to be judged
+    # against a trip_end that fell back to the administrative closing stamp,
+    # which scored trips that never arrived as delivered on time. No arrival ->
+    # outcome unknown -> NULL, never 0.
+    valid_eta = df["dt_trip_ata_parsed"].notna() & df["dt_trip_eta_parsed"].notna()
     df["eta_met"] = np.where(
         valid_eta,
-        (df["trip_end_final"] <= df["dt_trip_eta_parsed"]).astype(int),
+        (df["dt_trip_ata_parsed"] <= df["dt_trip_eta_parsed"]).astype(int),
         None,
     )
 
     # Computed: eta_delay_minutes
     df["eta_delay_minutes"] = np.where(
         valid_eta,
-        np.maximum(0, (df["trip_end_final"] - df["dt_trip_eta_parsed"]).dt.total_seconds() / 60),
+        np.maximum(0, (df["dt_trip_ata_parsed"] - df["dt_trip_eta_parsed"]).dt.total_seconds() / 60),
         None,
     )
 
@@ -178,6 +198,8 @@ def write_bulk_csv(df):
         "trip_eta": fmt_dt("dt_trip_eta_parsed"),
         "ata_in": fmt_dt("dt_trip_ata_parsed"),
         "ata_out": "\\N",  # not in this CSV
+        # The administrative closure, kept whole and separate from the arrival.
+        "trip_closed_at": fmt_dt("dt_trip_end_parsed"),
         "dt_created": fmt_dt("dt_created_parsed"),
         "dt_updated": fmt_dt("dt_modified_parsed"),
         "trip_km": "\\N",
@@ -250,7 +272,8 @@ def bulk_load_trips(conn, csv_path):
         FIELDS TERMINATED BY '\\t'
         LINES TERMINATED BY '\\n'
         (dispatch_entry_no, driver_id, vehicle_id, origin_id, destination_id, customer_id,
-         trip_start, trip_end, trip_eta, ata_in, ata_out, dt_created, dt_updated,
+         trip_start, trip_end, trip_eta, ata_in, ata_out, trip_closed_at,
+         dt_created, dt_updated,
          trip_km, total_dist, cover_dist,
          trip_duration_minutes, eta_met, eta_delay_minutes, avg_speed_kmph,
          trip_status, is_active, trip_close_remark, material_desc,

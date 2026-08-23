@@ -39,3 +39,26 @@ export function formatDateTime(dt: string | null | undefined): string {
     return new Date(dt).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   } catch { return dt; }
 }
+
+/**
+ * On-time-rate colour bands, with an explicit band for "unknown".
+ *
+ * A null rate means no trip in the group has a recorded outcome — it is not
+ * 0%. Comparing directly is a trap: `null >= 90` is false, so every unknown
+ * rate falls through to the worst band and missing data renders as a red
+ * failure. These helpers give it a neutral tone instead.
+ */
+export function rateTextClass(val: number | null | undefined, hi = 90, lo = 80): string {
+  if (val == null) return 'text-gray-500';
+  return val >= hi ? 'text-emerald-400' : val >= lo ? 'text-amber-400' : 'text-red-400';
+}
+
+export function rateKpiColor(val: number | null | undefined, hi = 90, lo = 80): string {
+  if (val == null) return 'blue';
+  return val >= hi ? 'green' : val >= lo ? 'amber' : 'red';
+}
+
+export function rateBadgeVariant(val: number | null | undefined, hi = 90, lo = 80): string {
+  if (val == null) return 'neutral';
+  return val >= hi ? 'success' : val >= lo ? 'warning' : 'danger';
+}

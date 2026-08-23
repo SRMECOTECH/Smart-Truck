@@ -1,7 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Optional
 from backend.app.core.database import get_db
-from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
+from backend.app.core.consignor import (ConsignorScope, consignor_scope, base_clause,
+                                        summary_clause)
+from backend.app.core.sql import date_frags
 import math
 
 router = APIRouter(prefix="/trips", tags=["Trips"])
@@ -49,12 +51,11 @@ def list_trips(
     if eta_met is not None:
         conditions.append("t.eta_met = %s")
         params.append(1 if eta_met else 0)
-    if date_from:
-        conditions.append("t.trip_start >= %s")
-        params.append(date_from)
-    if date_to:
-        conditions.append("t.trip_start <= %s")
-        params.append(date_to)
+    # Same departure-window convention as every aggregate (date_to is a whole
+    # day, not midnight) so this list always reconciles with the KPIs.
+    for clause, p in date_frags("t.trip_start", date_from or "", date_to or ""):
+        conditions.append(clause)
+        params += p
 
     where_clause = ""
     if conditions:
@@ -82,12 +83,25 @@ def list_trips(
                    TIMESTAMPDIFF(MINUTE, t.trip_start, t.ata_in) AS trip_duration_minutes,
                    t.eta_met,
                    t.eta_delay_minutes, t.avg_speed_kmph, t.trip_km, t.trip_status,
-                   t.is_active, t.material_desc
+                   t.is_active, t.material_desc,
+                   -- Outcome context: eta_met is NULL whenever the trip has no
+                   -- recorded arrival, so consumers need these two to tell
+                   -- "delivered on time" from "closed without ever running".
+                   m.s_delivery_status AS delivery_status,
+                   t.trip_close_remark AS trip_closed_reason,
+                   t.trip_closed_at
             FROM trips t
             LEFT JOIN drivers d ON t.driver_id = d.id
             LEFT JOIN vehicles v ON t.vehicle_id = v.id
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
+            -- dispatch_entry_no holds the TTA i_trip_no; PK lookup per page row.
+            -- The `> 0` guard is required, not cosmetic: MySQL casts a
+            -- non-numeric dispatch number to 0 (warning, not error), which
+            -- would otherwise attach a stray trip 0's delivery status to it.
+            LEFT JOIN tta_trip_metrics m
+                   ON m.i_trip_no > 0
+                  AND m.i_trip_no = CAST(t.dispatch_entry_no AS UNSIGNED)
             {where_clause}
             ORDER BY t.trip_start DESC
             LIMIT %s OFFSET %s
@@ -97,8 +111,8 @@ def list_trips(
         rows = cur.fetchall()
 
     for r in rows:
-        r["trip_start"] = str(r["trip_start"]) if r["trip_start"] else None
-        r["trip_end"] = str(r["trip_end"]) if r["trip_end"] else None
+        for k in ("trip_start", "trip_end", "trip_closed_at"):
+            r[k] = str(r[k]) if r[k] else None
 
     return {
         "data": rows,
@@ -121,7 +135,7 @@ def get_trip_stats(scope: ConsignorScope = Depends(consignor_scope), conn=Depend
                 SUM(CASE WHEN trip_status != 'C' OR trip_status IS NULL THEN 1 ELSE 0 END) AS active_trips,
                 ROUND(AVG(TIMESTAMPDIFF(MINUTE, trip_start, ata_in)), 2) AS avg_duration_minutes,
                 ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
-                ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate
+                ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(eta_met), 0) * 100, 2) AS eta_success_rate
             FROM trips
             WHERE trip_start IS NOT NULL AND ata_in IS NOT NULL{cnr_filter}
         """, cnr_params)
@@ -244,7 +258,7 @@ def get_trip_detail(trip_id: int, scope: ConsignorScope = Depends(consignor_scop
                 SELECT COUNT(*) AS route_trips,
                        ROUND(AVG(trip_duration_minutes), 2) AS avg_duration_min,
                        ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
-                       ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 2) AS eta_success_rate,
+                       ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(eta_met), 0), 2) AS eta_success_rate,
                        ROUND(AVG(trip_km), 2) AS avg_distance_km
                 FROM trips t
                 JOIN locations lo ON t.origin_id = lo.id

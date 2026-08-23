@@ -113,7 +113,7 @@ def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consigno
                 ROUND(AVG(t.trip_duration_minutes), 2) AS avg_duration_min,
                 ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed_kmph,
                 ROUND(AVG(t.trip_km), 2) AS avg_distance_km,
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 2) AS eta_success_rate
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(t.eta_met), 0), 2) AS eta_success_rate
             FROM trips t
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
@@ -149,7 +149,7 @@ def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consigno
                 DATE_FORMAT(t.trip_start, '%%Y-%%m') AS month,
                 COUNT(*) AS trips,
                 ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed,
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 2) AS eta_rate,
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(t.eta_met), 0), 2) AS eta_rate,
                 ROUND(SUM(t.trip_km), 2) AS total_km
             FROM trips t
             WHERE t.vehicle_id = %s AND t.trip_start IS NOT NULL AND t.trip_duration_minutes > 0{tfilter}

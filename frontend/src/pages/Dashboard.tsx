@@ -13,7 +13,7 @@ import { getFleetSummary, getDailyTrend, getTopDrivers, getActiveDrivers, getAct
 import { predictEta, recommendDrivers } from '../services/ml';
 import { CHART_COLORS } from '../lib/colors';
 import { KPI_INFO } from '../lib/kpiInfo';
-import { formatNumber, formatDistance, formatSpeed, formatPercent, formatDateTime } from '../lib/formatters';
+import { formatNumber, formatDistance, formatSpeed, formatPercent, formatDateTime, rateTextClass } from '../lib/formatters';
 import type { FleetSummary, DailyTrend, TopDriver } from '../types/dashboard';
 
 const ML_SHORTCUTS = [
@@ -263,7 +263,7 @@ export default function Dashboard() {
                     <td className="px-3 py-2 text-gray-200">{d.driver_name}</td>
                     <td className="px-3 py-2 text-right text-gray-300">{formatNumber(d.total_trips)}</td>
                     <td className="px-3 py-2 text-right">
-                      <span className={d.eta_success_rate >= 90 ? 'text-emerald-400' : d.eta_success_rate >= 80 ? 'text-amber-400' : 'text-red-400'}>
+                      <span className={rateTextClass(d.eta_success_rate)}>
                         {formatPercent(d.eta_success_rate)}
                       </span>
                     </td>

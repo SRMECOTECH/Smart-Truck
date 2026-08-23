@@ -1,7 +1,9 @@
 from fastapi import APIRouter, Depends
 from typing import List
 from backend.app.core.database import get_db
-from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause, and_where
+from backend.app.core.consignor import (ConsignorScope, consignor_scope, base_clause,
+                                        summary_clause)
+from backend.app.core.sql import and_where, date_frags
 from backend.app.core.cache import cache_get_or_set, make_key
 from backend.app.schemas.dashboard import FleetSummary, DailyTrend, AlertOut
 
@@ -13,20 +15,6 @@ router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 DASH_TTL = 600  # seconds (10 min)
 
 
-def _date_frags(col: str, date_from: str, date_to: str) -> "list[tuple[str, list]]":
-    """(clause, params) fragments restricting `col` to [date_from, date_to].
-
-    date_to is expanded to end-of-day (< date_to + 1 day) so a plain YYYY-MM-DD
-    includes that whole day. Empty strings drop the bound.
-    """
-    frags: "list[tuple[str, list]]" = []
-    if date_from:
-        frags.append((f"{col} >= %s", [date_from]))
-    if date_to:
-        frags.append((f"{col} < DATE_ADD(%s, INTERVAL 1 DAY)", [date_to]))
-    return frags
-
-
 @router.get("/summary", response_model=FleetSummary)
 def get_fleet_summary(date_from: str = "", date_to: str = "",
                       scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
@@ -36,7 +24,7 @@ def get_fleet_summary(date_from: str = "", date_to: str = "",
     window; omitted → all-time. Cached per (range, consignor).
     """
     where, params = and_where(base_clause(scope, "cnr_id"),
-                              *_date_frags("trip_start", date_from, date_to))
+                              *date_frags("trip_start", date_from, date_to))
 
     def produce():
         with conn.cursor() as cur:
@@ -47,7 +35,7 @@ def get_fleet_summary(date_from: str = "", date_to: str = "",
                     COUNT(DISTINCT vehicle_id) AS total_vehicles,
                     ROUND(SUM(trip_km), 2) AS total_distance_km,
                     ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
-                    ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate
+                    ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(eta_met), 0) * 100, 2) AS eta_success_rate
                 FROM trips
                 {where}
             """, params)
@@ -111,12 +99,12 @@ def get_top_drivers(limit: int = 10, date_from: str = "", date_to: str = "",
                 where, params = and_where(
                     base_clause(scope, "cnr_id", "t"),
                     ("t.driver_id IS NOT NULL", []),
-                    *_date_frags("t.trip_start", date_from, date_to),
+                    *date_frags("t.trip_start", date_from, date_to),
                 )
                 cur.execute(f"""
                     SELECT t.driver_id, d.name AS driver_name, d.mobile1 AS driver_mobile,
                            COUNT(*) AS total_trips,
-                           ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate,
+                           ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate,
                            ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed_kmph,
                            ROUND(SUM(t.trip_km), 2) AS total_distance_km
                     FROM trips t
@@ -154,14 +142,14 @@ def get_route_heatmap(limit: int = 20, date_from: str = "", date_to: str = "",
                     base_clause(scope, "cnr_id", "t"),
                     ("t.origin_id IS NOT NULL", []),
                     ("t.destination_id IS NOT NULL", []),
-                    *_date_frags("t.trip_start", date_from, date_to),
+                    *date_frags("t.trip_start", date_from, date_to),
                 )
                 cur.execute(f"""
                     SELECT o.name AS origin, dst.name AS destination,
                            CONCAT(o.name, ' → ', dst.name) AS route_name,
                            COUNT(*) AS trip_count,
                            ROUND(AVG(t.trip_duration_minutes), 2) AS avg_duration_min,
-                           ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate,
+                           ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate,
                            ROUND(AVG(t.trip_km), 2) AS avg_distance_km
                     FROM trips t
                     JOIN locations o ON o.id = t.origin_id
@@ -200,7 +188,7 @@ def get_active_drivers(date_from: str = "", date_to: str = "", limit: int = 200,
     where, params = and_where(
         base_clause(scope, "cnr_id", "t"),
         ("t.driver_id IS NOT NULL", []),
-        *_date_frags("t.trip_start", date_from, date_to),
+        *date_frags("t.trip_start", date_from, date_to),
     )
 
     def produce():
@@ -208,7 +196,7 @@ def get_active_drivers(date_from: str = "", date_to: str = "", limit: int = 200,
             cur.execute(f"""
                 SELECT t.driver_id, d.name AS driver_name, d.mobile1 AS driver_mobile,
                        COUNT(*) AS total_trips,
-                       ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS eta_success_rate,
+                       ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate,
                        ROUND(SUM(t.trip_km), 2) AS total_distance_km
                 FROM trips t JOIN drivers d ON d.id = t.driver_id
                 {where}
@@ -230,7 +218,7 @@ def get_active_vehicles(date_from: str = "", date_to: str = "", limit: int = 200
     where, params = and_where(
         base_clause(scope, "cnr_id", "t"),
         ("t.vehicle_id IS NOT NULL", []),
-        *_date_frags("t.trip_start", date_from, date_to),
+        *date_frags("t.trip_start", date_from, date_to),
     )
 
     def produce():
@@ -259,7 +247,7 @@ def get_recent_trips(date_from: str = "", date_to: str = "", limit: int = 200,
     /trips/:trip_no (dispatch entry no.)."""
     where, params = and_where(
         base_clause(scope, "cnr_id", "t"),
-        *_date_frags("t.trip_start", date_from, date_to),
+        *date_frags("t.trip_start", date_from, date_to),
     )
 
     def produce():

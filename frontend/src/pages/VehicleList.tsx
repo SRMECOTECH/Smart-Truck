@@ -6,7 +6,7 @@ import Pagination from '../components/ui/Pagination';
 import { useApi } from '../hooks/useApi';
 import { usePagination } from '../hooks/usePagination';
 import { listVehicles } from '../services/vehicles';
-import { formatNumber, formatPercent, formatSpeed, formatDistance } from '../lib/formatters';
+import { formatNumber, formatPercent, formatSpeed, formatDistance, rateTextClass } from '../lib/formatters';
 import type { PaginatedResponse } from '../types/common';
 import type { VehicleSummaryRow } from '../types/vehicle';
 
@@ -26,7 +26,7 @@ export default function VehicleList() {
     { key: 'avg_speed_kmph', label: 'Avg Speed', sortable: true, render: (r: VehicleSummaryRow) => formatSpeed(r.avg_speed_kmph) },
     { key: 'total_distance_km', label: 'Total Distance', sortable: true, render: (r: VehicleSummaryRow) => formatDistance(r.total_distance_km) },
     { key: 'eta_success_rate', label: 'ETA Rate', sortable: true, render: (r: VehicleSummaryRow) => (
-      <span className={r.eta_success_rate >= 90 ? 'text-emerald-400' : r.eta_success_rate >= 80 ? 'text-amber-400' : 'text-red-400'}>
+      <span className={rateTextClass(r.eta_success_rate)}>
         {formatPercent(r.eta_success_rate)}
       </span>
     )},

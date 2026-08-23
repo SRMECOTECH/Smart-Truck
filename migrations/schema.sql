@@ -58,10 +58,18 @@ CREATE TABLE IF NOT EXISTS trips (
 
     -- Timestamps
     trip_start DATETIME,
+    -- trip_end IS the actual arrival (mirrors ata_in). It must never fall back
+    -- to the closing stamp: deriving duration/speed/eta_met from a closure
+    -- invents a journey for a trip that never ran. The closure keeps its own
+    -- column below so nothing is lost.
     trip_end DATETIME,
     trip_eta DATETIME,
     ata_in DATETIME,
     ata_out DATETIME,
+    -- When the trip RECORD was closed administratively (TTA dt_trip_end).
+    -- Real for void/duplicate trips ("NEW TRIP FOUND", "TRIP CLOSE BY GRN")
+    -- that never arrived; reason text lives in trip_close_remark.
+    trip_closed_at DATETIME,
     dt_created DATETIME,
     dt_updated DATETIME,
 
@@ -272,6 +280,13 @@ CREATE TABLE IF NOT EXISTS driver_summary (
     driver_mobile VARCHAR(20),
     total_trips INT DEFAULT 0,
     eta_met_count INT DEFAULT 0,
+    -- Trips with a KNOWN outcome — the denominator of eta_success_rate.
+    -- Differs from total_trips, which counts trips that never arrived too.
+    -- Without it a rate of 100.0 over 2 of 10 trips is indistinguishable
+    -- from 100.0 over all 10.
+    -- NULL until the next summary refresh computes it; 0 would be
+    -- indistinguishable from a real "no outcomes known".
+    eta_known_count INT,
     eta_success_rate DECIMAL(6,2) DEFAULT 0,
     avg_duration_min DECIMAL(12,2),
     max_duration_min DECIMAL(12,2),

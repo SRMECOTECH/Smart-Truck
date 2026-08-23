@@ -42,7 +42,7 @@ export interface DriverStats {
   driver_mobile: string;
   total_trips: number;
   eta_met_count: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
   avg_duration_min: number;
   avg_speed_kmph: number;
   total_distance_km: number;
@@ -58,7 +58,7 @@ export interface RouteStats {
   trip_count: number;
   avg_duration_min: number;
   avg_speed_kmph: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
   avg_distance_km: number;
 }
 
@@ -71,14 +71,14 @@ export interface VehicleStats {
   avg_speed_kmph: number;
   total_distance_km: number;
   avg_distance_km: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
 }
 
 export interface DriverRouteStats {
   route_trips: number;
   avg_duration_min: number;
   avg_speed_kmph: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
   avg_distance_km: number;
 }
 

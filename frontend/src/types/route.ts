@@ -5,7 +5,7 @@ export interface RouteSummaryRow {
   route_name: string;
   trip_count: number;
   avg_duration_min: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
   avg_distance_km: number;
 }
 
@@ -14,7 +14,7 @@ export interface RouteTimePattern {
   day_of_week: number;
   avg_duration: number;
   trip_count: number;
-  eta_success_rate: number;
+  eta_success_rate: number | null;
 }
 
 export interface RouteTopDriver {
@@ -22,7 +22,7 @@ export interface RouteTopDriver {
   driver_name: string;
   trip_count: number;
   avg_duration: number;
-  eta_rate: number;
+  eta_rate: number | null;
 }
 
 export interface RouteDetail {

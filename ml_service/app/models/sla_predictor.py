@@ -96,7 +96,7 @@ def fetch_driver_route_stats(conn) -> pd.DataFrame:
                 lo.name AS origin,
                 ld.name AS destination,
                 COUNT(*) AS driver_route_trips,
-                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / COUNT(*) * 100, 2)
+                ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)
                     AS driver_route_eta_success
             FROM trips t
             JOIN locations lo ON t.origin_id = lo.id
@@ -324,7 +324,7 @@ def predict_sla(artifact: dict, conn, trip_data: dict) -> dict:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT COUNT(*) AS cnt,
-                       ROUND(SUM(CASE WHEN eta_met=1 THEN 1 ELSE 0 END)/COUNT(*)*100, 2) AS eta_rate
+                       ROUND(SUM(CASE WHEN eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(eta_met),0)*100, 2) AS eta_rate
                 FROM trips t
                 JOIN locations lo ON t.origin_id = lo.id
                 JOIN locations ld ON t.destination_id = ld.id
