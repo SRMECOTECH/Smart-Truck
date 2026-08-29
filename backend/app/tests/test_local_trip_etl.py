@@ -9,7 +9,7 @@ import logging
 
 import pytest
 
-from backend.app.services.tta_ingestion import parse_duration_min
+from backend.app.services.tta_ingestion import parse_duration_min, split_code
 
 
 class TestWordDurations:
@@ -50,3 +50,35 @@ class TestWordDurations:
         with caplog.at_level(logging.WARNING):
             parse_duration_min("NA")
         assert "Unparseable duration" not in caplog.text
+
+
+class TestSplitCode:
+    """Local dimension strings carry their code inline: 'Name ( CODE )'."""
+
+    @pytest.mark.parametrize("raw,name,code", [
+        ("SIDHU TRAILOR SERVICE ( 0000015806 ) ", "SIDHU TRAILOR SERVICE", "0000015806"),
+        ("CRM Complex Bara ( 0000604628 ) ", "CRM Complex Bara", "0000604628"),
+        ("CRM BARA ( C036 ) ", "CRM BARA", "C036"),
+        ("Hot Strip Mill ( 067 ) ", "Hot Strip Mill", "067"),
+        ("LD3&TSCR Plant ( 062 ) ", "LD3&TSCR Plant", "062"),
+    ])
+    def test_splits_name_and_code(self, raw, name, code):
+        assert split_code(raw) == (name, code)
+
+    def test_no_code_returns_name_only(self):
+        """Zonal-style plain values must survive untouched."""
+        assert split_code("TATA STEEL-JSR") == ("TATA STEEL-JSR", None)
+
+    def test_name_containing_parentheses(self):
+        """The trailing group is the code; earlier parentheses belong to the name."""
+        assert split_code("ACME (India) Pvt Ltd ( 0000012345 )") == (
+            "ACME (India) Pvt Ltd", "0000012345")
+
+    @pytest.mark.parametrize("raw", [None, "", "   ", "NA"])
+    def test_blank_is_none_pair(self, raw):
+        assert split_code(raw) == (None, None)
+
+    def test_destination_name_matches_zonal_form(self):
+        """The whole point: the split name must equal what zonal stores, or the
+        same physical lane appears twice in every lane KPI."""
+        assert split_code("CRM BARA ( C036 ) ")[0] == "CRM BARA"

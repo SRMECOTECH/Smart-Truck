@@ -144,6 +144,27 @@ def parse_float(val):
         return None
 
 
+# The local feed glues a code into its dimension strings, padded:
+#   'SIDHU TRAILOR SERVICE ( 0000015806 ) '  ->  name + transporter code
+#   'CRM BARA ( C036 ) '                     ->  name + destination code
+# Zonal stores the bare name, so the code MUST be split off at ingest. Stored
+# raw, 'CRM BARA ( C036 )' would sit beside zonal's 'CRM BARA' and silently
+# fork one lane into two across every lane KPI.
+# [^()] rather than [^)] so a name containing its own parentheses is kept whole.
+_CODE_RE = re.compile(r"^(.*?)\s*\(\s*([^()]+?)\s*\)\s*$")
+
+
+def split_code(val):
+    """'CRM BARA ( C036 ) ' -> ('CRM BARA', 'C036') ; 'PLAIN' -> ('PLAIN', None)."""
+    v = clean(val)
+    if v is None:
+        return None, None
+    m = _CODE_RE.match(str(v))
+    if not m:
+        return str(v), None
+    return (m.group(1).strip() or None), (m.group(2).strip() or None)
+
+
 _DUR_RE = re.compile(
     r"(?:(\d+)\s*Days?\s*)?(\d{1,3}):(\d{2})(?::(\d{2}))?", re.IGNORECASE
 )
