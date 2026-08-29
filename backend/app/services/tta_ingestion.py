@@ -155,14 +155,20 @@ _CODE_RE = re.compile(r"^(.*?)\s*\(\s*([^()]+?)\s*\)\s*$")
 
 
 def split_code(val):
-    """'CRM BARA ( C036 ) ' -> ('CRM BARA', 'C036') ; 'PLAIN' -> ('PLAIN', None)."""
+    """'CRM BARA ( C036 ) ' -> ('CRM BARA', 'C036') ; 'PLAIN' -> ('PLAIN', None) ;
+    '( 0000012345 )' -> ('0000012345', '0000012345')."""
     v = clean(val)
     if v is None:
         return None, None
     m = _CODE_RE.match(str(v))
     if not m:
         return str(v), None
-    return (m.group(1).strip() or None), (m.group(2).strip() or None)
+    name = m.group(1).strip() or None
+    code = m.group(2).strip() or None
+    # A value that is ONLY a parenthesised code ('( 0000012345 )') would
+    # otherwise store a NULL dimension name, merging every such row into one
+    # bucket. Keep the code as the name so distinct values stay distinct.
+    return (name or code), code
 
 
 _DUR_RE = re.compile(

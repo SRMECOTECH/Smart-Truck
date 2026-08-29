@@ -78,6 +78,12 @@ class TestSplitCode:
     def test_blank_is_none_pair(self, raw):
         assert split_code(raw) == (None, None)
 
+    def test_bare_code_keeps_the_code_as_the_name(self):
+        """A value that is only a code must not null the dimension name —
+        distinct codes merging under one NULL bucket is the same silent
+        corruption a forked lane is, inverted."""
+        assert split_code("( 0000012345 )") == ("0000012345", "0000012345")
+
     def test_destination_name_matches_zonal_form(self):
         """The whole point: the split name must equal what zonal stores, or the
         same physical lane appears twice in every lane KPI."""
