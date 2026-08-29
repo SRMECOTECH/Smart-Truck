@@ -42,13 +42,20 @@ CREATE TABLE IF NOT EXISTS tta_trips (
     -- Trip typing
     c_trip_type VARCHAR(20),
     s_trip_type_desc VARCHAR(100),
+    -- Which upstream feed this trip came from: 'ZONAL' | 'LOCAL'. See
+    -- migrations/add_trip_scope.sql for why this is not c_trip_type.
+    s_trip_scope VARCHAR(10) NOT NULL DEFAULT 'ZONAL',
 
     -- Origin / destination
     i_org_node_no INT,
     s_org_node_name VARCHAR(255),
+    s_load_plant VARCHAR(255),          -- local feed: 'Hot Strip Mill'
+    s_load_plant_code VARCHAR(20),      -- local feed: '067'
     i_dest_node_no INT,
     s_dest_node_name VARCHAR(255),
+    s_dest_node_code VARCHAR(20),       -- local feed: 'C036'
     s_final_dest VARCHAR(255),
+    i_ext_geo_id INT,                   -- eTrans's fence id, not geofences.i_fence_id
 
     -- Timeline
     dt_booking DATETIME,
@@ -61,6 +68,7 @@ CREATE TABLE IF NOT EXISTS tta_trips (
     i_trans_id VARCHAR(50),
     s_trans_name VARCHAR(255),
     s_cne_name VARCHAR(255),
+    s_cne_code VARCHAR(50),             -- local feed: '0000604628'
 
     -- Status / closure
     c_trip_status VARCHAR(30),
@@ -92,6 +100,7 @@ CREATE TABLE IF NOT EXISTS tta_trips (
 
     FOREIGN KEY (i_cnr_id) REFERENCES consignors(i_cnr_id) ON DELETE SET NULL,
 
+    INDEX idx_tta_trips_scope (s_trip_scope, dt_trip_start),
     INDEX idx_tta_trips_asset (s_asset_id, dt_trip_start),
     INDEX idx_tta_trips_device (s_device_id),
     INDEX idx_tta_trips_cnr (i_cnr_id),
@@ -142,6 +151,7 @@ CREATE TABLE IF NOT EXISTS tta_trip_metrics (
     s_supplier_name VARCHAR(255),
     s_cne_contact_no VARCHAR(30),
     i_cne_pin INT,
+    s_ship_to_address VARCHAR(500),
     d_inv_qty DECIMAL(14,2),
     s_material_desc VARCHAR(500),
     s_asset_make VARCHAR(100),

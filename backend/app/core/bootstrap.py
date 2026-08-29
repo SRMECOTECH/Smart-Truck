@@ -114,6 +114,10 @@ def bootstrap_database() -> dict:
             # queue — the extract/refresh endpoints create the schema themselves,
             # but a read must not depend on a write having run first.
             _apply_sql_file(conn, "schema_hotspots.sql"),
+            # Trip scope (ZONAL/LOCAL) + the local feed's own columns. Must run
+            # after schema_tta.sql. The DEFAULT marks every existing row as
+            # ZONAL as it applies, so no backfill step exists to be skipped.
+            _apply_sql_file(conn, "add_trip_scope.sql"),
         ]
     finally:
         conn.close()
