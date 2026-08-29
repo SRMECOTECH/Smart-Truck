@@ -148,18 +148,47 @@ _DUR_RE = re.compile(
     r"(?:(\d+)\s*Days?\s*)?(\d{1,3}):(\d{2})(?::(\d{2}))?", re.IGNORECASE
 )
 
+# The local feed (tripDetailsTtaLocalReport) writes durations as words rather
+# than colons: ' 4 Hours 24 Minutes 34 Seconds'. Units are singular or plural
+# and any component may be absent (' 10 Minutes 42 Seconds' has no hours).
+_DUR_WORD_RE = re.compile(r"(\d+)\s*(Day|Hour|Minute|Second)s?\b", re.IGNORECASE)
+_UNIT_MINUTES = {"day": 1440, "hour": 60, "minute": 1, "second": 0}
+
+
+def _parse_duration_words(text: str):
+    """' 1 Hour 54 Minutes 51 Seconds' -> 114. None when no unit is present.
+
+    Seconds contribute 0: the column contract is whole minutes, and the colon
+    parser already captures an optional seconds group without using it.
+    """
+    parts = _DUR_WORD_RE.findall(text)
+    if not parts:
+        return None
+    return sum(int(n) * _UNIT_MINUTES[u.lower()] for n, u in parts)
+
 
 def parse_duration_min(val):
-    """'1 Days 05:36' -> 1776 ; '14:29' -> 869 ; None-safe."""
+    """'1 Days 05:36' -> 1776 ; '14:29' -> 869 ;
+    ' 4 Hours 24 Minutes 34 Seconds' -> 264 ; None-safe.
+
+    Colon form is tried first: '1 Days 05:36' contains the word 'Days' and
+    would otherwise parse as 1440 by the word rule, losing the 05:36.
+    """
     v = clean(val)
     if v is None:
         return None
     m = _DUR_RE.search(str(v))
-    if not m:
-        return None
-    days = int(m.group(1) or 0)
-    hours, minutes = int(m.group(2)), int(m.group(3))
-    return days * 1440 + hours * 60 + minutes
+    if m:
+        days = int(m.group(1) or 0)
+        hours, minutes = int(m.group(2)), int(m.group(3))
+        return days * 1440 + hours * 60 + minutes
+    words = _parse_duration_words(str(v))
+    if words is not None:
+        return words
+    # Non-empty but unreadable. clean() has already nulled NA/N-A/blank, so
+    # reaching here means the upstream format changed — say so out loud.
+    logger.warning("Unparseable duration: %r", val)
+    return None
 
 
 def parse_delivery_delta_min(val):
