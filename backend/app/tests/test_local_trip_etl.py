@@ -9,7 +9,12 @@ import logging
 
 import pytest
 
-from backend.app.services.tta_ingestion import parse_duration_min, split_code
+from backend.app.services.tta_ingestion import (
+    map_metrics_row,
+    map_trip_row,
+    parse_duration_min,
+    split_code,
+)
 
 
 class TestWordDurations:
@@ -88,3 +93,41 @@ class TestSplitCode:
         """The whole point: the split name must equal what zonal stores, or the
         same physical lane appears twice in every lane KPI."""
         assert split_code("CRM BARA ( C036 ) ")[0] == "CRM BARA"
+
+
+class TestMapperNewColumns:
+
+    def test_scope_defaults_to_zonal(self):
+        """A zonal record carries no scope key; it must still be stamped."""
+        row = map_trip_row({"trip_no": 29000001})
+        assert row["s_trip_scope"] == "ZONAL"
+
+    def test_scope_is_taken_when_supplied(self):
+        row = map_trip_row({"trip_no": 767942, "s_trip_scope": "LOCAL"})
+        assert row["s_trip_scope"] == "LOCAL"
+
+    def test_new_dimension_columns_map(self):
+        row = map_trip_row({
+            "trip_no": 767942,
+            "load_plant": "Hot Strip Mill", "load_plant_code": "067",
+            "dest_node_code": "C036", "cne_code": "0000604628",
+            "geo_id": 669,
+        })
+        assert row["s_load_plant"] == "Hot Strip Mill"
+        assert row["s_load_plant_code"] == "067"
+        assert row["s_dest_node_code"] == "C036"
+        assert row["s_cne_code"] == "0000604628"
+        assert row["i_ext_geo_id"] == 669
+
+    def test_geo_id_zero_is_null(self):
+        """0 is the feed's 'no fence' sentinel (228/529 rows) — not fence 0."""
+        assert map_trip_row({"trip_no": 1, "geo_id": 0})["i_ext_geo_id"] is None
+
+    def test_metrics_ship_to_address_and_pin(self):
+        m = map_metrics_row({"consignee_pin": 831009,
+                             "ship_to_address": "CRM Complex Bara, Bara Road"}, 767942)
+        assert m["i_cne_pin"] == 831009
+        assert m["s_ship_to_address"] == "CRM Complex Bara, Bara Road"
+
+    def test_metrics_still_reads_zonal_cne_pin(self):
+        assert map_metrics_row({"cne_pin": 832108}, 1)["i_cne_pin"] == 832108

@@ -355,11 +355,21 @@ def map_trip_row(t: dict) -> dict:
         "s_asset_type": clean(g("asset_type", "s_asset_type")),
         "c_trip_type": clean(g("c_trip_type")),
         "s_trip_type_desc": clean(g("trip_type", "s_trip_type_desc")),
+        # Which feed this came from. Defaults to ZONAL so the long-standing
+        # ttaReport path needs no change and no record can arrive unstamped.
+        "s_trip_scope": clean(g("s_trip_scope")) or "ZONAL",
         "i_org_node_no": parse_int(g("i_org_node_no")),
         "s_org_node_name": clean(g("origin", "s_org_node_name")),
+        "s_load_plant": clean(g("load_plant", "s_load_plant")),
+        "s_load_plant_code": clean(g("load_plant_code", "s_load_plant_code")),
         "i_dest_node_no": parse_int(g("i_dest_node_no")),
         "s_dest_node_name": clean(g("destination", "s_dest_node_name")),
+        "s_dest_node_code": clean(g("dest_node_code", "s_dest_node_code")),
         "s_final_dest": clean(g("final_desc", "s_final_dest")),
+        # eTrans's own destination-fence id. 0 means "no fence" (228/529 in the
+        # reference day), and clean() does not null a numeric 0, so it is
+        # normalised here. Not a FK to geofences — see add_trip_scope.sql.
+        "i_ext_geo_id": (parse_int(g("geo_id", "i_ext_geo_id")) or None),
         "dt_booking": parse_dt(g("booking_date", "dt_booking")),
         "dt_trip_start": parse_dt(g("dept_date", "dt_trip_start")),
         "dt_trip_eta": parse_dt(g("eta", "dt_trip_eta")),
@@ -368,6 +378,7 @@ def map_trip_row(t: dict) -> dict:
         "i_trans_id": clean(g("trans_code", "i_trans_id")),
         "s_trans_name": clean(g("transporter", "s_trans_name")),
         "s_cne_name": clean(g("consignee", "s_cne_name")),
+        "s_cne_code": clean(g("cne_code", "s_cne_code")),
         "c_trip_status": clean(g("trip_status", "c_trip_status")),
         "s_close_reason": clean(g("trip_closed_reason", "s_close_reason")),
         "s_invoice": clean(g("invoice_no", "s_invoice")),
@@ -416,7 +427,8 @@ def map_metrics_row(t: dict, trip_no: int) -> dict:
         "s_service_provider": clean(g("service_provider")),
         "s_supplier_name": clean(g("supplier_name")),
         "s_cne_contact_no": clean(g("consignee_contact_no")),
-        "i_cne_pin": parse_int(g("cne_pin")),
+        "i_cne_pin": parse_int(g("cne_pin", "consignee_pin")),
+        "s_ship_to_address": clean(g("ship_to_address")),
         "d_inv_qty": parse_float(g("inv_qty")),
         "s_material_desc": clean(g("material_desc")),
         "s_asset_make": clean(g("asset_make")),
