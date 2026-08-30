@@ -59,8 +59,14 @@ def test_scope_index_exists(conn):
 
 
 def test_migration_is_idempotent(conn):
-    """bootstrap swallows duplicate-column/-key errnos, so a second apply is a
-    no-op. Re-running the whole file must not raise."""
+    """Re-applying must be a genuine no-op, not merely non-raising.
+
+    bootstrap swallows duplicate-column (1060) and duplicate-key (1061), so a
+    second apply should skip every statement and apply none. Asserting the
+    counts — not just the absence of an exception — is what would catch an
+    error handler that had degraded into swallowing everything.
+    """
     from backend.app.core.bootstrap import _apply_sql_file
-    _apply_sql_file(conn, "add_trip_scope.sql")
-    _apply_sql_file(conn, "add_trip_scope.sql")
+    result = _apply_sql_file(conn, "add_trip_scope.sql")
+    assert result["applied"] == 0, f"re-apply added statements: {result}"
+    assert result["skipped"] > 0, f"re-apply skipped nothing: {result}"
