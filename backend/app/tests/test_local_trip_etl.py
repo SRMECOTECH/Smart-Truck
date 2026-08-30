@@ -221,3 +221,20 @@ class TestNormalizeLocalTrip:
         assert row["s_driver_name"] is None              # 'N/A' is a sentinel
         assert row["i_ext_geo_id"] == 669
         assert row["c_trip_status"] == "Close"
+
+    def test_original_feed_keys_survive_for_raw_json(self):
+        """raw_json is built from this dict, and it must stay a faithful record
+        of what the feed sent — the zonal path stores its feed record verbatim,
+        so local must not be the one scope you cannot debug from."""
+        n = normalize_local_trip(LOCAL_ROW)
+        for feed_key in ("vehicle_type", "consigner_name", "dt_booking",
+                         "dt_trip_start", "eta_time", "close_reason",
+                         "driver_mobile_no", "ata_time"):
+            assert feed_key in n, f"{feed_key} was lost from the record"
+
+    def test_caller_dict_is_not_mutated(self):
+        """LOCAL_ROW is reused across this whole class; normalising must not
+        alter the caller's dict."""
+        before = dict(LOCAL_ROW)
+        normalize_local_trip(LOCAL_ROW)
+        assert LOCAL_ROW == before

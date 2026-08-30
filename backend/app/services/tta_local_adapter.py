@@ -3,9 +3,10 @@
 The local report (/vehicle/track/tripDetailsTtaLocalReport) returns the same
 kind of record as the zonal ttaReport feed but names seven fields differently
 and glues codes into four dimension strings. Rather than a second mapper that
-could drift from map_trip_row, this module renames the local record onto the
-names map_trip_row and map_metrics_row already understand, and lets them do
-the work.
+could drift from map_trip_row, this module ADDS aliases from the local's own
+key names onto the names map_trip_row and map_metrics_row already understand,
+and lets them do the work. All original feed keys are preserved alongside their
+canonical aliases, so raw_json stays a faithful record of what the feed sent.
 
 Two things are decided here and nowhere else:
 
@@ -57,9 +58,12 @@ def normalize_local_trip(raw: dict, status: str = "C",
     """
     out = dict(raw or {})
 
+    # Copy rather than move: the original key must survive into raw_json,
+    # which map_metrics_row builds from this dict. Both names coexisting is
+    # harmless — map_trip_row's g() lookups list the canonical name first.
     for local_key, canonical in _RENAMES.items():
-        if local_key in out:
-            out[canonical] = out.pop(local_key)
+        if local_key in raw:
+            out[canonical] = raw[local_key]
 
     for local_key, (name_key, code_key) in _CODED.items():
         if local_key in raw:
@@ -72,7 +76,6 @@ def normalize_local_trip(raw: dict, status: str = "C",
     ata = clean(raw.get("ata_time"))
     out["ata"] = ata
     out["trip_closing_dt"] = ata
-    out.pop("ata_time", None)
 
     out["s_trip_scope"] = LOCAL_SCOPE
     out["trip_status"] = _STATUS_WORDS.get((status or "").strip().upper(), status)
