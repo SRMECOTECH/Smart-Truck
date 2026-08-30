@@ -42,6 +42,9 @@ def _err_status(e) -> object:
     return getattr(r, "status_code", None) if r is not None else None
 
 WATERMARK_KEY = "tta_api_sync"
+# The local feed keeps its own watermark so a local GPS failure never holds the
+# zonal window (and vice versa).
+LOCAL_WATERMARK_KEY = "tta_api_sync_local"
 
 # ---- run state (single in-flight run; mirrors tta_ingestion's tracker) ----
 # _sync_lock guards BOTH the scheduled/manual sync AND the backfill, so they
@@ -214,9 +217,9 @@ def fetch_blocks(since: datetime, until: datetime,
 # Watermark (last successful window-end, persisted in app_settings)
 # ============================================================== #
 
-def get_watermark(conn) -> datetime | None:
+def get_watermark(conn, key: str = WATERMARK_KEY) -> datetime | None:
     with conn.cursor() as cur:
-        cur.execute("SELECT s_value FROM app_settings WHERE s_key=%s", (WATERMARK_KEY,))
+        cur.execute("SELECT s_value FROM app_settings WHERE s_key=%s", (key,))
         row = cur.fetchone()
     if not row or not row.get("s_value"):
         return None
@@ -231,13 +234,13 @@ def get_watermark(conn) -> datetime | None:
         return None
 
 
-def set_watermark(conn, ts: datetime) -> None:
+def set_watermark(conn, ts: datetime, key: str = WATERMARK_KEY) -> None:
     payload = json.dumps({"last_synced": ts.isoformat()})
     with conn.cursor() as cur:
         cur.execute(
             "INSERT INTO app_settings (s_key, s_value) VALUES (%s, %s) "
             "ON DUPLICATE KEY UPDATE s_value=VALUES(s_value)",
-            (WATERMARK_KEY, payload),
+            (key, payload),
         )
     conn.commit()
 

@@ -6,6 +6,8 @@ Every test here pins a difference that would otherwise fail silently —
 producing NULL columns or forked dimensions rather than an error.
 """
 import logging
+from datetime import datetime
+from unittest.mock import patch
 
 import pytest
 
@@ -238,3 +240,46 @@ class TestNormalizeLocalTrip:
         before = dict(LOCAL_ROW)
         normalize_local_trip(LOCAL_ROW)
         assert LOCAL_ROW == before
+
+
+class TestFetchLocalTrips:
+
+    def test_posts_the_documented_payload(self):
+        from backend.app.services import tta_local_sync as ls
+
+        with patch.object(ls, "_request", return_value=[]) as req:
+            ls.fetch_local_trips(datetime(2026, 8, 28), datetime(2026, 8, 29), "C")
+
+        method, url = req.call_args[0][0], req.call_args[0][1]
+        payload = req.call_args[1]["json"]
+        assert method == "POST"
+        assert url.endswith("/vehicle/track/tripDetailsTtaLocalReport")
+        assert payload == {"fromDate": "2026-08-28 00:00",
+                           "toDate": "2026-08-29 00:00",
+                           "tripStatus": "C"}
+
+    def test_non_list_response_is_empty(self):
+        """A dict error envelope must not be mistaken for trips."""
+        from backend.app.services import tta_local_sync as ls
+        with patch.object(ls, "_request", return_value={"error": "nope"}):
+            assert ls.fetch_local_trips(datetime(2026, 8, 28),
+                                        datetime(2026, 8, 29)) == []
+
+
+class TestWatermarkKeys:
+
+    def test_local_and_zonal_watermarks_are_separate(self, db_available):
+        from backend.app.core.database import get_connection
+        from backend.app.services.tta_api_sync import (LOCAL_WATERMARK_KEY,
+                                                       WATERMARK_KEY,
+                                                       get_watermark, set_watermark)
+        assert LOCAL_WATERMARK_KEY != WATERMARK_KEY
+        conn = get_connection()
+        try:
+            zonal_before = get_watermark(conn)
+            stamp = datetime(2026, 1, 2, 3, 4, 5)
+            set_watermark(conn, stamp, key=LOCAL_WATERMARK_KEY)
+            assert get_watermark(conn, key=LOCAL_WATERMARK_KEY) == stamp
+            assert get_watermark(conn) == zonal_before, "local moved the zonal watermark"
+        finally:
+            conn.close()

@@ -142,6 +142,30 @@ class Settings:
     # the scheduled rebuild (use POST /tta/waypoints/refresh on demand).
     TMS_WAYPOINT_REFRESH_HOURS: float = float(os.getenv("TMS_WAYPOINT_REFRESH_HOURS", "6"))
 
+    # --- Local trips (a second eTrans feed) ---
+    # POST {base}{TMS_LOCAL_TRIP_ENDPOINT} with a JSON body
+    # {fromDate, toDate, tripStatus} where tripStatus is 'C' (closed) or 'O'
+    # (open); returns a flat array. Unlike the zonal ttaReport there is no
+    # entity in the path or body — the feed is scoped by the credentials.
+    TMS_LOCAL_TRIP_ENDPOINT: str = os.getenv(
+        "TMS_LOCAL_TRIP_ENDPOINT", "/vehicle/track/tripDetailsTtaLocalReport")
+    # The upstream accepts non-zero-padded dates ('2026-8-28 0:0') but returns
+    # an identical result for the padded form, which strftime can produce
+    # portably on Windows. Verified 529 == 529 rows on the 2026-08-28 window.
+    TMS_LOCAL_TRIP_DATE_FORMAT: str = os.getenv(
+        "TMS_LOCAL_TRIP_DATE_FORMAT", "%Y-%m-%d %H:%M")
+    # The local feed carries no consignor id; every row observed belongs to
+    # entity 540 (TATA STEEL), matching the zonal feed's only consignor.
+    TMS_LOCAL_CNR_ID: int = int(os.getenv("TMS_LOCAL_CNR_ID", "540"))
+    # Ships DISABLED. The local feed runs ~529 closed trips/day against the
+    # zonal feed's 5,882 total, and GPS is one request per trip — enable only
+    # after a supervised backfill has shown the memory profile is sane.
+    TMS_LOCAL_SYNC_ENABLED: bool = os.getenv("TMS_LOCAL_SYNC_ENABLED", "0") == "1"
+    TMS_LOCAL_SYNC_INTERVAL_MINUTES: int = int(
+        os.getenv("TMS_LOCAL_SYNC_INTERVAL_MINUTES", "60"))
+    TMS_LOCAL_SYNC_LOOKBACK_MINUTES: int = int(
+        os.getenv("TMS_LOCAL_SYNC_LOOKBACK_MINUTES", "180"))
+
     @property
     def TMS_ENTITY_ID_LIST(self) -> list[int]:
         out = []
