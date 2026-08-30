@@ -15,6 +15,7 @@ from backend.app.services.tta_ingestion import (
     parse_duration_min,
     split_code,
 )
+from backend.app.services.tta_local_adapter import normalize_local_trip
 
 
 class TestWordDurations:
@@ -131,3 +132,92 @@ class TestMapperNewColumns:
 
     def test_metrics_still_reads_zonal_cne_pin(self):
         assert map_metrics_row({"cne_pin": 832108}, 1)["i_cne_pin"] == 832108
+
+
+# Verbatim row from tripDetailsTtaLocalReport, 2026-08-28 window.
+LOCAL_ROW = {
+    "trip_no": 767942, "vehicle_no": "JH05DG1903", "vehicle_type": "TRAILER",
+    "consigner_name": "TATA STEEL-JSR", "origin": "JAMSHEDPUR",
+    "load_plant": "Hot Strip Mill ( 067 ) ",
+    "dt_booking": "28-Aug-2026 18:37:00", "dt_trip_start": "28-Aug-2026 18:37:00",
+    "plant_vivo": "   ", "transporter": "SIDHU TRAILOR SERVICE ( 0000015806 ) ",
+    "consignee": "CRM Complex Bara ( 0000604628 ) ",
+    "destination": "CRM BARA ( C036 ) ", "eta_time": "29-Aug-2026 18:37:00",
+    "ata_time": "NA", "transit_time": " 4 Hours 24 Minutes 34 Seconds",
+    "close_reason": "TRIP CLOSED BY NEXT UPLOAD", "device_id": "0867440062083753",
+    "driver_name": "N/A", "driver_mobile_no": "N/A",
+    "delivery_date": "28-Aug-2026 18:37:00", "card_no": "JH05DG1903",
+    "invoice_no": "1215419880", "material_desc": None,
+    "ship_to_address": "CRM Complex Bara, Bara Road- Agrico,JAMSHEDPUR",
+    "consignee_pin": 831009, "geo_id": 669,
+}
+
+
+class TestNormalizeLocalTrip:
+
+    def test_renamed_keys_reach_canonical_names(self):
+        n = normalize_local_trip(LOCAL_ROW)
+        assert n["consignor"] == "TATA STEEL-JSR"
+        assert n["asset_type"] == "TRAILER"
+        assert n["eta"] == "29-Aug-2026 18:37:00"
+        assert n["trip_closed_reason"] == "TRIP CLOSED BY NEXT UPLOAD"
+        assert n["driver_no"] == "N/A"
+        assert n["booking_date"] == "28-Aug-2026 18:37:00"
+        assert n["dept_date"] == "28-Aug-2026 18:37:00"
+
+    def test_codes_are_split_out(self):
+        n = normalize_local_trip(LOCAL_ROW)
+        assert n["transporter"] == "SIDHU TRAILOR SERVICE"
+        assert n["trans_code"] == "0000015806"
+        assert n["destination"] == "CRM BARA"
+        assert n["dest_node_code"] == "C036"
+        assert n["consignee"] == "CRM Complex Bara"
+        assert n["cne_code"] == "0000604628"
+        assert n["load_plant"] == "Hot Strip Mill"
+        assert n["load_plant_code"] == "067"
+
+    def test_scope_and_injected_fields(self):
+        n = normalize_local_trip(LOCAL_ROW, status="C", cnr_id=540)
+        assert n["s_trip_scope"] == "LOCAL"
+        assert n["cnr_id"] == 540
+        assert n["trip_status"] == "Close"
+
+    def test_open_status_maps_to_open(self):
+        assert normalize_local_trip(LOCAL_ROW, status="O")["trip_status"] == "Open"
+
+    def test_ata_is_trip_end_not_delivery_date(self):
+        """delivery_date is date-only; using it as a close stamp would put the
+        trip end before the truck arrived."""
+        arrived = {**LOCAL_ROW, "ata_time": "28-Aug-2026 23:01:34"}
+        n = normalize_local_trip(arrived)
+        assert n["ata"] == "28-Aug-2026 23:01:34"
+        assert n["trip_closing_dt"] == "28-Aug-2026 23:01:34"
+
+    def test_na_ata_leaves_both_stamps_unset(self):
+        n = normalize_local_trip(LOCAL_ROW)
+        assert n["ata"] is None
+        assert n["trip_closing_dt"] is None
+
+    def test_delivery_date_is_preserved_but_not_a_stamp(self):
+        n = normalize_local_trip(LOCAL_ROW)
+        assert n["delivery_date"] == "28-Aug-2026 18:37:00"
+
+    def test_metrics_keys_pass_through_to_the_metrics_mapper(self):
+        """transit_time / plant_vivo / material_desc already share their names
+        with the zonal feed, so they must survive normalisation unrenamed."""
+        m = map_metrics_row(normalize_local_trip(LOCAL_ROW), 767942)
+        assert m["i_transit_time_min"] == 264
+        assert m["s_ship_to_address"].startswith("CRM Complex Bara")
+        assert m["i_cne_pin"] == 831009
+
+    def test_round_trip_through_map_trip_row(self):
+        row = map_trip_row(normalize_local_trip(LOCAL_ROW, cnr_id=540))
+        assert row["i_trip_no"] == 767942
+        assert row["s_trip_scope"] == "LOCAL"
+        assert row["s_dest_node_name"] == "CRM BARA"     # not 'CRM BARA ( C036 )'
+        assert row["i_trans_id"] == "0000015806"
+        assert row["s_asset_id"] == "JH05DG1903"
+        assert row["i_cnr_id"] == 540
+        assert row["s_driver_name"] is None              # 'N/A' is a sentinel
+        assert row["i_ext_geo_id"] == 669
+        assert row["c_trip_status"] == "Close"
