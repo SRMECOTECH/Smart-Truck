@@ -669,7 +669,7 @@ def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = Tr
 
     summary = {"trips_upserted": 0, "consignors_upserted": 0,
                "gps_inserted": 0, "gps_skipped": 0,
-               "legacy_trips_synced": 0, "errors": []}
+               "legacy_trips_synced": 0, "scope_conflicts": 0, "errors": []}
     # Entities touched this ingest — drives the incremental summary refresh so we
     # only rebuild what changed, without losing anything.
     affected = {"driver_ids": set(), "vehicle_ids": set(),
@@ -681,6 +681,24 @@ def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = Tr
                 trip_no = trip_row["i_trip_no"]
                 if trip_no is None:
                     summary["errors"].append("Block skipped: no trip_no")
+                    continue
+
+                # A trip number may not change feed. The zonal and local
+                # sequences are ~28M apart so this should never fire, but
+                # i_trip_no is a bare PK and an upsert would silently destroy
+                # the other feed's row. Skip the block, keep the run going —
+                # one anomaly must not stop a 500-trip window, and must not
+                # pass unnoticed either.
+                cur.execute("SELECT s_trip_scope FROM tta_trips WHERE i_trip_no = %s",
+                            (trip_no,))
+                existing = cur.fetchone()
+                if existing and existing["s_trip_scope"] != trip_row["s_trip_scope"]:
+                    msg = (f"Trip {trip_no} skipped: scope conflict "
+                           f"({existing['s_trip_scope']} stored, "
+                           f"{trip_row['s_trip_scope']} incoming)")
+                    logger.error(msg)
+                    summary["scope_conflicts"] += 1
+                    summary["errors"].append(msg)
                     continue
 
                 # 1. Consignor (FK target) — both id and name, as required

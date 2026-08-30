@@ -70,3 +70,68 @@ def test_migration_is_idempotent(conn):
     result = _apply_sql_file(conn, "add_trip_scope.sql")
     assert result["applied"] == 0, f"re-apply added statements: {result}"
     assert result["skipped"] > 0, f"re-apply skipped nothing: {result}"
+
+
+class TestScopeGuard:
+    """A trip number may not change scope. The two upstream sequences are far
+    apart today, but nothing in the schema enforces it, and a silent overwrite
+    would destroy one feed's row."""
+
+    def test_conflicting_scope_is_skipped_not_overwritten(self, conn):
+        from backend.app.services.tta_ingestion import ingest_blocks
+
+        trip_no = 999999999
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
+            cur.execute(
+                "INSERT INTO tta_trips (i_trip_no, s_trip_scope, s_asset_id) "
+                "VALUES (%s, 'ZONAL', 'TESTVEH')", (trip_no,))
+        conn.commit()
+        try:
+            summary = ingest_blocks(conn, [{
+                "vehicle": "OTHERVEH",
+                "trip": {"trip_no": trip_no, "vehicle_no": "OTHERVEH",
+                         "s_trip_scope": "LOCAL"},
+                "gps": [],
+            }], refresh_waypoint_registry=False)
+
+            assert summary["scope_conflicts"] == 1
+            assert any("scope" in e.lower() for e in summary["errors"])
+
+            with conn.cursor() as cur:
+                cur.execute("SELECT s_trip_scope, s_asset_id FROM tta_trips "
+                            "WHERE i_trip_no = %s", (trip_no,))
+                row = cur.fetchone()
+            assert row["s_trip_scope"] == "ZONAL"
+            assert row["s_asset_id"] == "TESTVEH", "the existing row was overwritten"
+        finally:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
+                cur.execute("DELETE FROM trips WHERE dispatch_entry_no = %s", (str(trip_no),))
+            conn.commit()
+
+    def test_same_scope_still_upserts(self, conn):
+        """The guard must not block a normal re-sync of the same trip."""
+        from backend.app.services.tta_ingestion import ingest_blocks
+
+        trip_no = 999999998
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
+        conn.commit()
+        try:
+            for vehicle in ("VEH1", "VEH2"):
+                summary = ingest_blocks(conn, [{
+                    "vehicle": vehicle,
+                    "trip": {"trip_no": trip_no, "vehicle_no": vehicle},
+                    "gps": [],
+                }], refresh_waypoint_registry=False)
+                assert summary["scope_conflicts"] == 0
+            with conn.cursor() as cur:
+                cur.execute("SELECT s_asset_id FROM tta_trips WHERE i_trip_no = %s",
+                            (trip_no,))
+                assert cur.fetchone()["s_asset_id"] == "VEH2"
+        finally:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
+                cur.execute("DELETE FROM trips WHERE dispatch_entry_no = %s", (str(trip_no),))
+            conn.commit()
