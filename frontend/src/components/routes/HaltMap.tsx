@@ -37,6 +37,7 @@ export default function HaltMap({ halts, origin, destination, selected, onSelect
       maxZoom: 19, attribution: '&copy; OpenStreetMap &copy; CARTO' }).addTo(map);
     mapRef.current = map;
     layerRef.current = L.layerGroup().addTo(map);
+    fittedFor.current = null;   // a new map (remount, StrictMode re-run) has not been fitted yet
     return () => { map.remove(); mapRef.current = null; };
   }, []);
 

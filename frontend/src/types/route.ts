@@ -141,12 +141,42 @@ export interface LaneHalts {
   unusual_recurring: number;
 }
 
+export interface RouteVariant {
+  id: string;
+  trips: number;
+  share_pct: number;
+  medoid_trip: number;
+  median_transit_hours: number | null;
+  median_km: number | null;
+  median_index: number | null;
+  reliability: number | null;
+  score: number;
+  best: boolean;
+  fastest: boolean;
+  shortest: boolean;
+  landmarks: string[];
+  summary: string;
+  polyline: [number, number][] | null;
+}
+
+export interface LaneRoutes {
+  complete_trips: number;
+  incomplete_trips: number;
+  no_landmark_trips: number;
+  variants: RouteVariant[];
+  by_carrier: { name: string; trips: number; shares: Record<string, number>; dominant: string;
+                best_route_pct: number; time_lost_hours: number | null }[];
+  rules: { enroute: [number, number]; common_share: number; merge_jaccard: number; min_trips: number;
+           weights: { speed: number; km: number; reliability: number } };
+}
+
 export interface LaneAnalysis {
   lane: { origin: string; destination: string; scopes: Record<string, number>; first_trip: string; last_trip: string };
   window: { date_from: string; date_to: string };
   baselines: Record<string, LaneBaseline>;
   overview: LaneStats & { transporters: number };
   halts: LaneHalts;
+  routes: LaneRoutes;
   transporters: LaneTransporter[];
   best: string | null;
   worst: string | null;

@@ -5,7 +5,8 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from backend.app.services import route_insights
-from backend.app.services.route_insights import classify_halts, lane_analysis, lane_baseline, lane_trips
+from backend.app.services.route_insights import (build_variants, classify_halts, lane_analysis,
+                                                 lane_baseline, lane_trips)
 from backend.app.services.trip_route import line_haul, summarize_route
 
 
@@ -159,3 +160,33 @@ def test_unusual_halts_skip_known_places_short_stops_and_ordinary_night_rests():
     unusual = s[s["unusual"]]
     assert sorted(zip(unusual["i_trip_no"], unusual["d_duration_min"])) == [(1, 240), (1, 420), (1, 2300)]
     assert set(s.loc[s["d_duration_min"] == 420, "halt_type"]) == {"Night rest"}
+
+
+def test_route_variants_ignore_dispatch_gates_and_incomplete_trails():
+    origin, dest = (22.80, 86.20), (24.00, 85.00)
+    routes, trips = [], []
+
+    def trip(tid, via, hours, first=origin, last=dest, arrived=True):
+        # a different plant gate at km 1 on every trip must not split the road
+        marks = [[f"GATE {tid}", 1.0]] + [[n, km] for n, km in zip(via, (20.0, 50.0, 80.0))] + [["DEST YARD", 99.0]]
+        routes.append({"i_trip_no": tid, "d_km": 100.0, "j_landmarks": json.dumps(marks),
+                       "first_pt": json.dumps(list(first)), "last_pt": json.dumps(list(last))})
+        dept = datetime(2026, 9, 1) + timedelta(hours=tid)
+        trips.append({"trip_id": tid, "transporter": "T1" if tid % 2 else "T2",
+                      "ata_dt": dept + timedelta(hours=hours) if arrived else None,
+                      "transit_hours": hours, "yardstick_hours": 12.0})
+
+    for i in range(6):
+        trip(i, ["XA", "XB", "XC"], 10.0)             # fast road
+        trip(10 + i, ["PA", "PB", "PC"], 14.0)        # slow road
+    trip(30, ["XA", "XB", "XC"], 9.0, first=(21.0, 88.0))   # trail starts 250 km away: incomplete
+    trip(31, ["ZA", "ZB", "ZC"], 1.0, arrived=False)        # never arrived: ignored entirely
+
+    b = build_variants(pd.DataFrame(routes), pd.DataFrame(trips), origin, dest)
+    assert [v["trips"] for v in b["variants"]] == [6, 6]
+    best, other = b["variants"]
+    assert best["landmarks"] == ["XA", "XB", "XC"] and best["best"] and best["fastest"]
+    assert other["landmarks"] == ["PA", "PB", "PC"]
+    assert best["score"] < other["score"]
+    assert b["incomplete_trips"] == 1 and b["complete_trips"] == 12
+    assert 31 not in b["assignment"]

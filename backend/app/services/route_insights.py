@@ -41,6 +41,23 @@ NIGHT_REST_MAX_MIN = 600
 # can split one lay-by in two); use gps_stop_clusters ids if that matters.
 REUSE_CELL_DEG = 0.0025
 UNUSUAL_LIST_CAP = 300
+
+# Route variants (Phase 3). A trip's signature is the ordered named places it
+# passed EN ROUTE — between 10% and 90% of its own line-haul km, so which plant
+# gate it left from does not split the lane — keeping names seen on >= 20% of
+# the lane's complete traces. Signatures sharing >= 60% of their places merge.
+# Measured 2026-10-03: without the en-route cut, RUDRAPUR split into 17 variants
+# by dispatch gate; with it, 2 real roads (via Aurangabad vs via Varanasi).
+ENROUTE_FROM, ENROUTE_TO = 0.10, 0.90
+COMMON_PLACE_SHARE = 0.20
+MERGE_JACCARD = 0.60
+VARIANT_MIN_TRIPS = 5
+LANDMARK_CAP = 8
+# A trace is complete when it starts and ends this close to the lane endpoints.
+COMPLETE_TOL_M, COMPLETE_TOL_SHARE = 5000, 0.10
+VARIANT_SHOWN = 4            # variants drawn and returned with a polyline
+# Route score weights (lower is better): speed, distance, predictability.
+ROUTE_W_SPEED, ROUTE_W_KM, ROUTE_W_RELIABILITY = 0.50, 0.25, 0.25
 RANK_MIN_TRIPS = 5         # valid trips in the window before a carrier is ranked
 DETENTION_BREACH_H = 4.0     # the 240 min benchmark tta_plant_delay already uses
 # Provider moving + stoppage must reconcile with transit within this, or the
@@ -136,7 +153,7 @@ def _load_halts(conn, win: pd.DataFrame):
     extracted = {r["i_trip_no"] for r in _chunked(
         conn, "SELECT i_trip_no FROM gps_stop_extract_log WHERE i_trip_no IN ({ph})", ids)}
     routes = pd.DataFrame(_chunked(conn, """
-        SELECT i_trip_no, d_km,
+        SELECT i_trip_no, d_km, j_landmarks,
                JSON_EXTRACT(j_polyline, '$[0]') AS first_pt,
                JSON_EXTRACT(j_polyline, '$[last]') AS last_pt
         FROM tta_trip_route WHERE i_raw_pings > 0 AND i_trip_no IN ({ph})""", ids))
@@ -297,6 +314,175 @@ def _stats(sub: pd.DataFrame) -> dict:
     }
 
 
+def _collapse(seq) -> tuple:
+    out = []
+    for x in seq:
+        if not out or out[-1] != x:
+            out.append(x)
+    return tuple(out)
+
+
+def build_variants(routes: pd.DataFrame, win: pd.DataFrame, origin_pt, dest_pt) -> dict:
+    """Group a lane's complete line-haul traces into route variants and score them.
+
+    routes: i_trip_no, d_km, j_landmarks, first_pt, last_pt (JSON strings).
+    win: trip_id, transporter, ata_dt, transit_hours, yardstick_hours.
+    Score (lower is better), each term relative to the best variant:
+      0.50 * median transit index / min  +  0.25 * median km / min
+      + 0.25 * (P90 / P50 of the transit index)          -- predictability
+    Transit index (transit / the trip's feed yardstick) keeps LOCAL and ZONAL
+    trips on one scale, as the carrier ranking does.
+    """
+    import json
+    empty = {"complete_trips": 0, "incomplete_trips": 0, "no_landmark_trips": 0,
+             "variants": [], "assignment": {}}
+    # Arrived trips only. A trip closed without arriving still has a trace that
+    # can end near the destination; on SANAND 21 of 47 "complete" traces were
+    # such trips, and they skewed which places count as common and split the 26
+    # real journeys into groups too small to score.
+    arrived = win.loc[win["ata_dt"].notna() & win["transit_hours"].notna(), "trip_id"]
+    if not routes.empty:
+        routes = routes[routes["i_trip_no"].isin(arrived)]
+    if routes.empty or origin_pt is None or dest_pt is None:
+        return {**empty, "incomplete_trips": int(len(routes))}
+
+    span = float(_dist_m(pd.Series([origin_pt[0]]), pd.Series([origin_pt[1]]), dest_pt).iloc[0])
+    tol = max(COMPLETE_TOL_M, COMPLETE_TOL_SHARE * span)
+    first = routes["first_pt"].map(json.loads)
+    last = routes["last_pt"].map(json.loads)
+    near_o = _dist_m(pd.Series([p[0] for p in first], index=routes.index),
+                     pd.Series([p[1] for p in first], index=routes.index), origin_pt) <= tol
+    near_d = _dist_m(pd.Series([p[0] for p in last], index=routes.index),
+                     pd.Series([p[1] for p in last], index=routes.index), dest_pt) <= tol
+    complete = routes[near_o & near_d]
+
+    seqs = {}
+    for r in complete.itertuples():
+        km = float(r.d_km or 0)
+        seqs[r.i_trip_no] = [m[0] for m in json.loads(r.j_landmarks or "[]")
+                             if km and ENROUTE_FROM * km <= m[1] <= ENROUTE_TO * km]
+    freq = pd.Series([x for s in seqs.values() for x in set(s)]).value_counts()
+    common = set(freq[freq >= COMMON_PLACE_SHARE * max(len(seqs), 1)].index)
+    sigs = {t: _collapse(x for x in s if x in common) for t, s in seqs.items()}
+
+    # greedy merge, biggest signature first: each joins the first variant it
+    # shares >= MERGE_JACCARD of its places with
+    groups = []
+    for sig, n in pd.Series(list(sigs.values())).value_counts().items():
+        if not sig:
+            continue
+        s = set(sig)
+        g = next((g for g in groups if len(s & g["set"]) / len(s | g["set"]) >= MERGE_JACCARD), None)
+        if g:
+            g["sigs"].add(sig)
+        else:
+            groups.append({"set": s, "sig": sig, "sigs": {sig}})
+    # Landmarks shown for a group: its founding signature, thinned to the most
+    # travelled places in road order. Groups that would SHOW the same line are
+    # one route to the reader, so they merge (DHENKANAL had two "different"
+    # variants differing only in places the 8-name summary drops).
+    shown = {}
+    for g in groups:
+        names = list(g["sig"])
+        if len(names) > LANDMARK_CAP:
+            keep = set(freq.reindex(names).nlargest(LANDMARK_CAP).index)
+            names = [n for n in names if n in keep]
+        key = tuple(names)
+        if key in shown:
+            shown[key]["sigs"] |= g["sigs"]
+        else:
+            shown[key] = {**g, "names": names}
+    groups = list(shown.values())
+    assignment = {t: i for t, sig in sigs.items() if sig
+                  for i, g in enumerate(groups) if sig in g["sigs"]}
+
+    trips = win.set_index("trip_id")
+    km = complete.set_index("i_trip_no")["d_km"].astype(float)
+    variants = []
+    for i, g in enumerate(groups):
+        ids = [t for t, v in assignment.items() if v == i]
+        sub = trips.loc[trips.index.intersection(ids)]
+        sub = sub[sub["ata_dt"].notna() & sub["transit_hours"].notna()]
+        if len(sub) < VARIANT_MIN_TRIPS:
+            continue
+        idx = (sub["transit_hours"] / sub["yardstick_hours"]).dropna()
+        t = sub["transit_hours"]
+        medoid = int((t - t.median()).abs().idxmin())
+        names = g["names"]
+        variants.append({
+            "trips": int(len(sub)), "trip_ids": sub.index.tolist(), "medoid_trip": medoid,
+            "median_transit_hours": _rnd(t.median(), 2),
+            "median_km": _rnd(km.reindex(sub.index).median(), 1),
+            "median_index": float(idx.median()) if len(idx) else None,
+            "reliability": float(idx.quantile(0.9) / idx.median()) if len(idx) and idx.median() else None,
+            "landmarks": names,
+        })
+    if variants:
+        # speed term on the transit index; on raw hours if no feed has a yardstick
+        speed = "median_index" if all(v["median_index"] for v in variants) else "median_transit_hours"
+        best_speed = min((v[speed] for v in variants if v[speed]), default=1) or 1
+        best_km = min((v["median_km"] for v in variants if v["median_km"]), default=1) or 1
+        total = sum(v["trips"] for v in variants)
+        for v in variants:
+            v["share_pct"] = _rnd(100 * v["trips"] / total, 1)
+            v["score"] = _rnd(ROUTE_W_SPEED * (v[speed] or np.inf) / best_speed
+                              + ROUTE_W_KM * (v["median_km"] or np.inf) / best_km
+                              + ROUTE_W_RELIABILITY * (v["reliability"] or np.inf), 3)
+            v["reliability"] = _rnd(v["reliability"], 2)
+            v["median_index"] = _rnd(v["median_index"], 3)
+        variants.sort(key=lambda v: v["score"])
+        fastest = min(variants, key=lambda v: v["median_transit_hours"] or np.inf)
+        shortest = min(variants, key=lambda v: v["median_km"] or np.inf)
+        for n, v in enumerate(variants):
+            v["id"] = chr(ord("A") + n)
+            v["best"], v["fastest"], v["shortest"] = n == 0, v is fastest, v is shortest
+    keep_ids = {t: v["id"] for v in variants for t in v.pop("trip_ids")}
+    return {"complete_trips": int(len(complete)),
+            "incomplete_trips": int(len(routes) - len(complete)),
+            "no_landmark_trips": int(sum(1 for s in sigs.values() if not s)),
+            "variants": variants, "assignment": keep_ids}
+
+
+def _route_sections(conn, built: dict, win: pd.DataFrame, lane: dict) -> dict:
+    """Variants + one-line landmark summary + polylines + carrier route choice."""
+    import json
+    variants = built["variants"]
+    medoids = [v["medoid_trip"] for v in variants[:VARIANT_SHOWN]]
+    lines = {r["i_trip_no"]: json.loads(r["j_polyline"]) for r in _chunked(
+        conn, "SELECT i_trip_no, j_polyline FROM tta_trip_route WHERE i_trip_no IN ({ph})", medoids)} \
+        if medoids else {}
+    for v in variants:
+        v["polyline"] = lines.get(v["medoid_trip"])
+        hrs_txt = (f"~{int(v['median_transit_hours'])} h {round(v['median_transit_hours'] % 1 * 60)} m"
+                   if v["median_transit_hours"] is not None else "")
+        v["summary"] = (" → ".join([lane["origin"], *v["landmarks"], lane["destination"]])
+                        + f" · {v['median_km'] or '?'} km · {hrs_txt} (median) · {v['trips']} trips")
+
+    # carrier route choice over the trips that landed in a scored variant
+    a = pd.Series(built["assignment"], name="variant")
+    by_carrier = []
+    if len(a) and variants:
+        best = variants[0]
+        t = win.set_index("trip_id").join(a, how="inner")
+        t = t[t["ata_dt"].notna() & t["transit_hours"].notna()]
+        for name, g in t.dropna(subset=["transporter"]).groupby("transporter"):
+            shares = (100 * g["variant"].value_counts(normalize=True)).round(1)
+            by_carrier.append({
+                "name": name, "trips": int(len(g)),
+                "shares": {k: float(v) for k, v in shares.items()},
+                "dominant": shares.idxmax(),
+                "best_route_pct": float(shares.get(best["id"], 0.0)),
+                # carrier's own median transit vs the best route's median
+                "time_lost_hours": _rnd(g["transit_hours"].median() - best["median_transit_hours"], 2),
+            })
+        by_carrier.sort(key=lambda r: -r["trips"])
+    return {k: built[k] for k in ("complete_trips", "incomplete_trips", "no_landmark_trips")} | {
+        "variants": variants, "by_carrier": by_carrier,
+        "rules": {"enroute": [ENROUTE_FROM, ENROUTE_TO], "common_share": COMMON_PLACE_SHARE,
+                  "merge_jaccard": MERGE_JACCARD, "min_trips": VARIANT_MIN_TRIPS,
+                  "weights": {"speed": ROUTE_W_SPEED, "km": ROUTE_W_KM, "reliability": ROUTE_W_RELIABILITY}}}
+
+
 def _halt_sections(halts: pd.DataFrame, win: pd.DataFrame, origin_pt, dest_pt) -> dict:
     """Halt mix, hour-of-day profile (lane and per carrier, minutes per trip)
     and the unusual-halt fact list."""
@@ -396,8 +582,13 @@ def lane_analysis(conn, df: pd.DataFrame, origin: str, destination: str,
     # Halts (Phase 2): per-trip totals so _stats can sum them per carrier.
     stops, extracted, routes = (_load_halts(conn, win) if len(win)
                                 else (pd.DataFrame(), set(), pd.DataFrame()))
-    origin_pt = _endpoint(routes["first_pt"]) if len(routes) else None
-    dest_pt = _endpoint(routes["last_pt"]) if len(routes) else None
+    # Lane endpoints from ARRIVED trips' traces only: a trip closed without
+    # arriving ends wherever it was, and on SANAND those pulled the median
+    # "destination" far enough off that no real journey reached it.
+    arrived_routes = (routes[routes["i_trip_no"].isin(
+        win.loc[win["ata_dt"].notna(), "trip_id"])] if len(routes) else routes)
+    origin_pt = _endpoint(arrived_routes["first_pt"]) if len(arrived_routes) else None
+    dest_pt = _endpoint(arrived_routes["last_pt"]) if len(arrived_routes) else None
     halts = classify_halts(stops, win, origin_pt, dest_pt)
     if len(halts):
         per_trip = halts.assign(_u_min=halts["d_duration_min"].where(halts["unusual"], 0.0)).groupby(
@@ -431,6 +622,8 @@ def lane_analysis(conn, df: pd.DataFrame, origin: str, destination: str,
         "baselines": baselines,
         "overview": overview,
         "halts": _halt_sections(halts, win, origin_pt, dest_pt),
+        "routes": _route_sections(conn, build_variants(routes, win, origin_pt, dest_pt), win,
+                                  {"origin": lane["origin"].iloc[0], "destination": lane["destination"].iloc[0]}),
         "transporters": ranking,
         "best": ranked[0]["name"] if ranked else None,
         "worst": ranked[-1]["name"] if len(ranked) > 1 else None,

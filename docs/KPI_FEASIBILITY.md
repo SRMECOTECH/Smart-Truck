@@ -2445,6 +2445,31 @@ Why the rule reads this way *(measured 2026-10-03)*:
 Ranking gains its 10% unusual-halts axis (`unusual_per_100_trips`, lower is better); per-carrier
 `unusual_index` = carrier rate ÷ lane rate, flagged above 1.5.
 
+#### Phase 3 — best route and route choice *(2026-10-03)*
+
+- **Signature** = ordered `s_wpnt1` names the line haul passed within 2 km, kept only between 10%
+  and 90% of the trip's own km and only if seen on ≥ 20% of the lane's complete traces; ≥ 60%
+  shared places merge; variants that would *display* the same 8-name line merge.
+- **Only arrived trips with complete traces** (start/end within max(5 km, 10% of span) of the lane
+  endpoints, which are themselves taken from arrived trips only). Variants need 5+ trips.
+- **Score** (lower is better) = 0.50 × median transit index ÷ best + 0.25 × median km ÷ best +
+  0.25 × P90/P50 of the index. Map line = the variant's medoid trip's own track.
+- **Route choice per carrier**: share on each variant, share on the best, and time lost = the
+  carrier's median transit − the best variant's median.
+
+Measured on the way *(2026-10-03)*:
+
+- **Plant gates split lanes.** Using every landmark, RUDRAPUR had 17 variants, GAMHARIA 50 and
+  CRM BARA 84, differing mainly by the dispatch gate. The en-route cut fixes the long hauls.
+- **Never-arrived trips poison both endpoint and signature.** On SANAND 21 of 47 "complete"
+  traces were trips closed without arriving; they skewed the common-place set and pulled the
+  median destination point away until no real journey reached it.
+- JAMSHEDPUR → DHENKANAL (Aug–Sep): **A** via Baharagora / Baripada, 130 trips, 455 km, median
+  50 h 23 m; **B** via Karanjia / Anandpur, 42 trips, 392 km (shortest) but 66 h 20 m. SUPER SONIC
+  runs 61% of its trips on B and loses 16 h 49 m against A.
+- City lanes still fragment into street-level variants (GAMHARIA: 8 scored); their transit is
+  mostly in-plant waiting, so the page says route choice explains little there.
+
 ---
 
 ## Maintaining this file

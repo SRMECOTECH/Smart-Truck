@@ -7,6 +7,7 @@ import KPICard from '../components/ui/KPICard';
 import ChartCard from '../components/ui/ChartCard';
 import Spinner from '../components/ui/Spinner';
 import HaltMap from '../components/routes/HaltMap';
+import RouteMap, { VARIANT_COLORS } from '../components/routes/RouteMap';
 import { useApi } from '../hooks/useApi';
 import { getLane } from '../services/routes';
 import { formatNumber, formatPercent, formatDuration, formatDistance, formatSpeed, rateKpiColor, rateTextClass } from '../lib/formatters';
@@ -62,11 +63,12 @@ export default function RouteDetail() {
   const [params, setParams] = useSearchParams();
   const tab = (TABS.some(t => t.key === params.get('tab')) ? params.get('tab') : 'overview') as Tab;
   const setTab = (t: Tab) => setParams(p => { p.set('tab', t); return p; }, { replace: true });
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
+  const [from, setFrom] = useState(params.get('from') ?? '');   // ?from=&to= share a window
+  const [to, setTo] = useState(params.get('to') ?? '');
   const [scope, setScope] = useState('');
   const [carrier, setCarrier] = useState('');
   const [haltSel, setHaltSel] = useState<number | null>(null);
+  const [routeSel, setRouteSel] = useState<string | null>(null);
 
   const { data, loading, error } = useApi<LaneAnalysis>(
     () => getLane({ origin: o, destination: d, date_from: from, date_to: to, trip_scope: scope }),
@@ -132,6 +134,59 @@ export default function RouteDetail() {
             <KPICard label="Avg Delay When Late" value={hrs(ov.avg_delay_when_late_hours)} icon={AlertTriangle} color="amber"
               info={{ what: 'How far over the baseline late trips ran, on average.', formula: 'avg(transit − baseline | transit > baseline)' }} />
           </div>
+
+          {(() => {
+            const r = data.routes;
+            const best = r.variants[0];
+            return (
+              <div className="mb-6">
+                <ChartCard title="Best route"
+                  explain={`Trips grouped by the named places they passed en route (between ${r.rules.enroute[0] * 100}% and ${r.rules.enroute[1] * 100}% of the trip, so the plant gate doesn't count). Score = ${r.rules.weights.speed * 100}% speed + ${r.rules.weights.km * 100}% distance + ${r.rules.weights.reliability * 100}% predictability (P90 ÷ P50), each relative to the best route; lower is better. Routes need ${r.rules.min_trips}+ arrived trips. Based on ${formatNumber(r.complete_trips)} complete GPS trails${r.incomplete_trips ? `; ${formatNumber(r.incomplete_trips)} partial trails left out` : ''}.`}>
+                  {best ? (
+                    <>
+                      <p className="text-sm text-emerald-300 bg-emerald-950/40 border border-emerald-900/50 rounded-lg px-4 py-3 mb-4 leading-relaxed">
+                        <span className="font-semibold">Route {best.id}:</span> {best.summary}
+                      </p>
+                      <RouteMap variants={r.variants} origin={data.halts.origin_point} destination={data.halts.destination_point} highlight={routeSel} />
+                      <div className="overflow-x-auto mt-4">
+                        <table className="w-full text-sm">
+                          <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                            {['Route', 'Via', 'Trips', 'Share', 'Median transit', 'Median km', 'Predictability', 'Score'].map(c =>
+                              <th key={c} className={`px-3 py-2 ${['Route', 'Via'].includes(c) ? 'text-left' : 'text-right'}`}>{c}</th>)}
+                          </tr></thead>
+                          <tbody>
+                            {r.variants.map((v, i) => (
+                              <tr key={v.id} onClick={() => setRouteSel(routeSel === v.id ? null : v.id)}
+                                className={`border-b border-gray-800/50 cursor-pointer ${routeSel === v.id ? 'bg-blue-900/30' : 'hover:bg-gray-800/50'}`}>
+                                <td className="px-3 py-2 whitespace-nowrap">
+                                  <span className="inline-block w-3 h-3 rounded-full mr-2 align-middle" style={{ background: VARIANT_COLORS[i % VARIANT_COLORS.length] }} />
+                                  <span className="text-gray-200 font-medium">{v.id}</span>
+                                  {[v.best && 'best', v.fastest && 'fastest', v.shortest && 'shortest'].filter(Boolean).map(f =>
+                                    <span key={f as string} className="ml-1.5 text-[10px] uppercase tracking-wide text-emerald-400">{f}</span>)}
+                                </td>
+                                <td className="px-3 py-2 text-gray-400 text-xs">{v.landmarks.join(' → ') || '—'}</td>
+                                <td className="px-3 py-2 text-right text-gray-300">{formatNumber(v.trips)}</td>
+                                <td className="px-3 py-2 text-right text-gray-400">{formatPercent(v.share_pct)}</td>
+                                <td className="px-3 py-2 text-right text-gray-300">{hrs(v.median_transit_hours)}</td>
+                                <td className="px-3 py-2 text-right text-gray-300">{formatDistance(v.median_km)}</td>
+                                <td className="px-3 py-2 text-right text-gray-300">{idx(v.reliability)}</td>
+                                <td className="px-3 py-2 text-right text-white font-medium">{v.score.toFixed(2)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      {localOnly && <p className="text-xs text-gray-500 mt-3">On short city lanes transit time is mostly waiting inside the plants, so the route choice explains little of it.</p>}
+                    </>
+                  ) : (
+                    <p className="text-sm text-gray-500 py-6 text-center">
+                      Not enough complete GPS trails in this window to compare routes ({formatNumber(r.complete_trips)} complete; each route needs {r.rules.min_trips}+ arrived trips). Try a wider date range.
+                    </p>
+                  )}
+                </ChartCard>
+              </div>
+            );
+          })()}
 
           <ChartCard title="Baseline TAT per feed" explain="P85 of arrived-trip transit over the 90 days before the window. Each feed is graded against its own baseline.">
             <div className="flex gap-4 flex-wrap">
@@ -210,6 +265,45 @@ export default function RouteDetail() {
               </table>
             </div>
           </ChartCard>
+
+          {data.routes.variants.length > 0 && (
+            <div className="mt-6">
+              <ChartCard title="Route choice by transporter"
+                explain={`Share of each carrier's trips on each route. "Best route" = share on route ${data.routes.variants[0].id}. Time lost = the carrier's median transit minus route ${data.routes.variants[0].id}'s median (negative = faster).`}>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                      <th className="px-3 py-2 text-left">Transporter</th>
+                      <th className="px-3 py-2 text-right">Trips</th>
+                      <th className="px-3 py-2 text-left">Route mix</th>
+                      <th className="px-3 py-2 text-right">On best route</th>
+                      <th className="px-3 py-2 text-right">Time lost</th>
+                    </tr></thead>
+                    <tbody>
+                      {data.routes.by_carrier.map(c => (
+                        <tr key={c.name} onClick={() => setCarrier(c.name === carrier ? '' : c.name)}
+                          className={`border-b border-gray-800/50 cursor-pointer ${c.name === carrier ? 'bg-blue-900/30' : 'hover:bg-gray-800/50'}`}>
+                          <td className="px-3 py-2 text-gray-200">{c.name}</td>
+                          <td className="px-3 py-2 text-right text-gray-300">{formatNumber(c.trips)}</td>
+                          <td className="px-3 py-2 min-w-48">
+                            <div className="flex h-3 rounded overflow-hidden bg-gray-800" title={Object.entries(c.shares).map(([k, v]) => `${k}: ${v}%`).join(' · ')}>
+                              {data.routes.variants.map((v, i) => c.shares[v.id] ? (
+                                <div key={v.id} style={{ width: `${c.shares[v.id]}%`, background: VARIANT_COLORS[i % VARIANT_COLORS.length] }} />
+                              ) : null)}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-right"><span className={rateTextClass(c.best_route_pct, 80, 50)}>{formatPercent(c.best_route_pct)}</span></td>
+                          <td className={`px-3 py-2 text-right ${(c.time_lost_hours ?? 0) > 0 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                            {c.time_lost_hours == null ? '—' : `${c.time_lost_hours > 0 ? '+' : c.time_lost_hours < 0 ? '−' : ''}${hrs(Math.abs(c.time_lost_hours))}`}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </ChartCard>
+            </div>
+          )}
         </>
       )}
 
