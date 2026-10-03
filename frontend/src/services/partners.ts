@@ -28,6 +28,7 @@ export interface PartnerDetail {
 export interface ConsigneeRow {
   consignee: string; trips: number; total_km: number | null; avg_speed: number | null;
   avg_duration_min: number | null; otd_pct: number | null; avg_delay_min: number | null;
+  otd_known_trips: number;
   destinations: number; vehicles: number; drivers: number; last_trip: string | null;
 }
 export interface ConsignorRow {

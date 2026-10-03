@@ -7,6 +7,7 @@ import KPICard from '../components/ui/KPICard';
 import BarChart from '../components/charts/BarChart';
 import HeatLayerMap from '../components/tta/HeatLayerMap';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import {
   getTTANetworkWaypoints, getTTAHeatmap, getTTAWaypointHours, getTTAStates,
   getTTAMaintenanceStatus,
@@ -25,6 +26,7 @@ function heatColor(v: number, max: number): string {
 
 export default function TTANetwork() {
   const [heatMode, setHeatMode] = useState<'all' | 'stops'>('all');
+  const drill = useKpiDrill();
 
   const { data: wp, loading: wpLoading } = useApi(() => getTTANetworkWaypoints(25));
   const { data: heat, loading: heatLoading } = useApi(() => getTTAHeatmap(heatMode), [heatMode]);
@@ -39,11 +41,19 @@ export default function TTANetwork() {
       {/* Fleet KPIs */}
       {wp?.kpis && (
         <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
-          <KPICard label="GPS Pings" value={formatNumber(wp.kpis.pings)} icon={Radar} color="blue" />
-          <KPICard label="Waypoints Seen" value={formatNumber(wp.kpis.waypoints)} icon={MapPin} color="purple" />
-          <KPICard label="States Covered" value={wp.kpis.states} icon={Landmark} color="cyan" />
-          <KPICard label="Trips Tracked" value={formatNumber(wp.kpis.trips)} icon={Flame} color="green" />
-          <KPICard label="Vehicles" value={formatNumber(wp.kpis.vehicles)} icon={Radar} color="amber" />
+          {/* Ping/trip/vehicle volumes drill to the per-waypoint aggregate —
+              there are millions of individual pings, so the aggregate is the
+              meaningful level down. */}
+          <KPICard label="GPS Pings" value={formatNumber(wp.kpis.pings)} icon={Radar} color="blue"
+            drillLabel="See where the pings come from" onDrill={() => drill('network.pings')} />
+          <KPICard label="Waypoints Seen" value={formatNumber(wp.kpis.waypoints)} icon={MapPin} color="purple"
+            drillLabel="List the waypoints" onDrill={() => drill('network.waypoints')} />
+          <KPICard label="States Covered" value={wp.kpis.states} icon={Landmark} color="cyan"
+            drillLabel="List the states" onDrill={() => drill('network.states')} />
+          <KPICard label="Trips Tracked" value={formatNumber(wp.kpis.trips)} icon={Flame} color="green"
+            drillLabel="See the busiest waypoints" onDrill={() => drill('network.trips')} />
+          <KPICard label="Vehicles" value={formatNumber(wp.kpis.vehicles)} icon={Radar} color="amber"
+            drillLabel="See where vehicles are seen" onDrill={() => drill('network.vehicles')} />
         </div>
       )}
 

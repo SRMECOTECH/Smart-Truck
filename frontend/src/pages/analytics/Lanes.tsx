@@ -121,7 +121,7 @@ export default function Lanes() {
 
       <div className="grid lg:grid-cols-2 gap-6 mt-6">
         <ChartCard title="Slowest Corridors" icon={TrendingDown} iconColor="text-red-400"
-          explain="10 lowest average door-to-door speeds among lanes with ≥ 10 trips — very low km/h means excessive stopping and queuing, not slow driving.">
+          explain="10 lowest average moving speeds (GPS distance ÷ moving time, stops excluded) among lanes with ≥ 10 trips — low km/h here means slow roads or congestion while rolling; queuing and stop time are not in this number.">
           <HBarChart data={slowest} nameKey="name" valueKey="avg_speed_kmph" valueLabel="km/h" color="#ef4444" />
         </ChartCard>
         <ChartCard title="Most Behind Plan" icon={Scale} iconColor="text-orange-400"

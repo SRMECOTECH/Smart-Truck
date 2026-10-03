@@ -5,6 +5,7 @@ import KPICard from '../components/ui/KPICard';
 import Badge from '../components/ui/Badge';
 import Spinner from '../components/ui/Spinner';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { getVehicleDetail } from '../services/vehicles';
 import { formatNumber, formatPercent, formatSpeed, formatDistance, formatDuration, formatDateTime, rateKpiColor, rateBadgeVariant } from '../lib/formatters';
 import type { VehicleDetail as VehicleDetailType } from '../types/vehicle';
@@ -14,9 +15,12 @@ export default function VehicleDetail() {
   const navigate = useNavigate();
   const vehicleId = Number(id);
   const { data, loading } = useApi<VehicleDetailType>(() => getVehicleDetail(vehicleId), [vehicleId]);
+  // `entity.*` drills apply the same base filter the summary tables are built
+  // from, so the drawer counts exactly the trips these tiles counted.
+  const drill = useKpiDrill(undefined, { type: 'vehicle', id: vehicleId });
 
   if (loading) return <Spinner />;
-  if (!data) return <p className="text-gray-500">Vehicle not found</p>;
+  if (!data || !data.summary) return <p className="text-gray-500">Vehicle not found</p>;
 
   const s = data.summary;
 
@@ -32,10 +36,14 @@ export default function VehicleDetail() {
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <KPICard label="Total Trips" value={formatNumber(s.total_trips)} icon={Truck} color="blue" />
-        <KPICard label="Drivers Used" value={formatNumber(s.drivers_used)} icon={Users} color="green" />
-        <KPICard label="Avg Speed" value={formatSpeed(s.avg_speed_kmph)} icon={Gauge} color="cyan" />
-        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate, 60, 40)} />
+        <KPICard label="Total Trips" value={formatNumber(s.total_trips)} icon={Truck} color="blue"
+          drillLabel="List this vehicle's trips" onDrill={() => drill('entity.total_trips')} />
+        <KPICard label="Drivers Used" value={formatNumber(s.drivers_used)} icon={Users} color="green"
+          drillLabel="List the drivers" onDrill={() => drill('entity.drivers_used')} />
+        <KPICard label="Avg Speed" value={formatSpeed(s.avg_speed_kmph)} icon={Gauge} color="cyan"
+          drillLabel="See the fastest trips" onDrill={() => drill('entity.avg_speed_kmph')} />
+        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate, 60, 40)}
+          drillLabel="See the trips that missed ETA" onDrill={() => drill('entity.eta_success_rate')} />
       </div>
 
       {/* Distance Summary + Drivers */}
@@ -209,7 +217,7 @@ export default function VehicleDetail() {
                   <td className="px-3 py-2 text-gray-300">{t.destination_name}</td>
                   <td className="px-3 py-2 text-gray-400">{formatDateTime(t.trip_start)}</td>
                   <td className="px-3 py-2 text-right text-gray-300">{formatDuration(t.trip_duration_minutes)}</td>
-                  <td className="px-3 py-2 text-center"><Badge label={t.eta_met ? 'Yes' : 'No'} variant={t.eta_met ? 'success' : 'danger'} /></td>
+                  <td className="px-3 py-2 text-center"><Badge label={t.eta_met == null ? 'Unknown' : t.eta_met ? 'Yes' : 'No'} variant={t.eta_met == null ? 'neutral' : t.eta_met ? 'success' : 'danger'} /></td>
                   <td className="px-3 py-2 text-right text-gray-300">{formatSpeed(t.avg_speed_kmph)}</td>
                 </tr>
               ))}

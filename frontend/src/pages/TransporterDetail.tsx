@@ -11,6 +11,7 @@ import PageContainer from '../components/layout/PageContainer';
 import Spinner from '../components/ui/Spinner';
 import ChartCard from '../components/ui/ChartCard';
 import KPICard from '../components/ui/KPICard';
+import MiniKPI from '../components/ui/MiniKPI';
 import Badge from '../components/ui/Badge';
 import DonutChart from '../components/charts/DonutChart';
 import HistogramChart from '../components/charts/HistogramChart';
@@ -18,6 +19,7 @@ import MatrixHeatmap from '../components/charts/MatrixHeatmap';
 import GradePill, { otdClass } from '../components/transporters/GradePill';
 import { useApi } from '../hooks/useApi';
 import { useDateRange } from '../hooks/useDateRange';
+import { useDateKpiDrill } from '../hooks/useKpiDrill';
 import { useMinTrips } from '../hooks/useMinTrips';
 import DateRangeFilter from '../components/ui/DateRangeFilter';
 import { getTransporter, type MixRow } from '../services/transporters';
@@ -46,6 +48,9 @@ export default function TransporterDetail() {
   const { data, loading, error } = useApi(
     () => getTransporter(decoded, { date_from: from, date_to: to }, minTrips),
     [decoded, from, to, minTrips]);
+
+  // Scoped to this carrier over the same window the scorecard was computed for.
+  const drill = useDateKpiDrill(from, to, { type: 'transporter', id: decoded });
 
   const k = data?.kpis;
   const fleet = data?.fleet;
@@ -100,24 +105,39 @@ export default function TransporterDetail() {
 
           {/* Headline KPIs */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-4">
-            <KPICard label="Trips" value={formatNumber(k.trips)} icon={MapPin} color="blue" />
+            <KPICard label="Trips" value={formatNumber(k.trips)} icon={MapPin} color="blue"
+              drillLabel="List this carrier's trips" onDrill={() => drill('analytics.trips')} />
             <KPICard label="On-Time %" value={formatPercent(k.otd_pct)} icon={Target}
-              color={(k.otd_pct ?? 0) >= 90 ? 'green' : (k.otd_pct ?? 0) >= 80 ? 'amber' : 'red'} />
+              color={(k.otd_pct ?? 0) >= 90 ? 'green' : (k.otd_pct ?? 0) >= 80 ? 'amber' : 'red'}
+              drillLabel="See the trips that missed ETA" onDrill={() => drill('analytics.otd_pct')} />
+            {/* The composite score is a weighted blend of the metrics below it;
+                its most useful evidence is the OTD component that dominates it. */}
             <KPICard label="Composite Score" value={k.score != null ? k.score.toFixed(1) : '—'} icon={Scale}
-              color={(k.score ?? 0) >= 65 ? 'green' : (k.score ?? 0) >= 50 ? 'amber' : 'red'} />
-            <KPICard label="Distance" value={formatDistance(k.total_km)} icon={Truck} color="purple" />
+              color={(k.score ?? 0) >= 65 ? 'green' : (k.score ?? 0) >= 50 ? 'amber' : 'red'}
+              drillLabel="See the trips driving this score" onDrill={() => drill('analytics.otd_pct')} />
+            <KPICard label="Distance" value={formatDistance(k.total_km)} icon={Truck} color="purple"
+              drillLabel="See the longest hauls" onDrill={() => drill('analytics.total_km')} />
           </div>
           <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-3 mb-6">
-            <MiniStat icon={Clock} label="Avg transit" value={hrs(k.avg_transit_hours)} />
-            <MiniStat icon={CalendarClock} label="Vs plan"
-              value={k.schedule_variance_hours == null ? '—' : `${k.schedule_variance_hours > 0 ? '+' : ''}${k.schedule_variance_hours} h`}
-              tone={k.schedule_variance_hours == null ? undefined : k.schedule_variance_hours > 0 ? 'bad' : 'good'} />
-            <MiniStat icon={Clock} label="Detention" value={hrs(k.avg_detention_hours)} />
-            <MiniStat icon={TrendingUp} label="Dispatch lead" value={hrs(k.avg_dispatch_lead_hours)} />
-            <MiniStat icon={Satellite} label="GPS uptime" value={formatPercent(k.avg_gps_uptime)} />
-            <MiniStat icon={AlertTriangle} label="Alerts / trip" value={k.violations_per_trip?.toString() ?? '—'} />
-            <MiniStat icon={Truck} label="Vehicles" value={formatNumber(k.vehicles)} />
-            <MiniStat icon={Users} label="Drivers" value={formatNumber(k.drivers)} />
+            <MiniKPI icon={Clock} label="Avg transit" value={hrs(k.avg_transit_hours)}
+              drillLabel="See the slowest journeys" onDrill={() => drill('analytics.avg_transit_hours')} />
+            <MiniKPI icon={CalendarClock} label="Vs plan"
+              value={k.schedule_variance_hours == null ? null : `${k.schedule_variance_hours > 0 ? '+' : ''}${k.schedule_variance_hours} h`}
+              tone={k.schedule_variance_hours == null ? undefined : k.schedule_variance_hours > 0 ? 'bad' : 'good'}
+              drillLabel="Compare actual against planned transit"
+              onDrill={() => drill('analytics.avg_transit_hours')} />
+            <MiniKPI icon={Clock} label="Detention" value={hrs(k.avg_detention_hours)}
+              drillLabel="See the longest detentions" onDrill={() => drill('analytics.avg_detention_hours')} />
+            <MiniKPI icon={TrendingUp} label="Dispatch lead" value={hrs(k.avg_dispatch_lead_hours)}
+              drillLabel="See the longest lead times" onDrill={() => drill('analytics.avg_dispatch_lead_hours')} />
+            <MiniKPI icon={Satellite} label="GPS uptime" value={formatPercent(k.avg_gps_uptime)}
+              drillLabel="See the worst tracking coverage" onDrill={() => drill('analytics.avg_gps_uptime')} />
+            <MiniKPI icon={AlertTriangle} label="Alerts / trip" value={k.violations_per_trip?.toString() ?? null}
+              drillLabel="See the trips with violations" onDrill={() => drill('analytics.avg_violations_per_trip')} />
+            <MiniKPI icon={Truck} label="Vehicles" value={formatNumber(k.vehicles)}
+              drillLabel="List the vehicles" onDrill={() => drill('analytics.vehicles')} />
+            <MiniKPI icon={Users} label="Drivers" value={formatNumber(k.drivers)}
+              drillLabel="List the drivers" onDrill={() => drill('group.drivers')} />
           </div>
 
           {/* Assessment + benchmark */}
@@ -341,18 +361,6 @@ export default function TransporterDetail() {
 
 // ----------------------------------------------------------------------
 
-function MiniStat({ icon: Icon, label, value, tone }: { icon: any; label: string; value: string; tone?: 'good' | 'bad' }) {
-  const color = tone === 'good' ? 'text-emerald-400' : tone === 'bad' ? 'text-red-400' : 'text-white';
-  return (
-    <div className="bg-gray-900 rounded-xl border border-gray-800 p-3 flex items-center gap-2.5">
-      <Icon className="w-4 h-4 text-gray-500 shrink-0" />
-      <div className="min-w-0">
-        <p className={`text-sm font-bold leading-none truncate ${color}`}>{value}</p>
-        <p className="text-[10px] text-gray-500 mt-1 truncate">{label}</p>
-      </div>
-    </div>
-  );
-}
 
 interface BenchProps { label: string; mine: number | null; median: number | null; unit: string; lowerBetter: boolean }
 function BenchmarkRow({ label, mine, median, unit, lowerBetter }: BenchProps) {

@@ -8,20 +8,24 @@ import DataTable from '../../components/ui/DataTable';
 import HistogramChart from '../../components/charts/HistogramChart';
 import ECDFChart from '../../components/charts/ECDFChart';
 import BoxPlotChart from '../../components/charts/BoxPlotChart';
+import MiniKPI from '../../components/ui/MiniKPI';
 import { useApi } from '../../hooks/useApi';
+import { useTtaKpiDrill } from '../../hooks/useKpiDrill';
 import { useTTAFilters } from '../../components/tta/dashboard/FilterContext';
 import { getDashBoxplot, getDashDistribution, getDashOutliers } from '../../services/ttaDashboard';
 import { downloadCsv } from '../../lib/csv';
 
+// `drill` names the catalog KPI whose rows make up this metric's distribution,
+// so every stat tile can open the trips it summarises.
 const METRICS = [
-  { key: 'transit_hours', label: 'Transit hours', unit: 'h' },
-  { key: 'distance_km', label: 'Distance (km)', unit: ' km' },
-  { key: 'detention_hours', label: 'Detention hours', unit: 'h' },
-  { key: 'delivery_delta_hours', label: 'Delivery delta (h, +late)', unit: 'h' },
-  { key: 'avg_speed_kmph', label: 'Avg speed (km/h)', unit: ' km/h' },
-  { key: 'plant_vivo_hours', label: 'Plant vivo hours', unit: 'h' },
-  { key: 'dispatch_lead_hours', label: 'Dispatch lead hours', unit: 'h' },
-  { key: 'gps_uptime', label: 'GPS uptime %', unit: '%' },
+  { key: 'transit_hours', label: 'Transit hours', unit: 'h', drill: 'analytics.avg_transit_hours' },
+  { key: 'distance_km', label: 'Distance (km)', unit: ' km', drill: 'analytics.total_km' },
+  { key: 'detention_hours', label: 'Detention hours', unit: 'h', drill: 'analytics.avg_detention_hours' },
+  { key: 'delivery_delta_hours', label: 'Delivery delta (h, +late)', unit: 'h', drill: 'analytics.otd_pct' },
+  { key: 'avg_speed_kmph', label: 'Avg speed (km/h)', unit: ' km/h', drill: 'analytics.avg_speed_kmph' },
+  { key: 'plant_vivo_hours', label: 'Plant vivo hours', unit: 'h', drill: 'analytics.avg_plant_vivo_hours' },
+  { key: 'dispatch_lead_hours', label: 'Dispatch lead hours', unit: 'h', drill: 'analytics.avg_dispatch_lead_hours' },
+  { key: 'gps_uptime', label: 'GPS uptime %', unit: '%', drill: 'analytics.avg_gps_uptime' },
 ];
 
 const GROUPS = [
@@ -34,6 +38,7 @@ const GROUPS = [
 
 export default function Distributions() {
   const { params, paramsKey } = useTTAFilters();
+  const drill = useTtaKpiDrill();
   const [metric, setMetric] = useState('transit_hours');
   const [groupBy, setGroupBy] = useState('transporter');
   const [z, setZ] = useState(3.0);
@@ -57,15 +62,16 @@ export default function Distributions() {
       {/* stats row */}
       {loading ? <Spinner /> : (
         <div className="grid grid-cols-4 md:grid-cols-8 gap-3 mb-6">
-          {[
+          {([
             ['Count', stats.count], ['Mean', stats.mean], ['Median', stats.median],
             ['Std dev', stats.std], ['P10', stats.p10], ['P90', stats.p90],
             ['P95', stats.p95], ['Skew', stats.skew],
-          ].map(([label, v]) => (
-            <div key={label as string} className="bg-gray-900 border border-gray-800 rounded-lg px-3 py-2">
-              <p className="text-[10px] text-gray-500">{label}</p>
-              <p className="text-sm font-bold text-gray-200">{v ?? '—'}</p>
-            </div>
+          ] as const).map(([label, v]) => (
+            // Every statistic describes the same distribution, so each tile opens
+            // that metric's trips ordered worst-first.
+            <MiniKPI key={label} label={label} value={v ?? null}
+              drillLabel={`See the trips behind ${m.label.toLowerCase()}`}
+              onDrill={() => drill(m.drill)} />
           ))}
         </div>
       )}

@@ -39,7 +39,7 @@ export default function ConsignorDetail() {
             </div>
           </div>
 
-          <PartnerProfile detail={data} />
+          <PartnerProfile detail={data} partner={{ type: 'consignor', name: data.name, id: data.id }} />
 
           {/* Consignor-only: who they ship to */}
           <ChartCard title="Top Consignees" icon={Building2} className="mt-6" explain="Click a consignee to open their profile.">

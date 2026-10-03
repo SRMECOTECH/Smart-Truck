@@ -5,6 +5,7 @@ import KPICard from '../components/ui/KPICard';
 import Badge from '../components/ui/Badge';
 import Spinner from '../components/ui/Spinner';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { getTripDetail } from '../services/trips';
 import { formatDuration, formatDistance, formatSpeed, formatDateTime, formatNumber, formatPercent } from '../lib/formatters';
 import type { TripDetail as TripDetailType } from '../types/trip';
@@ -32,6 +33,8 @@ export default function TripDetail() {
   const navigate = useNavigate();
   const tripId = Number(id);
   const { data, loading } = useApi<TripDetailType>(() => getTripDetail(tripId), [tripId]);
+  const lane = data ? `${data.trip.origin_name}||${data.trip.destination_name}` : '';
+  const drill = useKpiDrill(undefined, { type: 'route', id: lane });
 
   if (loading) return <Spinner />;
   if (!data) return <p className="text-gray-500">Trip not found</p>;
@@ -51,10 +54,16 @@ export default function TripDetail() {
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <KPICard label="Duration" value={formatDuration(t.trip_duration_minutes)} icon={Clock} color="purple" />
-        <KPICard label="Distance" value={formatDistance(t.trip_km)} icon={MapPin} color="blue" />
-        <KPICard label="Avg Speed" value={formatSpeed(t.avg_speed_kmph)} icon={Gauge} color="cyan" />
-        <KPICard label="ETA Met" value={t.eta_met ? 'Yes' : 'No'} icon={Target} color={t.eta_met ? 'green' : 'red'} />
+        {/* One trip's numbers only mean something next to its peers, so each
+            tile opens this lane's trips ranked by that metric. */}
+        <KPICard label="Duration" value={formatDuration(t.trip_duration_minutes)} icon={Clock} color="purple"
+          drillLabel="Compare against this lane's trips" onDrill={() => drill('entity.avg_duration_min')} />
+        <KPICard label="Distance" value={formatDistance(t.trip_km)} icon={MapPin} color="blue"
+          drillLabel="Compare against this lane's trips" onDrill={() => drill('entity.avg_distance_km')} />
+        <KPICard label="Avg Speed" value={formatSpeed(t.avg_speed_kmph)} icon={Gauge} color="cyan"
+          drillLabel="Compare against this lane's trips" onDrill={() => drill('entity.avg_speed_kmph')} />
+        <KPICard label="ETA Met" value={t.eta_met == null ? 'Unknown' : t.eta_met ? 'Yes' : 'No'} icon={Target} color={t.eta_met == null ? 'gray' : t.eta_met ? 'green' : 'red'}
+          drillLabel="See the lane's trips that missed ETA" onDrill={() => drill('entity.eta_success_rate')} />
       </div>
 
       {/* Trip Information + ETA Analysis */}
@@ -185,7 +194,7 @@ export default function TripDetail() {
                     <td className="px-3 py-2 text-gray-400">{formatDateTime(rt.trip_start)}</td>
                     <td className="px-3 py-2 text-right text-gray-300">{formatDuration(rt.trip_duration_minutes)}</td>
                     <td className="px-3 py-2 text-right text-gray-300">{formatSpeed(rt.avg_speed_kmph)}</td>
-                    <td className="px-3 py-2 text-center"><Badge label={rt.eta_met ? 'Yes' : 'No'} variant={rt.eta_met ? 'success' : 'danger'} /></td>
+                    <td className="px-3 py-2 text-center"><Badge label={rt.eta_met == null ? 'Unknown' : rt.eta_met ? 'Yes' : 'No'} variant={rt.eta_met == null ? 'neutral' : rt.eta_met ? 'success' : 'danger'} /></td>
                   </tr>
                 ))}
               </tbody>

@@ -25,10 +25,23 @@ export default function Trends() {
   const series = data?.series ?? [];
 
   // rolling 3-period mean of volume
-  const withMa = useMemo(() => series.map((r: any, i: number) => {
-    const win = series.slice(Math.max(0, i - 2), i + 1);
-    return { ...r, ma3: win.reduce((a: number, x: any) => a + x.trips, 0) / win.length };
-  }), [series]);
+  const withMa = useMemo(() => {
+    // window by calendar periods, not rows, so a feed gap (a missing day or
+    // ISO week) never pulls an older period into the average.
+    // Period -> sequential number: days, ISO weeks ('2026-W35'), months ('2026-08').
+    const idx = (p: string) => {
+      if (gran === 'D') return Date.parse(p) / 864e5;
+      if (gran === 'M') return +p.slice(0, 4) * 12 + +p.slice(5, 7);
+      const jan4 = Date.UTC(+p.slice(0, 4), 0, 4);
+      const mon1 = jan4 / 864e5 - ((new Date(jan4).getUTCDay() + 6) % 7);
+      return Math.round((mon1 + (+p.slice(6) - 1) * 7) / 7);
+    };
+    return series.map((r: any) => {
+      const t = idx(r.period);
+      const win = series.filter((x: any) => { const d = idx(x.period); return d <= t && d > t - 3; });
+      return { ...r, ma3: win.reduce((a: number, x: any) => a + x.trips, 0) / win.length };
+    });
+  }, [series, gran]);
 
   const label = GRANULARITIES.find(g => g.key === gran)!.label;
 

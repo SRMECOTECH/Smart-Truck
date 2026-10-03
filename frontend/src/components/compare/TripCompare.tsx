@@ -12,6 +12,7 @@ import RadarCompareChart from '../charts/RadarCompareChart';
 import ChartCard from '../ui/ChartCard';
 import MultiSelect from '../ui/MultiSelect';
 import { useApi } from '../../hooks/useApi';
+import { useDrillDown } from '../../context/DrillDownContext';
 import { getTTATrips, compareTTATrips } from '../../services/tta';
 import { formatNumber, formatDuration, formatDateTime } from '../../lib/formatters';
 import { COMPARE_COLORS } from './palette';
@@ -35,7 +36,7 @@ const METRICS: MetricDef[] = [
   { label: 'Vehicle / Driver', group: 'Overview', fmt: t => `${t.overview.vehicle} · ${t.overview.driver ?? '—'}` },
   { label: 'Delivery', group: 'Overview', fmt: t => t.overview.delivery_status ?? '—' },
   { label: 'GPS Distance (km)', group: 'Overview', fmt: t => formatNumber(t.overview.kpis.distance_km), val: t => num(t.overview.kpis.distance_km) },
-  { label: 'Transit Time', group: 'Overview', fmt: t => formatDuration(t.overview.kpis.transit_time_min), val: t => num(t.overview.kpis.transit_time_min), better: 'low' },
+  { label: 'Transit Time', group: 'Overview', fmt: t => formatDuration(t.overview.kpis.transit_time_min), val: t => { const v = num(t.overview.kpis.transit_time_min); return v && v > 0 ? v : null; }, better: 'low' },  // 0 = force-closed, not fast
   { label: 'Utilization %', group: 'Efficiency', fmt: t => `${t.overview.kpis.utilization_pct ?? '—'}%`, val: t => num(t.overview.kpis.utilization_pct), better: 'high' },
   { label: 'Avg Moving Speed (km/h)', group: 'Efficiency', fmt: t => t.overview.kpis.avg_moving_speed, val: t => num(t.overview.kpis.avg_moving_speed), better: 'high' },
   { label: 'Max Speed (km/h)', group: 'Efficiency', fmt: t => t.overview.kpis.max_speed, val: t => num(t.overview.kpis.max_speed) },
@@ -43,11 +44,11 @@ const METRICS: MetricDef[] = [
   { label: 'Total Stops', group: 'Efficiency', fmt: t => t.stops_kpis.total_stops, val: t => num(t.stops_kpis.total_stops), better: 'low' },
   { label: 'Stopped Hours', group: 'Efficiency', fmt: t => t.stops_kpis.total_stop_hours, val: t => num(t.stops_kpis.total_stop_hours), better: 'low' },
   { label: 'Driving Score', group: 'Driving', fmt: t => t.driving.score, val: t => num(t.driving.score), better: 'high' },
-  { label: 'Night Driving %', group: 'Driving', fmt: t => `${t.driving.kpis?.night_driving_pct ?? 0}%`, val: t => num(t.driving.kpis?.night_driving_pct), better: 'low' },
-  { label: 'Overspeed %', group: 'Driving', fmt: t => `${t.speed?.kpis?.overspeed_pct ?? 0}%`, val: t => num(t.speed?.kpis?.overspeed_pct), better: 'low' },
-  { label: 'Harsh Events', group: 'Driving', fmt: t => (t.driving.kpis?.harsh_accel ?? 0) + (t.driving.kpis?.harsh_brake ?? 0), val: t => (num(t.driving.kpis?.harsh_accel) ?? 0) + (num(t.driving.kpis?.harsh_brake) ?? 0), better: 'low' },
+  { label: 'Night Driving %', group: 'Driving', fmt: t => (t.driving.kpis?.night_driving_pct == null ? '—' : `${t.driving.kpis.night_driving_pct}%`), val: t => num(t.driving.kpis?.night_driving_pct), better: 'low' },
+  { label: 'Overspeed %', group: 'Driving', fmt: t => (t.speed?.kpis?.overspeed_pct == null ? '—' : `${t.speed.kpis.overspeed_pct}%`), val: t => num(t.speed?.kpis?.overspeed_pct), better: 'low' },
+  { label: 'Harsh Events', group: 'Driving', fmt: t => (t.driving.kpis?.harsh_accel == null ? '—' : (t.driving.kpis.harsh_accel ?? 0) + (t.driving.kpis.harsh_brake ?? 0)), val: t => (t.driving.kpis?.harsh_accel == null ? null : (num(t.driving.kpis.harsh_accel) ?? 0) + (num(t.driving.kpis.harsh_brake) ?? 0)), better: 'low' },  // no GPS = unknown, not 0
   { label: 'Total Cost (₹)', group: 'Cost', fmt: t => `₹${formatNumber(t.cost.total_cost_inr)}`, val: t => num(t.cost.total_cost_inr), better: 'low' },
-  { label: 'Cost / km (₹)', group: 'Cost', fmt: t => `₹${t.cost.cost_per_km}`, val: t => num(t.cost.cost_per_km), better: 'low' },
+  { label: 'Cost / km (₹)', group: 'Cost', fmt: t => `₹${t.cost.cost_per_km}`, val: t => { const v = num(t.cost.cost_per_km); return v && v > 0 ? v : null; }, better: 'low' },  // 0 = no GPS distance
   { label: 'Fuel Cost (₹)', group: 'Cost', fmt: t => `₹${formatNumber(t.cost.fuel_cost_inr)}`, val: t => num(t.cost.fuel_cost_inr), better: 'low' },
   { label: 'Idle Fuel Waste (₹)', group: 'Cost', fmt: t => `₹${formatNumber(t.cost.idle_waste_inr)}`, val: t => num(t.cost.idle_waste_inr), better: 'low' },
 ];
@@ -59,7 +60,11 @@ const routeOf = (t: { s_org_node_name: string | null; s_dest_node_name: string |
 
 export default function TripCompare() {
   const [searchParams] = useSearchParams();
-  const { data: trips, loading: tripsLoading } = useApi(() => getTTATrips(1, 500));
+  const { open: openDrill } = useDrillDown();
+  // the API caps a page at 200 (newest first), so search server-side —
+  // otherwise anything older than the last ~2 days can't be picked
+  const [query, setQuery] = useState('');
+  const { data: trips, loading: tripsLoading } = useApi(() => getTTATrips(1, 200, query), [query]);
   const items = trips?.items ?? [];
 
   const [selected, setSelected] = useState<number[]>(() =>
@@ -72,7 +77,6 @@ export default function TripCompare() {
   const [routeFilter, setRouteFilter] = useState('');       // single lane (same-route mode)
   const [vehicleFilter, setVehicleFilter] = useState<string[]>([]);
   const [statusFilter, setStatusFilter] = useState<string[]>([]);
-  const [query, setQuery] = useState('');
 
   const routes = useMemo(() => {
     const m = new Map<string, number>();
@@ -113,6 +117,40 @@ export default function TripCompare() {
 
   // ---- Derived comparison data (built once per result) ----
   const cmp = result?.trips as Trip[] | undefined;
+
+  /** Rank the trips currently being compared on one metric. Each row links to
+   *  that trip's own analysis, so the comparison is a jumping-off point.
+   *
+   *  Deliberately client-side, unlike every other drill-down in the app. The
+   *  rows here are the caller's own hand-picked selection — already returned in
+   *  full by /tta/trips/compare — so there is no server-side set to drill into
+   *  and a catalog entry would add a round-trip for data we hold. Another
+   *  dashboard reproduces this by sorting that same compare response. */
+  const drillCompare = (title: string, unit: string, val: (t: Trip) => number | null | undefined,
+                        better?: 'high' | 'low') => () => openDrill({
+    title: `${title} — compared trips`,
+    subtitle: `The ${cmp?.length ?? 0} trips in this comparison, ${better ? 'best' : 'highest'} first`,
+    columns: [
+      { key: 'trip', label: 'Trip' },
+      { key: 'vehicle', label: 'Vehicle' },
+      { key: 'route', label: 'Route' },
+      { key: 'value', label: `${title} (${unit})`, align: 'right' as const },
+      { key: 'status', label: 'Delivery' },
+    ],
+    rows: (cmp ?? []).map(t => ({
+      trip: t.overview.trip_no,
+      vehicle: t.overview.vehicle,
+      route: t.overview.route,
+      value: val(t) ?? null,
+      status: t.overview.delivery_status ?? '—',
+    })).sort((x, y) => better === 'low'   // lower-is-better metrics: smallest first, unknowns last
+      ? (x.value ?? Infinity) - (y.value ?? Infinity)
+      : (y.value ?? -Infinity) - (x.value ?? -Infinity)),
+    rowLink: (r: any) => `/trips/${r.trip}/analysis`,
+    exportName: `compare-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    empty: 'No trips selected for comparison.',
+  });
+
   const key = (t: Trip) => `t${t.overview.trip_no}`;
   const series = (cmp ?? []).map((t, i) => ({ key: key(t), label: `#${t.overview.trip_no}`, color: COMPARE_COLORS[i % 4] }));
 
@@ -320,10 +358,20 @@ export default function TripCompare() {
                 </div>
                 <p className="text-[11px] text-gray-500 mt-0.5 truncate" title={t.overview.route}>{t.overview.vehicle} · {t.overview.route}</p>
                 <div className="grid grid-cols-2 gap-2 mt-3 text-center">
-                  <Stat icon={Gauge} label="Score" value={t.driving.score} color="text-blue-400" />
-                  <Stat icon={RouteIcon} label="Distance" value={`${formatNumber(t.overview.kpis.distance_km)} km`} color="text-emerald-400" />
-                  <Stat icon={Clock} label="Transit" value={formatDuration(t.overview.kpis.transit_time_min)} color="text-amber-400" />
-                  <Stat icon={IndianRupee} label="Cost/km" value={`₹${t.cost.cost_per_km}`} color="text-purple-400" />
+                  {/* Each tile ranks the compared trips on that one metric, so a
+                      losing number is one click from its explanation. */}
+                  <Stat icon={Gauge} label="Score" value={t.driving.score} color="text-blue-400"
+                    drillLabel="Rank the compared trips by driving score"
+                    onDrill={drillCompare('Driving score', 'score', (x: Trip) => x.driving.score, 'high')} />
+                  <Stat icon={RouteIcon} label="Distance" value={`${formatNumber(t.overview.kpis.distance_km)} km`} color="text-emerald-400"
+                    drillLabel="Rank the compared trips by distance"
+                    onDrill={drillCompare('Distance', 'km', (x: Trip) => x.overview.kpis.distance_km)} />
+                  <Stat icon={Clock} label="Transit" value={formatDuration(t.overview.kpis.transit_time_min)} color="text-amber-400"
+                    drillLabel="Rank the compared trips by transit time"
+                    onDrill={drillCompare('Transit time', 'minutes', (x: Trip) => x.overview.kpis.transit_time_min, 'low')} />
+                  <Stat icon={IndianRupee} label="Cost/km" value={`₹${t.cost.cost_per_km}`} color="text-purple-400"
+                    drillLabel="Rank the compared trips by cost per km"
+                    onDrill={drillCompare('Cost per km', '₹/km', (x: Trip) => x.cost.cost_per_km, 'low')} />
                 </div>
               </div>
             ))}
@@ -370,7 +418,18 @@ export default function TripCompare() {
                           <td className="px-3 py-2 text-gray-400 text-xs">{m.label}</td>
                           {cmp.map((t, i) => (
                             <td key={i} className={`px-3 py-2 ${b === i ? 'text-emerald-400 font-semibold' : 'text-gray-200'}`}>
-                              <span className="inline-flex items-center gap-1.5">{m.fmt(t) ?? '-'}{b === i && <Trophy className="w-3 h-3" />}</span>
+                              {/* Comparable rows rank all the compared trips on
+                                  that metric; descriptive rows (route, vehicle)
+                                  have nothing to rank, so they stay plain text. */}
+                              {m.val ? (
+                                <button onClick={drillCompare(m.label, '', m.val, m.better)}
+                                  title={`Rank the compared trips by ${m.label.toLowerCase()}`}
+                                  className="inline-flex items-center gap-1.5 decoration-dotted underline-offset-4 hover:underline">
+                                  {m.fmt(t) ?? '-'}{b === i && <Trophy className="w-3 h-3" />}
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5">{m.fmt(t) ?? '-'}{b === i && <Trophy className="w-3 h-3" />}</span>
+                              )}
                             </td>
                           ))}
                         </tr>
@@ -403,11 +462,19 @@ export default function TripCompare() {
   );
 }
 
-function Stat({ icon: Icon, label, value, color }: { icon: any; label: string; value: any; color: string }) {
+function Stat({ icon: Icon, label, value, color, onDrill, drillLabel }:
+  { icon: any; label: string; value: any; color: string; onDrill?: () => void; drillLabel?: string }) {
   return (
     <div className="bg-gray-800/40 rounded-lg py-2">
       <Icon className={`w-4 h-4 mx-auto mb-1 ${color}`} />
-      <p className="text-sm font-bold text-white leading-none">{value ?? '—'}</p>
+      {onDrill ? (
+        <button onClick={onDrill} title={drillLabel || 'View breakdown'}
+          className="text-sm font-bold text-white leading-none decoration-dotted underline-offset-4 hover:underline">
+          {value ?? '—'}
+        </button>
+      ) : (
+        <p className="text-sm font-bold text-white leading-none">{value ?? '—'}</p>
+      )}
       <p className="text-[9px] text-gray-500 mt-0.5">{label}</p>
     </div>
   );

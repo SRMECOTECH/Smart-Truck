@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from config.logging_config import setup_logging
 from config.settings import settings
-from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, transporters, tta_sync, hotspots
+from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, transporters, tta_sync, hotspots, drilldown, geofences
 
 # --- Logging ---
 setup_logging(service_name="backend")
@@ -42,6 +42,15 @@ async def lifespan(app: FastAPI):
             logger.exception("TMS sync scheduler failed to start")
     else:
         logger.info("TMS sync not configured (TMS_SYNC_READY=False) — scheduler idle")
+
+    # The local feed schedules independently of the zonal one (separate
+    # watermark, separate run rows), so it must be applied even when the zonal
+    # sync is unconfigured or switched off.
+    try:
+        from backend.app.core.scheduler import apply_local_config
+        apply_local_config()
+    except Exception:
+        logger.exception("LOCAL trip sync scheduler failed to start")
 
     yield
 
@@ -144,6 +153,8 @@ app.include_router(consignees.router, prefix="/api/v1")
 app.include_router(transporters.router, prefix="/api/v1")
 app.include_router(tta_sync.router, prefix="/api/v1")
 app.include_router(hotspots.router, prefix="/api/v1")
+app.include_router(drilldown.router, prefix="/api/v1")
+app.include_router(geofences.router, prefix="/api/v1")
 app.include_router(locations.router)
 
 logger.info("Backend API ready  routes=%d", len(app.routes))

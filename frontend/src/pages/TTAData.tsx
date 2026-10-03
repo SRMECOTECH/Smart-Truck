@@ -12,6 +12,7 @@ import Spinner from '../components/ui/Spinner';
 import Badge from '../components/ui/Badge';
 import KPICard from '../components/ui/KPICard';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { backendApi } from '../services/api';
 import { getTTAStatus, uploadTTAFile, createTTASchema } from '../services/tta';
 import { formatNumber, formatDateTime, formatDuration, formatDistance, formatPercent } from '../lib/formatters';
@@ -37,6 +38,10 @@ export default function TTAData() {
   const [selected, setSelected] = useState<number[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadResult, setUploadResult] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  // Drills carry this board's own search/status filters, so the drawer counts
+  // exactly the trips the KPI block above it counted.
+  const drill = useKpiDrill({ search, status });
 
   const { data: tableStatus, refetch: refetchStatus } = useApi(() => getTTAStatus());
   const { data: trips, loading: tripsLoading, refetch: refetchTrips } = useApi(
@@ -111,7 +116,7 @@ export default function TTAData() {
       ? <Badge label={r.s_delivery_status} variant={r.s_delivery_status.toLowerCase().includes('on time') ? 'success' : 'danger'} />
       : <span className="text-gray-600">-</span> },
     { key: 'd_distance_travelled_km', label: 'Distance', render: (r: TTATripRow) => formatDistance(r.d_distance_travelled_km != null ? Number(r.d_distance_travelled_km) : null) },
-    { key: 'i_transit_time_min', label: 'Transit', render: (r: TTATripRow) => formatDuration(r.i_transit_time_min) },
+    { key: 'i_transit_time_min', label: 'Transit', render: (r: TTATripRow) => formatDuration(r.dt_trip_ata == null && r.i_transit_time_min === 0 ? null : r.i_transit_time_min) },  // 00:00 for a never-arrived trip = unknown
     { key: 'gps_points', label: 'GPS Pings', render: (r: TTATripRow) => (
       <span className={r.gps_points > 0 ? 'text-emerald-400 font-medium' : 'text-gray-600'}>{formatNumber(r.gps_points)}</span>
     ) },
@@ -124,14 +129,22 @@ export default function TTAData() {
       {/* KPI strip */}
       {k && (
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-6">
-          <KPICard label="Total Trips" value={formatNumber(k.total_trips)} icon={MapPin} color="blue" />
-          <KPICard label="Closed" value={formatNumber(k.closed_trips)} icon={CheckCircle} color="green" />
-          <KPICard label="Active" value={formatNumber(k.active_trips)} icon={Activity} color="amber" />
-          <KPICard label="On-Time %" value={formatPercent(k.ontime_pct)} icon={Target} color={k.ontime_pct >= 90 ? 'green' : k.ontime_pct >= 75 ? 'amber' : 'red'} />
-          <KPICard label="Avg Transit" value={formatDuration(k.avg_transit_min)} icon={Clock} color="purple" />
-          <KPICard label="Avg Detention" value={formatDuration(k.avg_detention_min)} icon={Timer} color="red" />
-          <KPICard label="Total Distance" value={formatDistance(k.total_distance_km != null ? Number(k.total_distance_km) : null)} icon={RouteIcon} color="cyan" />
-          <KPICard label="GPS Coverage" value={formatPercent(k.gps_coverage_pct)} icon={Satellite} color="blue" />
+          <KPICard label="Total Trips" value={formatNumber(k.total_trips)} icon={MapPin} color="blue"
+            drillLabel="List these trips" onDrill={() => drill('trips.total_trips')} />
+          <KPICard label="Closed" value={formatNumber(k.closed_trips)} icon={CheckCircle} color="green"
+            drillLabel="List the closed trips" onDrill={() => drill('trips.closed_trips')} />
+          <KPICard label="Active" value={formatNumber(k.active_trips)} icon={Activity} color="amber"
+            drillLabel="List the running trips" onDrill={() => drill('trips.active_trips')} />
+          <KPICard label="On-Time %" value={formatPercent(k.ontime_pct)} icon={Target} color={k.ontime_pct >= 90 ? 'green' : k.ontime_pct >= 75 ? 'amber' : 'red'}
+            drillLabel="See the trips that arrived late" onDrill={() => drill('trips.ontime_pct')} />
+          <KPICard label="Avg Transit" value={formatDuration(k.avg_transit_min)} icon={Clock} color="purple"
+            drillLabel="See the slowest journeys" onDrill={() => drill('trips.avg_transit_min')} />
+          <KPICard label="Avg Detention" value={formatDuration(k.avg_detention_min)} icon={Timer} color="red"
+            drillLabel="See the longest detentions" onDrill={() => drill('trips.avg_detention_min')} />
+          <KPICard label="Total Distance" value={formatDistance(k.total_distance_km != null ? Number(k.total_distance_km) : null)} icon={RouteIcon} color="cyan"
+            drillLabel="See the longest hauls" onDrill={() => drill('trips.total_distance_km')} />
+          <KPICard label="GPS Tracked (ever)" value={formatPercent(k.gps_coverage_pct)} icon={Satellite} color="blue"
+            drillLabel="See the untracked trips" onDrill={() => drill('trips.gps_coverage_pct')} />
         </div>
       )}
 

@@ -11,11 +11,11 @@ export interface KpiInfo {
 export const KPI_INFO = {
   // ── Main Dashboard ──────────────────────────────────────────────
   totalTrips: {
-    what: 'Trips that departed within the selected date range.',
+    what: 'Zonal (long-haul) trips that departed within the selected date range. Local-feed trips are counted on TTA Analytics only.',
     formula: 'COUNT(trips) WHERE trip_start ∈ [from, to]',
   },
   activeDrivers: {
-    what: 'Distinct drivers who ran at least one trip in the selected range.',
+    what: 'Distinct drivers who ran at least one trip in the selected range. Trips with no driver name all share one "Unknown" placeholder, which counts as one driver here, so the real number of drivers is higher.',
     formula: 'COUNT(DISTINCT driver_id)',
   },
   vehicles: {
@@ -23,30 +23,30 @@ export const KPI_INFO = {
     formula: 'COUNT(DISTINCT vehicle_id)',
   },
   totalDistance: {
-    what: 'Total kilometres covered by all trips in the range.',
+    what: 'Total kilometres covered by trips in the range that recorded a distance.',
     formula: 'SUM(trip_km)',
   },
   avgSpeed: {
-    what: 'Average of each trip’s own average speed (not distance ÷ time).',
-    formula: 'AVG(trip.avg_speed_kmph)',
+    what: 'Door-to-door speed: each trip’s km ÷ hours from departure to arrival (loading, waits and halts included), averaged per trip. Not driving speed — TTA Analytics shows km ÷ moving time.',
+    formula: 'AVG(trip_km ÷ (ata_in − trip_start) h)',
   },
   etaSuccess: {
-    what: 'Share of trips that arrived on or before their promised ETA.',
-    formula: 'SUM(eta_met = 1) ÷ COUNT(*) × 100',
+    what: 'Share of trips that arrived on or before their promised ETA, among trips with a known outcome (trips that never arrived are left out).',
+    formula: 'SUM(eta_met = 1) ÷ COUNT(eta_met) × 100',
   },
 
   // ── Analytics · Executive Overview ──────────────────────────────
   otd: {
-    what: 'On-time delivery — share of delivered trips that arrived by their ETA.',
+    what: 'On-time delivery — share of delivered trips the provider marks on time (falls back to arrival vs ETA). Local-feed trips carry no delivery status and are left out.',
     formula: 'on_time_deliveries ÷ delivered_trips × 100',
   },
   avgTransit: {
-    what: 'Average door-to-door transit time, from plant dispatch to destination arrival.',
-    formula: 'AVG(ata_dt − dept_dt) in hours',
+    what: 'Average provider transit time, dispatch to arrival. Force-closed trips reported as 0 are left out. Mixes local and zonal trips unless you filter by trip scope.',
+    formula: 'AVG(transit_hours), 0 excluded',
   },
   medianTransit: {
     what: 'Median transit time — half of trips are faster, half slower. Robust to outliers.',
-    formula: 'MEDIAN(ata_dt − dept_dt) in hours',
+    formula: 'MEDIAN(transit_hours), 0 excluded',
   },
   totalKm: {
     what: 'Total distance across all filtered trips.',
@@ -61,8 +61,8 @@ export const KPI_INFO = {
     formula: 'AVG(detention_hours)',
   },
   violationsPerTrip: {
-    what: 'Average number of speed-limit violations recorded per trip.',
-    formula: 'SUM(speed_violations) ÷ trips',
+    what: 'Average number of speed-limit violations per trip, over trips that report violation data (local-feed trips don’t).',
+    formula: 'SUM(speed_violations) ÷ trips with violation data',
   },
   delayWhenLate: {
     what: 'Among trips that were late, the average size of the delay.',
@@ -81,13 +81,13 @@ export const KPI_INFO = {
     formula: 'AVG(gps_uptime_pct)',
   },
   marketShare: {
-    what: 'This consignor’s share of trips versus the full dataset.',
-    formula: 'scoped_trips ÷ all_trips × 100',
+    what: 'Share of trips run on market (hired) vehicles rather than own fleet, among trips that record own/market.',
+    formula: 'market_trips ÷ trips with own/market recorded × 100',
   },
 
   // ── Waypoint Analysis ───────────────────────────────────────────
   waypointsRegistered: {
-    what: 'Distinct waypoints ever seen in GPS data, each with an accumulated behaviour pattern.',
+    what: 'Distinct waypoints seen in GPS data up to the last pattern rebuild (not live — see "pattern refreshed" on a waypoint), each with an accumulated behaviour pattern.',
     formula: 'COUNT(DISTINCT waypoint)',
   },
   stopEvents: {
@@ -99,7 +99,7 @@ export const KPI_INFO = {
     formula: 'SUM(stopped_min)',
   },
   longestStop: {
-    what: 'The single longest continuous stop recorded at any waypoint.',
+    what: 'The single longest stop recorded at any waypoint, first to last stopped ping. Not split on GPS silence, so a device outage while parked reads as one long stop.',
     formula: 'MAX(longest_stop_min)',
   },
   worstWaypoint: {

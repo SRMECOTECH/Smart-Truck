@@ -8,6 +8,7 @@ import Pagination from '../components/ui/Pagination';
 import KPICard from '../components/ui/KPICard';
 import WaypointReport from '../components/tta/WaypointReport';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { backendApi } from '../services/api';
 import { KPI_INFO } from '../lib/kpiInfo';
 import { formatNumber, formatDuration, formatDateTime } from '../lib/formatters';
@@ -23,6 +24,11 @@ export default function TTAWaypoints() {
   const [sort, setSort] = useState('stopped_min');
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+
+  // These KPIs summarise the registry, so their drills list waypoints, not
+  // trips. The registry has no consignor dimension — a scoped user gets an
+  // explicit "unavailable" note from the API rather than a blank table.
+  const drill = useKpiDrill({ search });
 
   const { data, loading, refetch } = useApi(() => getWaypoints(page, search, sort), [page, search, sort]);
   const { data: detail, loading: detailLoading } = useApi(
@@ -64,11 +70,16 @@ export default function TTAWaypoints() {
       {/* KPIs */}
       {data?.kpis && (
         <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
-          <KPICard label="Waypoints Registered" value={formatNumber(data.kpis.waypoints)} icon={MapPin} color="blue" info={KPI_INFO.waypointsRegistered} />
-          <KPICard label="Stop Events Stored" value={formatNumber(data.kpis.total_stop_events)} icon={Flame} color="amber" info={KPI_INFO.stopEvents} />
-          <KPICard label="Total Standstill" value={formatDuration(data.kpis.total_stopped_min)} icon={Clock} color="purple" info={KPI_INFO.totalStandstill} />
-          <KPICard label="Longest Single Stop" value={formatDuration(data.kpis.longest_stop_min)} icon={Clock} color="red" info={KPI_INFO.longestStop} />
-          <KPICard label="Worst Waypoint" value={data.kpis.worst_waypoint ? (data.kpis.worst_waypoint.length > 14 ? data.kpis.worst_waypoint.slice(0, 14) + '…' : data.kpis.worst_waypoint) : '-'} icon={Landmark} color="cyan" info={KPI_INFO.worstWaypoint} />
+          <KPICard label="Waypoints Registered" value={formatNumber(data.kpis.waypoints)} icon={MapPin} color="blue" info={KPI_INFO.waypointsRegistered}
+            drillLabel="List the registry" onDrill={() => drill('waypoints.waypoints')} />
+          <KPICard label="Stop Events Stored" value={formatNumber(data.kpis.total_stop_events)} icon={Flame} color="amber" info={KPI_INFO.stopEvents}
+            drillLabel="See where the stops happen" onDrill={() => drill('waypoints.total_stop_events')} />
+          <KPICard label="Total Standstill" value={formatDuration(data.kpis.total_stopped_min)} icon={Clock} color="purple" info={KPI_INFO.totalStandstill}
+            drillLabel="See the biggest time sinks" onDrill={() => drill('waypoints.total_stopped_min')} />
+          <KPICard label="Longest Single Stop" value={formatDuration(data.kpis.longest_stop_min)} icon={Clock} color="red" info={KPI_INFO.longestStop}
+            drillLabel="See the longest recorded stops" onDrill={() => drill('waypoints.longest_stop_min')} />
+          <KPICard label="Worst Waypoint" value={data.kpis.worst_waypoint ? (data.kpis.worst_waypoint.length > 14 ? data.kpis.worst_waypoint.slice(0, 14) + '…' : data.kpis.worst_waypoint) : '-'} icon={Landmark} color="cyan" info={KPI_INFO.worstWaypoint}
+            drillLabel="Rank waypoints by standstill" onDrill={() => drill('waypoints.worst_waypoint')} />
         </div>
       )}
 
@@ -115,7 +126,7 @@ export default function TTAWaypoints() {
           sortOrder="desc"
           onSort={onSort}
           onRowClick={(r: any) => setSelectedId(r.id)}
-          emptyMessage="No waypoints yet — upload TTA GPS data"
+          emptyMessage={data?.scoped_unavailable ? data.note : 'No waypoints yet — upload TTA GPS data'}
         />
         <Pagination page={page} totalPages={totalPages} onPageChange={setPage} />
       </div>

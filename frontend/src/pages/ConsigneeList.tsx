@@ -4,6 +4,7 @@ import { Building2, Search, Target, Truck } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import DataTable from '../components/ui/DataTable';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { listConsignees, type ConsigneeRow } from '../services/partners';
 import { formatNumber, formatPercent, formatSpeed, formatDistance, formatDate } from '../lib/formatters';
 
@@ -11,6 +12,8 @@ const otdClass = (v: number | null) =>
   v == null ? 'text-gray-500' : v >= 95 ? 'text-emerald-400 font-semibold' : v >= 80 ? 'text-amber-400' : 'text-red-400 font-semibold';
 
 export default function ConsigneeList() {
+  // these stats come from `trips`, which is ZONAL-only — drill the same set
+  const drill = useKpiDrill({ trip_scopes: 'ZONAL' });
   const navigate = useNavigate();
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState('trips');
@@ -33,14 +36,20 @@ export default function ConsigneeList() {
   };
 
   const totalTrips = all.reduce((s, c) => s + c.trips, 0);
+  // weight by trips with a known ETA outcome; an unknown OTD is not 0%
+  const otdKnown = all.reduce((s, c) => s + (c.otd_known_trips ?? 0), 0);
+  const fleetOtd = otdKnown ? all.reduce((s, c) => s + (c.otd_pct ?? 0) * (c.otd_known_trips ?? 0), 0) / otdKnown : null;
 
   return (
     <PageContainer title="Consignees">
       <div className="flex flex-wrap items-center gap-6 mb-6">
-        <Stat icon={Building2} color="text-blue-400" label="Consignees" value={formatNumber(all.length)} />
-        <Stat icon={Truck} color="text-purple-400" label="Total Trips" value={formatNumber(totalTrips)} />
+        <Stat icon={Building2} color="text-blue-400" label="Consignees" value={formatNumber(all.length)} 
+          onDrill={() => drill('group.consignees')} drillLabel="List the customers" />
+        <Stat icon={Truck} color="text-purple-400" label="Total Trips" value={formatNumber(totalTrips)} 
+          onDrill={() => drill('analytics.trips')} drillLabel="List the trips" />
         <Stat icon={Target} color="text-emerald-400" label="Fleet On-Time"
-          value={all.length ? formatPercent(all.reduce((s, c) => s + (c.otd_pct ?? 0) * c.trips, 0) / (totalTrips || 1)) : '—'} />
+          value={fleetOtd != null ? formatPercent(fleetOtd) : '—'}
+          onDrill={() => drill('analytics.otd_pct')} drillLabel="See the trips that missed ETA" />
         <div className="relative ml-auto">
           <Search className="w-4 h-4 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2" />
           <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search consignee…"
@@ -60,7 +69,7 @@ export default function ConsigneeList() {
             { key: 'trips', label: 'Trips', sortable: true },
             { key: 'otd_pct', label: 'On-Time %', sortable: true, render: r => <span className={otdClass(r.otd_pct)}>{formatPercent(r.otd_pct)}</span> },
             { key: 'total_km', label: 'Distance', sortable: true, render: r => formatDistance(r.total_km) },
-            { key: 'avg_speed', label: 'Avg Speed', sortable: true, render: r => formatSpeed(r.avg_speed) },
+            { key: 'avg_speed', label: 'Avg Speed (incl. stops)', sortable: true, render: r => formatSpeed(r.avg_speed) },
             { key: 'destinations', label: 'Destinations', sortable: true },
             { key: 'vehicles', label: 'Vehicles', sortable: true },
             { key: 'last_trip', label: 'Last Trip', sortable: true, render: r => formatDate(r.last_trip) },
@@ -72,11 +81,17 @@ export default function ConsigneeList() {
   );
 }
 
-function Stat({ icon: Icon, color, label, value }: { icon: any; color: string; label: string; value: string }) {
+function Stat({ icon: Icon, color, label, value, onDrill, drillLabel }:
+  { icon: any; color: string; label: string; value: string; onDrill?: () => void; drillLabel?: string }) {
   return (
     <div className="flex items-center gap-2">
       <Icon className={`w-5 h-5 ${color}`} />
-      <span className="text-sm text-gray-400">{label}: <span className="text-white font-semibold">{value}</span></span>
+      <span className="text-sm text-gray-400">{label}:{' '}
+        {onDrill ? (
+          <button onClick={onDrill} title={drillLabel || 'View breakdown'}
+            className="text-white font-semibold decoration-dotted underline-offset-4 hover:underline">{value}</button>
+        ) : <span className="text-white font-semibold">{value}</span>}
+      </span>
     </div>
   );
 }

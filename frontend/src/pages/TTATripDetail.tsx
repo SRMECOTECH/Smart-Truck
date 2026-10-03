@@ -8,6 +8,7 @@ import DataTable from '../components/ui/DataTable';
 import TrackPreview from '../components/tta/TrackPreview';
 import PlantDelaySection from '../components/tta/PlantDelaySection';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { getTTATrip, getTTATripGps } from '../services/tta';
 import { formatNumber, formatDateTime, formatDuration, formatDistance, formatPercent } from '../lib/formatters';
 import type { TTAGpsPoint } from '../types/tta';
@@ -25,6 +26,11 @@ export default function TTATripDetail() {
   const { tripNo } = useParams<{ tripNo: string }>();
   const { data, loading, error } = useApi(() => getTTATrip(tripNo!), [tripNo]);
   const { data: gps, loading: gpsLoading } = useApi(() => getTTATripGps(tripNo!, 1500), [tripNo]);
+  // A single trip's KPIs summarise its own GPS trail, so they drill to that
+  // trail (`event` rows) rather than to a list of trips. Served by the API so
+  // the same drill-downs are available to any other dashboard, and so the rows
+  // are the full trail rather than the decimated set drawn on the map.
+  const drill = useKpiDrill(undefined, { type: 'trip', id: tripNo });
 
   if (loading) return <PageContainer title={`Trip ${tripNo}`}><Spinner /></PageContainer>;
   if (error || !data) return (
@@ -70,12 +76,18 @@ export default function TTATripDetail() {
 
       {/* KPI row */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
-        <KPICard label="Distance" value={formatDistance(num(metrics?.d_distance_travelled_km))} icon={Route} color="blue" />
-        <KPICard label="Transit Time" value={formatDuration(metrics?.i_transit_time_min)} icon={Clock} color="purple" />
-        <KPICard label="Moving Time" value={formatDuration(metrics?.i_moving_time_min)} icon={Gauge} color="green" />
-        <KPICard label="Stoppage" value={formatDuration(metrics?.i_stoppage_time_min)} icon={Clock} color="amber" />
-        <KPICard label="Speed Violations" value={formatNumber(metrics?.i_speed_violation)} icon={AlertTriangle} color="red" />
-        <KPICard label="GPS Pings" value={formatNumber(gps_summary?.total_pings)} icon={Satellite} color="blue" />
+        <KPICard label="Distance" value={formatDistance(num(metrics?.d_distance_travelled_km))} icon={Route} color="blue"
+          drillLabel="Trace the distance along the track" onDrill={() => drill('trip.distance')} />
+        <KPICard label="Transit Time" value={formatDuration(trip.dt_trip_ata == null && metrics?.i_transit_time_min === 0 ? null : metrics?.i_transit_time_min)} icon={Clock} color="purple"
+          drillLabel="Walk the trip chronologically" onDrill={() => drill('trip.transit')} />
+        <KPICard label="Moving Time" value={formatDuration(metrics?.i_moving_time_min)} icon={Gauge} color="green"
+          drillLabel="See the moving stretches" onDrill={() => drill('trip.moving')} />
+        <KPICard label="Stoppage" value={formatDuration(metrics?.i_stoppage_time_min)} icon={Clock} color="amber"
+          drillLabel="See where the truck stood still" onDrill={() => drill('trip.stoppage')} />
+        <KPICard label="Speed Violations" value={formatNumber(metrics?.i_speed_violation)} icon={AlertTriangle} color="red"
+          drillLabel="See the fastest points on the track" onDrill={() => drill('trip.speed')} />
+        <KPICard label="GPS Pings" value={formatNumber(gps_summary?.total_pings)} icon={Satellite} color="blue"
+          drillLabel="See the raw GPS track" onDrill={() => drill('trip.gps_pings')} />
       </div>
 
       {/* In-plant delay analysis (GPS-reconstructed) */}
@@ -110,7 +122,8 @@ export default function TTATripDetail() {
           <Field label="Trip End" value={formatDateTime(trip.dt_trip_end)} />
           <Field label="Close Reason" value={String(trip.s_close_reason ?? '-')} />
           <Field label="Delivery" value={metrics?.s_delivery_dur ?? '-'} />
-          <Field label="Detention" value={metrics?.s_detention ? `${metrics.s_detention} (${formatDuration(metrics.i_detention_min)})` : '-'} />
+          {/* "00:00" with no ATA-out is the feed's "unknown", not zero */}
+          <Field label="Detention" value={metrics?.s_detention && !(metrics.dt_ata_out == null && metrics.i_detention_min === 0) ? `${metrics.s_detention} (${formatDuration(metrics.i_detention_min)})` : '-'} />
           <Field label="Plant Vivo" value={metrics?.s_plant_vivo ?? '-'} />
           <Field label="Device Uptime" value={formatPercent(num(metrics?.d_uptime_pct))} />
           <Field label="Shipment / LR No" value={String(trip.s_shipment_id ?? '-')} />

@@ -19,6 +19,7 @@ import RadarCompareChart from '../charts/RadarCompareChart';
 import GradePill, { otdClass } from '../transporters/GradePill';
 import { useApi } from '../../hooks/useApi';
 import { useDateRange } from '../../hooks/useDateRange';
+import { useDateKpiDrill } from '../../hooks/useKpiDrill';
 import { useMinTrips } from '../../hooks/useMinTrips';
 import {
   compareTransporters, listTransporters,
@@ -52,6 +53,8 @@ interface MetricDef {
   /** the fleet-median reference this metric is benchmarked against */
   fleet?: (f: FleetBenchmark) => ReactNode;
   hint?: string;
+  /** drill-down catalog key — makes each cell open the carrier's own rows */
+  kpi?: string;
 }
 
 /**
@@ -61,36 +64,36 @@ interface MetricDef {
  * depends on your sourcing strategy, not on the carrier.
  */
 const METRICS: MetricDef[] = [
-  { label: 'Grade', group: 'Scorecard', fmt: c => <GradePill grade={c.kpis.grade ?? '—'} /> },
-  { label: 'Composite score', group: 'Scorecard', fmt: c => c.kpis.score ?? 'too few trips', val: c => n(c.kpis.score), better: 'high' },
-  { label: 'Rank in fleet', group: 'Scorecard', fmt: c => (c.kpis.rank == null ? '—' : `#${c.kpis.rank}`), val: c => n(c.kpis.rank), better: 'low', fleet: f => `of ${formatNumber(f.qualified)} ranked` },
+  { label: 'Grade', group: 'Scorecard', kpi: 'analytics.otd_pct', fmt: c => <GradePill grade={c.kpis.grade ?? '—'} /> },
+  { label: 'Composite score', group: 'Scorecard', kpi: 'analytics.otd_pct', fmt: c => c.kpis.score ?? 'too few trips', val: c => n(c.kpis.score), better: 'high' },
+  { label: 'Rank in fleet', group: 'Scorecard', kpi: 'analytics.otd_pct', fmt: c => (c.kpis.rank == null ? '—' : `#${c.kpis.rank}`), val: c => n(c.kpis.rank), better: 'low', fleet: f => `of ${formatNumber(f.qualified)} ranked` },
 
-  { label: 'Trips', group: 'Volume & footprint', fmt: c => formatNumber(c.trips), val: c => c.trips, better: 'high', fleet: f => formatNumber(f.trips) },
-  { label: 'Share of freight', group: 'Volume & footprint', fmt: c => formatPercent(c.kpis.share_pct), hint: 'Neutral — a bigger share is leverage, and also concentration risk.' },
-  { label: 'Active days', group: 'Volume & footprint', fmt: c => c.kpis.active_days ?? '—', val: c => n(c.kpis.active_days), better: 'high' },
-  { label: 'Vehicles deployed', group: 'Volume & footprint', fmt: c => c.kpis.vehicles ?? '—', val: c => n(c.kpis.vehicles), better: 'high' },
-  { label: 'Trips per vehicle', group: 'Volume & footprint', fmt: c => c.kpis.trips_per_vehicle ?? '—', val: c => n(c.kpis.trips_per_vehicle), better: 'high' },
-  { label: 'Destinations served', group: 'Volume & footprint', fmt: c => c.kpis.destinations ?? '—', val: c => n(c.kpis.destinations), better: 'high' },
-  { label: 'Total distance', group: 'Volume & footprint', fmt: c => formatDistance(c.kpis.total_km), val: c => n(c.kpis.total_km), better: 'high', fleet: f => formatDistance(f.total_km) },
+  { label: 'Trips', group: 'Volume & footprint', kpi: 'analytics.trips', fmt: c => formatNumber(c.trips), val: c => c.trips, better: 'high', fleet: f => formatNumber(f.trips) },
+  { label: 'Share of freight', group: 'Volume & footprint', kpi: 'analytics.trips', fmt: c => formatPercent(c.kpis.share_pct), hint: 'Neutral — a bigger share is leverage, and also concentration risk.' },
+  { label: 'Active days', group: 'Volume & footprint', kpi: 'analytics.trips', fmt: c => c.kpis.active_days ?? '—', val: c => n(c.kpis.active_days), better: 'high' },
+  { label: 'Vehicles deployed', group: 'Volume & footprint', kpi: 'analytics.vehicles', fmt: c => c.kpis.vehicles ?? '—', val: c => n(c.kpis.vehicles), better: 'high' },
+  { label: 'Trips per vehicle', group: 'Volume & footprint', kpi: 'analytics.vehicles', fmt: c => c.kpis.trips_per_vehicle ?? '—', val: c => n(c.kpis.trips_per_vehicle), better: 'high' },
+  { label: 'Destinations served', group: 'Volume & footprint', kpi: 'analytics.destinations', fmt: c => c.kpis.destinations ?? '—', val: c => n(c.kpis.destinations), better: 'high' },
+  { label: 'Total distance', group: 'Volume & footprint', kpi: 'analytics.total_km', fmt: c => formatDistance(c.kpis.total_km), val: c => n(c.kpis.total_km), better: 'high', fleet: f => formatDistance(f.total_km) },
 
-  { label: 'On-time delivery', group: 'Reliability', fmt: c => <span className={otdClass(c.kpis.otd_pct)}>{formatPercent(c.kpis.otd_pct)}</span>, val: c => n(c.kpis.otd_pct), better: 'high', fleet: f => formatPercent(f.median_otd_pct) },
-  { label: 'Vs own promised ETA', group: 'Reliability', fmt: c => signedHrs(c.kpis.schedule_variance_hours), val: c => n(c.kpis.schedule_variance_hours), better: 'low', fleet: f => signedHrs(f.median_schedule_variance_hours), hint: 'Positive = habitually later than the ETA it quoted you.' },
-  { label: 'Avg slip when late', group: 'Reliability', fmt: c => hrs(c.kpis.avg_delay_when_late_hours), val: c => n(c.kpis.avg_delay_when_late_hours), better: 'low', hint: 'How bad it is when it does go wrong — separate question from how often.' },
-  { label: 'Transit variability (CV)', group: 'Reliability', fmt: c => (c.transit_spread.stats.cv_pct == null ? '—' : `${c.transit_spread.stats.cv_pct}%`), val: c => n(c.transit_spread.stats.cv_pct), better: 'low', hint: 'Spread as % of mean. Under 25% is plannable; over 50% forces buffer stock.' },
+  { label: 'On-time delivery', group: 'Reliability', kpi: 'analytics.otd_pct', fmt: c => <span className={otdClass(c.kpis.otd_pct)}>{formatPercent(c.kpis.otd_pct)}</span>, val: c => n(c.kpis.otd_pct), better: 'high', fleet: f => formatPercent(f.median_otd_pct) },
+  { label: 'Vs own promised ETA', group: 'Reliability', kpi: 'analytics.avg_transit_hours', fmt: c => signedHrs(c.kpis.schedule_variance_hours), val: c => n(c.kpis.schedule_variance_hours), better: 'low', fleet: f => signedHrs(f.median_schedule_variance_hours), hint: 'Positive = habitually later than the ETA it quoted you.' },
+  { label: 'Avg slip when late', group: 'Reliability', kpi: 'analytics.avg_delay_when_late_hours', fmt: c => hrs(c.kpis.avg_delay_when_late_hours), val: c => n(c.kpis.avg_delay_when_late_hours), better: 'low', hint: 'How bad it is when it does go wrong — separate question from how often.' },
+  { label: 'Transit variability (CV)', group: 'Reliability', kpi: 'analytics.avg_transit_hours', fmt: c => (c.transit_spread.stats.cv_pct == null ? '—' : `${c.transit_spread.stats.cv_pct}%`), val: c => n(c.transit_spread.stats.cv_pct), better: 'low', hint: 'Spread as % of mean. Under 25% is plannable; over 50% forces buffer stock.' },
 
-  { label: 'Avg transit', group: 'Time & speed', fmt: c => hrs(c.kpis.avg_transit_hours), val: c => n(c.kpis.avg_transit_hours), better: 'low', fleet: f => hrs(f.median_transit_hours) },
-  { label: 'Median transit', group: 'Time & speed', fmt: c => hrs(c.kpis.median_transit_hours), val: c => n(c.kpis.median_transit_hours), better: 'low' },
-  { label: 'Detention at plant', group: 'Time & speed', fmt: c => hrs(c.kpis.avg_detention_hours), val: c => n(c.kpis.avg_detention_hours), better: 'low', fleet: f => hrs(f.median_detention_hours) },
-  { label: 'Plant-to-VIVO', group: 'Time & speed', fmt: c => hrs(c.kpis.avg_plant_vivo_hours), val: c => n(c.kpis.avg_plant_vivo_hours), better: 'low' },
-  { label: 'Dispatch lead', group: 'Time & speed', fmt: c => hrs(c.kpis.avg_dispatch_lead_hours), val: c => n(c.kpis.avg_dispatch_lead_hours), better: 'low', fleet: f => hrs(f.median_dispatch_lead_hours) },
-  { label: 'Avg trip distance', group: 'Time & speed', fmt: c => formatDistance(c.kpis.avg_distance_km), hint: 'Context, not a score — it explains transit-hour gaps between carriers.' },
-  { label: 'Avg speed', group: 'Time & speed', fmt: c => (c.kpis.avg_speed_kmph == null ? '—' : `${c.kpis.avg_speed_kmph} km/h`), val: c => n(c.kpis.avg_speed_kmph), better: 'high', fleet: f => (f.median_speed_kmph == null ? '—' : `${f.median_speed_kmph} km/h`) },
+  { label: 'Avg transit', group: 'Time & speed', kpi: 'analytics.avg_transit_hours', fmt: c => hrs(c.kpis.avg_transit_hours), val: c => n(c.kpis.avg_transit_hours), better: 'low', fleet: f => hrs(f.median_transit_hours) },
+  { label: 'Median transit', group: 'Time & speed', kpi: 'analytics.median_transit_hours', fmt: c => hrs(c.kpis.median_transit_hours), val: c => n(c.kpis.median_transit_hours), better: 'low' },
+  { label: 'Detention at plant', group: 'Time & speed', kpi: 'analytics.avg_detention_hours', fmt: c => hrs(c.kpis.avg_detention_hours), val: c => n(c.kpis.avg_detention_hours), better: 'low', fleet: f => hrs(f.median_detention_hours) },
+  { label: 'Plant-to-VIVO', group: 'Time & speed', kpi: 'analytics.avg_plant_vivo_hours', fmt: c => hrs(c.kpis.avg_plant_vivo_hours), val: c => n(c.kpis.avg_plant_vivo_hours), better: 'low' },
+  { label: 'Dispatch lead', group: 'Time & speed', kpi: 'analytics.avg_dispatch_lead_hours', fmt: c => hrs(c.kpis.avg_dispatch_lead_hours), val: c => n(c.kpis.avg_dispatch_lead_hours), better: 'low', fleet: f => hrs(f.median_dispatch_lead_hours) },
+  { label: 'Avg trip distance', group: 'Time & speed', kpi: 'analytics.avg_km_per_trip', fmt: c => formatDistance(c.kpis.avg_distance_km), hint: 'Context, not a score — it explains transit-hour gaps between carriers.' },
+  { label: 'Avg speed', group: 'Time & speed', kpi: 'analytics.avg_speed_kmph', fmt: c => (c.kpis.avg_speed_kmph == null ? '—' : `${c.kpis.avg_speed_kmph} km/h`), val: c => n(c.kpis.avg_speed_kmph), better: 'high', fleet: f => (f.median_speed_kmph == null ? '—' : `${f.median_speed_kmph} km/h`) },
 
-  { label: 'Market (hired) trucks', group: 'Fleet & compliance', fmt: c => formatPercent(c.kpis.market_pct), hint: 'All-market means the carrier is really a broker — less control over quality.' },
-  { label: 'Speed alerts / trip', group: 'Fleet & compliance', fmt: c => c.kpis.violations_per_trip ?? '—', val: c => n(c.kpis.violations_per_trip), better: 'low', fleet: f => f.median_violations_per_trip ?? '—' },
-  { label: 'Speed alerts (total)', group: 'Fleet & compliance', fmt: c => formatNumber(c.kpis.speed_violations) },
-  { label: 'GPS uptime', group: 'Fleet & compliance', fmt: c => formatPercent(c.kpis.avg_gps_uptime), val: c => n(c.kpis.avg_gps_uptime), better: 'high', fleet: f => formatPercent(f.median_gps_uptime) },
-  { label: 'Drivers seen', group: 'Fleet & compliance', fmt: c => c.kpis.drivers ?? '—' },
+  { label: 'Market (hired) trucks', group: 'Fleet & compliance', kpi: 'analytics.market_share_pct', fmt: c => formatPercent(c.kpis.market_pct), hint: 'All-market means the carrier is really a broker — less control over quality.' },
+  { label: 'Speed alerts / trip', group: 'Fleet & compliance', kpi: 'analytics.avg_violations_per_trip', fmt: c => c.kpis.violations_per_trip ?? '—', val: c => n(c.kpis.violations_per_trip), better: 'low', fleet: f => f.median_violations_per_trip ?? '—' },
+  { label: 'Speed alerts (total)', group: 'Fleet & compliance', kpi: 'analytics.speed_violations', fmt: c => formatNumber(c.kpis.speed_violations) },
+  { label: 'GPS uptime', group: 'Fleet & compliance', kpi: 'analytics.avg_gps_uptime', fmt: c => formatPercent(c.kpis.avg_gps_uptime), val: c => n(c.kpis.avg_gps_uptime), better: 'high', fleet: f => formatPercent(f.median_gps_uptime) },
+  { label: 'Drivers seen', group: 'Fleet & compliance', kpi: 'group.drivers', fmt: c => c.kpis.drivers ?? '—' },
 ];
 
 /** Category mix as % of each carrier's own trips, so sizes don't drown shapes. */
@@ -115,6 +118,8 @@ export default function TransporterCompare() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { from, to, preset, setPreset, setCustom } = useDateRange();
   const { minTrips, setMinTrips } = useMinTrips();
+  // Drills carry the compared window; each tile adds its own carrier subject.
+  const drill = useDateKpiDrill(from, to);
   const [granularity, setGranularity] = useState<Granularity>('M');
 
   // The pick list doubles as the fleet context strip above the selector.
@@ -235,7 +240,8 @@ export default function TransporterCompare() {
       const row: Record<string, string | number> = { axis };
       cmp.forEach(c => {
         const v = val(c);
-        if (v == null || hi === lo) { row[c.name] = v == null ? 0 : 100; return; }
+        // missing = mid-scale, as on the Transporter List radar — not "worst"
+        if (v == null || hi === lo) { row[c.name] = v == null ? 50 : 100; return; }
         const norm = (100 * (v - lo)) / (hi - lo);
         row[c.name] = Math.round(invert ? 100 - norm : norm);
       });
@@ -380,10 +386,19 @@ export default function TransporterCompare() {
                   {c.kpis.rank != null ? `Rank #${c.kpis.rank}` : 'Unranked'} · score {c.kpis.score ?? '—'}
                 </p>
                 <div className="grid grid-cols-2 gap-2 mt-3 text-center">
-                  <Stat icon={Truck} label="Trips" value={formatNumber(c.trips)} color="text-blue-400" />
-                  <Stat icon={Target} label="On-time" value={formatPercent(c.kpis.otd_pct)} color="text-emerald-400" />
-                  <Stat icon={Clock} label="Transit" value={hrs(c.kpis.avg_transit_hours)} color="text-amber-400" />
-                  <Stat icon={Box} label="Detention" value={hrs(c.kpis.avg_detention_hours)} color="text-purple-400" />
+                  {/* Each carrier's tiles drill into that carrier's own trips. */}
+                  <Stat icon={Truck} label="Trips" value={formatNumber(c.trips)} color="text-blue-400"
+                    drillLabel={`List ${c.name}'s trips`}
+                    onDrill={() => drill('analytics.trips', { subject: { type: 'transporter', id: c.name } })} />
+                  <Stat icon={Target} label="On-time" value={formatPercent(c.kpis.otd_pct)} color="text-emerald-400"
+                    drillLabel={`See ${c.name}'s late trips`}
+                    onDrill={() => drill('analytics.otd_pct', { subject: { type: 'transporter', id: c.name } })} />
+                  <Stat icon={Clock} label="Transit" value={hrs(c.kpis.avg_transit_hours)} color="text-amber-400"
+                    drillLabel={`See ${c.name}'s slowest journeys`}
+                    onDrill={() => drill('analytics.avg_transit_hours', { subject: { type: 'transporter', id: c.name } })} />
+                  <Stat icon={Box} label="Detention" value={hrs(c.kpis.avg_detention_hours)} color="text-purple-400"
+                    drillLabel={`See ${c.name}'s longest detentions`}
+                    onDrill={() => drill('analytics.avg_detention_hours', { subject: { type: 'transporter', id: c.name } })} />
                 </div>
               </div>
             ))}
@@ -413,7 +428,7 @@ export default function TransporterCompare() {
             </h2>
             <p className="text-xs text-gray-500 mb-4">
               Green + trophy marks the best of the picked carriers on that row. The last column is the
-              median carrier across all {formatNumber(fleet?.transporters ?? 0)} in the window — beating
+              median of the {formatNumber(fleet?.qualified ?? 0)} carriers with enough trips in the window — beating
               each other means little if you are all below it.
             </p>
             <table className="w-full text-sm">
@@ -453,9 +468,21 @@ export default function TransporterCompare() {
                           </td>
                           {cmp.map((c, i) => (
                             <td key={c.name} className={`px-3 py-2 ${b === i ? 'text-emerald-400 font-semibold' : 'text-gray-200'}`}>
-                              <span className="inline-flex items-center gap-1.5">
-                                {m.fmt(c) ?? '—'}{b === i && <Trophy className="w-3 h-3" />}
-                              </span>
+                              {/* Every comparison cell opens that carrier's own
+                                  rows for that metric, so a losing number can be
+                                  investigated without leaving the comparison. */}
+                              {m.kpi ? (
+                                <button
+                                  onClick={() => drill(m.kpi!, { subject: { type: 'transporter', id: c.name } })}
+                                  title={`${c.name} — ${m.label.toLowerCase()}`}
+                                  className="inline-flex items-center gap-1.5 decoration-dotted underline-offset-4 hover:underline">
+                                  {m.fmt(c) ?? '—'}{b === i && <Trophy className="w-3 h-3" />}
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5">
+                                  {m.fmt(c) ?? '—'}{b === i && <Trophy className="w-3 h-3" />}
+                                </span>
+                              )}
                             </td>
                           ))}
                           <td className="px-3 py-2 text-gray-500 text-xs whitespace-nowrap">
@@ -651,12 +678,20 @@ function GrainToggle({ value, onChange }: { value: Granularity; onChange: (g: Gr
   );
 }
 
-function Stat({ icon: Icon, label, value, color }:
-  { icon: LucideIcon; label: string; value: ReactNode; color: string }) {
+function Stat({ icon: Icon, label, value, color, onDrill, drillLabel }:
+  { icon: LucideIcon; label: string; value: ReactNode; color: string;
+    onDrill?: () => void; drillLabel?: string }) {
   return (
     <div className="bg-gray-800/40 rounded-lg py-2">
       <Icon className={`w-4 h-4 mx-auto mb-1 ${color}`} />
-      <p className="text-sm font-bold text-white leading-none">{value ?? '—'}</p>
+      {onDrill ? (
+        <button onClick={onDrill} title={drillLabel || 'View breakdown'}
+          className="text-sm font-bold text-white leading-none decoration-dotted underline-offset-4 hover:underline">
+          {value ?? '—'}
+        </button>
+      ) : (
+        <p className="text-sm font-bold text-white leading-none">{value ?? '—'}</p>
+      )}
       <p className="text-[9px] text-gray-500 mt-0.5">{label}</p>
     </div>
   );

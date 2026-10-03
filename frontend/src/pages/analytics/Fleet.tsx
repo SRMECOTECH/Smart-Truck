@@ -9,12 +9,14 @@ import DonutChart from '../../components/charts/DonutChart';
 import HBarChart from '../../components/charts/HBarChart';
 import HistogramChart from '../../components/charts/HistogramChart';
 import { useApi } from '../../hooks/useApi';
+import { useTtaKpiDrill } from '../../hooks/useKpiDrill';
 import { useTTAFilters } from '../../components/tta/dashboard/FilterContext';
 import { getDashDistribution, getDashFleet, type GroupRow } from '../../services/ttaDashboard';
 import { formatNumber } from '../../lib/formatters';
 
 export default function Fleet() {
   const { params, paramsKey } = useTTAFilters();
+  const drill = useTtaKpiDrill();
   const { data, loading } = useApi(() => getDashFleet(params), [paramsKey]);
   const { data: uptime } = useApi(() => getDashDistribution('gps_uptime', params), [paramsKey]);
 
@@ -49,9 +51,31 @@ export default function Fleet() {
                 <p className="text-xs text-gray-500 mb-1 flex items-center gap-1.5">
                   <Home className="w-3.5 h-3.5 text-blue-400" /> {om.name} fleet
                 </p>
-                <p className="text-xl font-bold text-gray-100">{formatNumber(om.trips)} trips</p>
-                <p className="text-[11px] text-gray-500 mt-1">
-                  OTD {om.otd_pct ?? '—'}% · transit {om.avg_transit_hours ?? '—'} h · {om.vehicles} vehicles
+                {/* Each figure narrows to this class, so the drawer lists only
+                    the Own (or Market) trips the tile is counting. */}
+                <button onClick={() => drill('analytics.trips', { filters: { own_market: om.name } })}
+                  title={`List ${om.name} fleet trips`}
+                  className="text-xl font-bold text-gray-100 text-left decoration-dotted underline-offset-4 hover:underline">
+                  {formatNumber(om.trips)} trips
+                </button>
+                <p className="text-[11px] text-gray-500 mt-1 flex flex-wrap gap-x-1">
+                  <button onClick={() => drill('analytics.otd_pct', { filters: { own_market: om.name } })}
+                    title={`See ${om.name} trips that missed ETA`}
+                    className="decoration-dotted underline-offset-2 hover:underline hover:text-gray-300">
+                    OTD {om.otd_pct ?? '—'}%
+                  </button>
+                  <span>·</span>
+                  <button onClick={() => drill('analytics.avg_transit_hours', { filters: { own_market: om.name } })}
+                    title={`See the slowest ${om.name} journeys`}
+                    className="decoration-dotted underline-offset-2 hover:underline hover:text-gray-300">
+                    transit {om.avg_transit_hours ?? '—'} h
+                  </button>
+                  <span>·</span>
+                  <button onClick={() => drill('analytics.vehicles', { filters: { own_market: om.name } })}
+                    title={`List ${om.name} vehicles`}
+                    className="decoration-dotted underline-offset-2 hover:underline hover:text-gray-300">
+                    {om.vehicles} vehicles
+                  </button>
                 </p>
               </div>
             ))}
@@ -103,7 +127,7 @@ export default function Fleet() {
               </div>
             </ChartCard>
             <ChartCard title="📡 Low GPS-uptime Vehicles" icon={WifiOff} iconColor="text-amber-400"
-              explain="Vehicles under 80% uptime with ≥ 2 trips, worst first — these are your tracking blind spots.">
+              explain="Vehicles under 80% average uptime over ≥ 2 trips that report uptime, worst first — these are your tracking blind spots.">
               <div className="max-h-[360px] overflow-y-auto">
                 <DataTable columns={[
                   { key: 'vehicle_no', label: 'Vehicle', render: (r: any) => <span className="text-gray-200 font-mono text-xs">{r.vehicle_no}</span> },

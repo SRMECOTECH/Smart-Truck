@@ -7,6 +7,7 @@ import KPICard from '../components/ui/KPICard';
 import Badge from '../components/ui/Badge';
 import Spinner from '../components/ui/Spinner';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { getDriverDetail, getDriverTrend, getDriverDrivingPattern, getDriverAlerts } from '../services/drivers';
 import { getDriverScore } from '../services/ml';
 import { CHART_COLORS } from '../lib/colors';
@@ -73,6 +74,9 @@ export default function DriverDetail() {
   const [groupBy, setGroupBy] = useState<'month' | 'week' | 'day'>('month');
 
   const { data, loading } = useApi<DriverDetailType>(() => getDriverDetail(driverId), [driverId]);
+  // `entity.*` drills apply the same base filter driver_summary is built from,
+  // so the drawer counts exactly the trips these tiles counted.
+  const drill = useKpiDrill(undefined, { type: 'driver', id: driverId });
 
   // Trend with date filtering (manual fetch)
   const [trend, setTrend] = useState<DriverTrend[] | null>(null);
@@ -114,10 +118,12 @@ export default function DriverDetail() {
   }, [driverId]);
 
   if (loading) return <Spinner />;
-  if (!data) return <p className="text-gray-500">Driver not found</p>;
+  if (!data || !data.summary) return <p className="text-gray-500">Driver not found</p>;
 
   const s = data.summary;
-  const score = scoreData?.composite_score ?? null;
+  // Same backend score the Drivers list shows (fleet-wide priors), so list and
+  // detail agree; the ML score is only a fallback (no model is trained today).
+  const score = (s as any).composite_score ?? scoreData?.composite_score ?? null;
   const rank = score != null ? getRankLabel(score) : null;
 
   // Build radar data from score breakdown
@@ -200,10 +206,14 @@ export default function DriverDetail() {
 
       {/* ===== KPI CARDS ===== */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <KPICard label="Total Trips" value={formatNumber(s.total_trips)} icon={MapPin} color="blue" />
-        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate)} />
-        <KPICard label="Avg Speed" value={formatSpeed(s.avg_speed_kmph)} icon={Gauge} color="cyan" />
-        <KPICard label="Avg Delay" value={`${(s.avg_eta_delay_min || 0).toFixed(0)} min`} icon={Clock} color={s.avg_eta_delay_min <= 30 ? 'green' : 'amber'} />
+        <KPICard label="Total Trips" value={formatNumber(s.total_trips)} icon={MapPin} color="blue"
+          drillLabel="List this driver's trips" onDrill={() => drill('entity.total_trips')} />
+        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate)}
+          drillLabel="See the trips that missed ETA" onDrill={() => drill('entity.eta_success_rate')} />
+        <KPICard label="Avg Speed" value={formatSpeed(s.avg_speed_kmph)} icon={Gauge} color="cyan"
+          drillLabel="See the fastest trips" onDrill={() => drill('entity.avg_speed_kmph')} />
+        <KPICard label="Avg Delay" value={s.avg_eta_delay_min == null ? '-' : `${s.avg_eta_delay_min.toFixed(0)} min`} icon={Clock} color={s.avg_eta_delay_min == null ? 'blue' : s.avg_eta_delay_min <= 30 ? 'green' : 'amber'}
+          drillLabel="See the worst delays" onDrill={() => drill('entity.avg_eta_delay_min')} />
       </div>
 
       {/* ===== PERFORMANCE BAR + ROUTES/VEHICLES ===== */}
@@ -352,7 +362,7 @@ export default function DriverDetail() {
         <h2 className="text-lg font-semibold text-white flex items-center gap-2">
           <Zap className="w-5 h-5 text-yellow-400" /> Journey Insights
           {drivingPattern?.trip_count != null && (
-            <span className="text-xs text-gray-500 font-normal">· {drivingPattern.trip_count} trip{drivingPattern.trip_count !== 1 ? 's' : ''} in window</span>
+            <span className="text-xs text-gray-500 font-normal">· {drivingPattern.trip_count} trip{drivingPattern.trip_count !== 1 ? 's' : ''} with GPS in window</span>
           )}
         </h2>
         <div className="flex flex-wrap gap-1.5">
@@ -370,8 +380,8 @@ export default function DriverDetail() {
 
       {insightsLoading ? <div className="mb-6"><Spinner /></div> : (
         <>
-          {/* ===== SAFETY ALERTS (derived from GPS) ===== */}
-          {alerts && (
+          {/* ===== SAFETY ALERTS (derived from GPS) — none without GPS, not "clean" ===== */}
+          {alerts && alerts.trip_count > 0 && (
             <div className="bg-gray-900 rounded-xl border border-gray-800 p-5 mb-6">
               <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
                 <h3 className="text-base font-semibold text-white flex items-center gap-2">
@@ -579,7 +589,7 @@ export default function DriverDetail() {
                   <td className="px-3 py-2 text-gray-400">{formatDateTime(t.trip_start)}</td>
                   <td className="px-3 py-2 text-right text-gray-300">{formatDuration(t.trip_duration_minutes)}</td>
                   <td className="px-3 py-2 text-center">
-                    <Badge label={t.eta_met ? 'Yes' : 'No'} variant={t.eta_met ? 'success' : 'danger'} />
+                    <Badge label={t.eta_met == null ? 'Unknown' : t.eta_met ? 'Yes' : 'No'} variant={t.eta_met == null ? 'neutral' : t.eta_met ? 'success' : 'danger'} />
                   </td>
                   <td className="px-3 py-2 text-right text-gray-300">{formatSpeed(t.avg_speed_kmph)}</td>
                   <td className="px-3 py-2 text-right text-gray-300">{formatDistance(t.trip_km)}</td>

@@ -12,6 +12,7 @@ import ChartCard from '../components/ui/ChartCard';
 import DonutChart from '../components/charts/DonutChart';
 import HotspotMap from '../components/tta/HotspotMap';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { formatNumber, formatDateTime } from '../lib/formatters';
 import {
   getHotspots, getHotspotDetail, getHotspotStatus, refreshHotspots,
@@ -82,6 +83,7 @@ export default function TTAHotspots() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [labelNote, setLabelNote] = useState('');
+  const drill = useKpiDrill();
 
   const { data, loading, refetch } = useApi(
     () => getHotspots(limit, includeLowSupport, includeAmenities),
@@ -222,14 +224,21 @@ export default function TTAHotspots() {
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <KPICard label="Hotspots in queue" value={formatNumber(kpis?.clusters ?? 0)} icon={ShieldAlert} color="red" />
-        <KPICard label="Stops clustered" value={formatNumber(kpis?.stops ?? 0)} icon={MapPin} color="blue" />
-        <KPICard label="Top score" value={kpis?.top_score != null ? Number(kpis.top_score).toFixed(1) : '—'} icon={Crosshair} color="amber" />
+        {/* The tile counts every cluster; the ranked queue hides low-support and
+            amenity-adjacent ones. The drawer shows both — "205 of 279". */}
+        <KPICard label="Hotspots found" value={formatNumber(kpis?.clusters ?? 0)} icon={ShieldAlert} color="red"
+          drillLabel="Open the ranked queue" onDrill={() => drill('hotspots.clusters')} />
+        <KPICard label="Stops clustered" value={formatNumber(kpis?.stops ?? 0)} icon={MapPin} color="blue"
+          drillLabel="See the clusters by stop volume" onDrill={() => drill('hotspots.stops')} />
+        <KPICard label="Top score" value={kpis?.top_score != null ? Number(kpis.top_score).toFixed(1) : '—'} icon={Crosshair} color="amber"
+          drillLabel="See the highest-scoring clusters" onDrill={() => drill('hotspots.top_score')} />
         <KPICard
           label="Stop corpus"
           value={formatNumber(status?.corpus?.stops ?? 0)}
           icon={Truck}
           color="cyan"
+          drillLabel="See the clusters these stops formed"
+          onDrill={() => drill('hotspots.corpus_stops')}
         />
       </div>
 

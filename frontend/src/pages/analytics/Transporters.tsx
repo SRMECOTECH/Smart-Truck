@@ -165,7 +165,7 @@ export default function Transporters() {
       </ChartCard>
 
       <ChartCard title="Transit Time Spread" icon={Box} iconColor="text-cyan-400" className="mt-6"
-        explain="Box plot per carrier (top 10 by volume). A short box = predictable partner; a tall box with many dots = erratic, forcing buffer stock downstream.">
+        explain="Box plot per carrier (the 10 carriers with the most trips that have a recorded transit time — a carrier with many LOCAL trips lacking transit can be left out). A short box = predictable partner; a tall box with many dots = erratic, forcing buffer stock downstream.">
         <BoxPlotChart groups={box?.groups ?? []} unit="h" />
       </ChartCard>
     </PageContainer>

@@ -24,6 +24,7 @@ import RadarCompareChart from '../components/charts/RadarCompareChart';
 import GradePill, { otdClass } from '../components/transporters/GradePill';
 import { useApi } from '../hooks/useApi';
 import { useDateRange } from '../hooks/useDateRange';
+import { useDateKpiDrill } from '../hooks/useKpiDrill';
 import { useMinTrips } from '../hooks/useMinTrips';
 import {
   listTransporters, getTransporterAnalytics,
@@ -44,6 +45,8 @@ type Granularity = 'D' | 'W' | 'M';
 export default function TransporterList() {
   const navigate = useNavigate();
   const { from, to, preset, setPreset, setCustom } = useDateRange();
+  // The fleet KPI block is computed over this date window, so drills carry it.
+  const drill = useDateKpiDrill(from, to);
   const { minTrips, setMinTrips } = useMinTrips();
   const [search, setSearch] = useState('');
   const [granularity, setGranularity] = useState<Granularity>('M');
@@ -155,13 +158,20 @@ export default function TransporterList() {
 
       {/* Fleet-level context: how much freight, how well it moves, how concentrated */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
-        <KPICard label="Carriers" value={formatNumber(fleet?.transporters ?? all.length)} icon={Handshake} color="blue" />
-        <KPICard label="Trips" value={formatNumber(fleet?.trips ?? 0)} icon={Truck} color="purple" />
+        <KPICard label="Carriers" value={formatNumber(fleet?.transporters ?? all.length)} icon={Handshake} color="blue"
+          drillLabel="List the carriers" onDrill={() => drill('analytics.transporters')} />
+        <KPICard label="Trips" value={formatNumber(fleet?.trips ?? 0)} icon={Truck} color="purple"
+          drillLabel="List the trips" onDrill={() => drill('analytics.trips')} />
         <KPICard label="Fleet On-Time" value={formatPercent(fleet?.otd_pct)} icon={Target}
-          color={(fleet?.otd_pct ?? 0) >= 90 ? 'green' : (fleet?.otd_pct ?? 0) >= 80 ? 'amber' : 'red'} />
-        <KPICard label="Distance" value={formatDistance(fleet?.total_km)} icon={Truck} color="cyan" />
+          color={(fleet?.otd_pct ?? 0) >= 90 ? 'green' : (fleet?.otd_pct ?? 0) >= 80 ? 'amber' : 'red'}
+          drillLabel="See the trips that missed ETA" onDrill={() => drill('analytics.otd_pct')} />
+        <KPICard label="Distance" value={formatDistance(fleet?.total_km)} icon={Truck} color="cyan"
+          drillLabel="See the longest hauls" onDrill={() => drill('analytics.total_km')} />
+        {/* Concentration is a property of the carrier mix, so it drills to the
+            ranked carrier table rather than to trips. */}
         <KPICard label="Top-3 Share" value={formatPercent(fleet?.top3_share_pct)} icon={PieChart}
-          color={(fleet?.top3_share_pct ?? 0) >= 70 ? 'amber' : 'green'} />
+          color={(fleet?.top3_share_pct ?? 0) >= 70 ? 'amber' : 'green'}
+          drillLabel="See carriers ranked by volume" onDrill={() => drill('analytics.transporters')} />
       </div>
 
       <div className="flex items-center gap-4 flex-wrap mb-6">

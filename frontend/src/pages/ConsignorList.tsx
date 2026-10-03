@@ -4,6 +4,7 @@ import { Factory, Truck, Users } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import DataTable from '../components/ui/DataTable';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { getConsignorsOverview, type ConsignorRow } from '../services/partners';
 import { formatNumber, formatPercent, formatSpeed, formatDistance, formatDate } from '../lib/formatters';
 
@@ -11,6 +12,8 @@ const otdClass = (v: number | null) =>
   v == null ? 'text-gray-500' : v >= 95 ? 'text-emerald-400 font-semibold' : v >= 80 ? 'text-amber-400' : 'text-red-400 font-semibold';
 
 export default function ConsignorList() {
+  // these stats come from `trips`, which is ZONAL-only — drill the same set
+  const drill = useKpiDrill({ trip_scopes: 'ZONAL' });
   const navigate = useNavigate();
   const [sortBy, setSortBy] = useState('trips');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
@@ -33,9 +36,12 @@ export default function ConsignorList() {
   return (
     <PageContainer title="Consignors">
       <div className="flex flex-wrap items-center gap-6 mb-6">
-        <Stat icon={Factory} color="text-amber-400" label="Consignors" value={formatNumber(all.length)} />
-        <Stat icon={Truck} color="text-purple-400" label="Total Trips" value={formatNumber(totalTrips)} />
-        <Stat icon={Users} color="text-blue-400" label="Consignees Served" value={formatNumber(all.reduce((s, c) => s + c.consignees, 0))} />
+        <Stat icon={Factory} color="text-amber-400" label="Consignors" value={formatNumber(all.length)} 
+          onDrill={() => drill('group.consignors')} drillLabel="List the consignors" />
+        <Stat icon={Truck} color="text-purple-400" label="Total Trips" value={formatNumber(totalTrips)} 
+          onDrill={() => drill('analytics.trips')} drillLabel="List the trips" />
+        <Stat icon={Users} color="text-blue-400" label="Consignees Served" value={formatNumber(all.reduce((s, c) => s + c.consignees, 0))} 
+          onDrill={() => drill('group.consignees')} drillLabel="List the customers" />
       </div>
 
       <div className="bg-gray-900 rounded-xl border border-gray-800 p-2">
@@ -51,7 +57,7 @@ export default function ConsignorList() {
             { key: 'otd_pct', label: 'On-Time %', sortable: true, render: r => <span className={otdClass(r.otd_pct)}>{formatPercent(r.otd_pct)}</span> },
             { key: 'consignees', label: 'Consignees', sortable: true },
             { key: 'total_km', label: 'Distance', sortable: true, render: r => formatDistance(r.total_km) },
-            { key: 'avg_speed', label: 'Avg Speed', sortable: true, render: r => formatSpeed(r.avg_speed) },
+            { key: 'avg_speed', label: 'Avg Speed (incl. stops)', sortable: true, render: r => formatSpeed(r.avg_speed) },
             { key: 'vehicles', label: 'Vehicles', sortable: true },
             { key: 'drivers', label: 'Drivers', sortable: true },
             { key: 'last_trip', label: 'Last Trip', sortable: true, render: r => formatDate(r.last_trip) },
@@ -63,11 +69,17 @@ export default function ConsignorList() {
   );
 }
 
-function Stat({ icon: Icon, color, label, value }: { icon: any; color: string; label: string; value: string }) {
+function Stat({ icon: Icon, color, label, value, onDrill, drillLabel }:
+  { icon: any; color: string; label: string; value: string; onDrill?: () => void; drillLabel?: string }) {
   return (
     <div className="flex items-center gap-2">
       <Icon className={`w-5 h-5 ${color}`} />
-      <span className="text-sm text-gray-400">{label}: <span className="text-white font-semibold">{value}</span></span>
+      <span className="text-sm text-gray-400">{label}:{' '}
+        {onDrill ? (
+          <button onClick={onDrill} title={drillLabel || 'View breakdown'}
+            className="text-white font-semibold decoration-dotted underline-offset-4 hover:underline">{value}</button>
+        ) : <span className="text-white font-semibold">{value}</span>}
+      </span>
     </div>
   );
 }
