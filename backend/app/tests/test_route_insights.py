@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from backend.app.services import route_insights
-from backend.app.services.route_insights import (build_variants, classify_halts, lane_analysis,
+from backend.app.services.route_insights import (_promise_hours, build_variants, classify_halts, lane_analysis,
                                                  lane_baseline, lane_trips)
 from backend.app.services.trip_route import line_haul, summarize_route
 
@@ -104,6 +104,7 @@ def _trips(carrier, scope, n, transit_h, start, **extra):
             "transit_hours": transit_h[i % len(transit_h)],
             "detention_hours": extra.get("det", 1.0), "plant_vivo_hours": 2.0,
             "run_hours": None, "stop_hours": None, "distance_km": None, "gps_uptime": None,
+            "driver_name": f"D-{carrier}", "vehicle_no": f"V-{carrier}-{i}", "trip_status": "Close",
         })
     return rows
 
@@ -190,3 +191,23 @@ def test_route_variants_ignore_dispatch_gates_and_incomplete_trails():
     assert best["score"] < other["score"]
     assert b["incomplete_trips"] == 1 and b["complete_trips"] == 12
     assert 31 not in b["assignment"]
+
+
+def test_promise_rounds_up_to_a_holdable_commitment():
+    assert _promise_hours(56.59) == 57.0      # long haul: next whole hour
+    assert _promise_hours(6.0) == 6.0
+    assert _promise_hours(4.28) == 4.5        # short run: next half hour
+    assert _promise_hours(4.5) == 4.5
+
+
+def test_planning_promise_uses_history_before_the_window(monkeypatch):
+    monkeypatch.setattr(route_insights, "_fence_origin_minutes", lambda conn, ids: {})
+    monkeypatch.setattr(route_insights, "_load_halts",
+                        lambda conn, win: (pd.DataFrame(), set(), pd.DataFrame()))
+    hist = _trips("H", "ZONAL", 40, [float(h) for h in range(1, 41)], datetime(2026, 8, 1))
+    late = _trips("L", "ZONAL", 10, [100.0], datetime(2026, 9, 2))
+    res = lane_analysis(None, pd.DataFrame(hist + late), "JAMSHEDPUR", "RANCHI", "2026-09-01", "2026-09-30")
+    p = res["planning"]["promise"][0]
+    assert p["history_trips"] == 40 and p["window_trips"] == 10
+    assert p["suggested_hours"] == 35.0                 # P85 of 1..40 = 34.15 -> 35
+    assert p["suggested_hit_pct"] == 0.0                # every 100 h trip in the window misses it

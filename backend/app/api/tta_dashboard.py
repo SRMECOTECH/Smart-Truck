@@ -23,6 +23,7 @@ def dashboard_filters(
     date_to: str = "",
     transporters: str = "",
     destinations: str = "",
+    origins: str = "",          # with destinations, scopes one lane (Route Analysis drills)
     vehicle_categories: str = "",
     own_market: str = "",
     consignors: str = "",
@@ -51,6 +52,7 @@ def dashboard_filters(
         "date_to": date_to or None,
         "transporters": multi(transporters),
         "destinations": multi(destinations),
+        "origins": multi(origins),
         "vehicle_categories": multi(vehicle_categories),
         "own_market": multi(own_market),
         "consignors": None if scope.active else multi(consignors),

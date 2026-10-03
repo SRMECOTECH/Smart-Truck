@@ -170,6 +170,30 @@ export interface LaneRoutes {
            weights: { speed: number; km: number; reliability: number } };
 }
 
+export interface WeeklyPoint {
+  week: string;
+  trips: number;
+  median_transit_hours: number | null;
+  on_time_pct: number | null;
+  median_dest_detention_hours: number | null;
+  unusual_per_100_trips: number | null;
+}
+
+export interface LanePlanning {
+  promise: { scope: string; history_trips: number; window_trips: number; confidence: 'high' | 'low' | 'none';
+             levels: { pctl: number; hours: number | null; hit_pct: number | null }[];
+             suggested_hours: number; suggested_hit_pct: number | null }[];
+  detention_free_hours: number;
+  detention_by_carrier: { name: string; trips: number; detained_trips: number; chargeable_hours: number | null }[];
+  detention_chargeable_hours: number | null;
+  dispatch_by_hour: { hour: number; trips: number; median_transit_hours: number | null; median_index: number | null;
+                      on_time_pct: number | null; median_dest_detention_hours: number | null }[];
+  best_dispatch_hour: number | null;
+  dispatch_min_trips: number;
+  weekly: WeeklyPoint[];
+  weekly_by_carrier: Record<string, WeeklyPoint[]>;
+}
+
 export interface LaneAnalysis {
   lane: { origin: string; destination: string; scopes: Record<string, number>; first_trip: string; last_trip: string };
   window: { date_from: string; date_to: string };
@@ -177,6 +201,13 @@ export interface LaneAnalysis {
   overview: LaneStats & { transporters: number };
   halts: LaneHalts;
   routes: LaneRoutes;
+  planning: LanePlanning;
+  time_patterns: { day_of_week: number; hour_of_day: number; trip_count: number; median_transit_hours: number | null }[];
+  top_drivers: { driver_name: string; trips: number; transporter: string | null;
+                 median_transit_hours: number | null; on_time_pct: number | null }[];
+  recent_trips: { trip_id: number; dept: string | null; transporter: string | null; vehicle: string | null;
+                  driver: string | null; scope: string; status: string | null; transit_hours: number | null;
+                  on_time: boolean | null; dest_detention_hours: number | null }[];
   transporters: LaneTransporter[];
   best: string | null;
   worst: string | null;

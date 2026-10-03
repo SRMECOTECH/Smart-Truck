@@ -483,6 +483,148 @@ def _route_sections(conn, built: dict, win: pd.DataFrame, lane: dict) -> dict:
                   "weights": {"speed": ROUTE_W_SPEED, "km": ROUTE_W_KM, "reliability": ROUTE_W_RELIABILITY}}}
 
 
+PROMISE_PCTLS = (0.50, 0.75, 0.85, 0.90)
+DISPATCH_MIN_TRIPS = 5       # an hour needs this many arrived trips to be compared
+
+
+def _promise_hours(h: float) -> float:
+    """Round a percentile UP to a promise a carrier can be held to: whole hours
+    for 6 h+ journeys, half hours below that."""
+    import math
+    step = 1.0 if h >= 6 else 0.5
+    return math.ceil(h / step) * step
+
+
+def _planning_sections(lane: pd.DataFrame, win: pd.DataFrame, start: pd.Timestamp) -> dict:
+    """Phase 4: promised transit per feed, detention hours over free time per
+    carrier (cost is rate x hours, the rate entered on the page), dispatch hour,
+    weekly trend."""
+    valid = lane[lane["ata_dt"].notna() & lane["transit_hours"].notna()]
+    hist = valid[(valid["dept_dt"] >= start - pd.Timedelta(days=settings.ROUTE_STD_DAYS))
+                 & (valid["dept_dt"] < start)]
+    v = win[win["ata_dt"].notna() & win["transit_hours"].notna()]
+
+    promise = []
+    for scope, h in hist.groupby("trip_scope"):
+        graded = v[v["trip_scope"] == scope]["transit_hours"]
+        levels = [{"pctl": p, "hours": _rnd(h["transit_hours"].quantile(p), 2),
+                   "hit_pct": _rnd(100 * (graded <= h["transit_hours"].quantile(p)).mean(), 1)
+                   if len(graded) else None} for p in PROMISE_PCTLS]
+        p85 = float(h["transit_hours"].quantile(0.85))
+        suggested = _promise_hours(p85)
+        promise.append({"scope": scope, "history_trips": int(len(h)), "window_trips": int(len(graded)),
+                        "levels": levels, "suggested_hours": suggested,
+                        "suggested_hit_pct": _rnd(100 * (graded <= suggested).mean(), 1) if len(graded) else None,
+                        "confidence": ("high" if len(h) >= settings.ROUTE_STD_MIN_TRIPS
+                                       else "low" if len(h) >= settings.ROUTE_STD_LOW_CONF_TRIPS else "none")})
+
+    det = win[win["detention_hours"].notna()]
+    over = (det["detention_hours"] - DETENTION_BREACH_H).clip(lower=0)
+    cost = (det.assign(_over=over).dropna(subset=["transporter"]).groupby("transporter")
+               .agg(trips=("trip_id", "count"), detained_trips=("_over", lambda s: int((s > 0).sum())),
+                    chargeable_hours=("_over", "sum")).reset_index()
+               .sort_values("chargeable_hours", ascending=False))
+
+    by_hour = []
+    for hr, g in v.groupby(v["dept_dt"].dt.hour):
+        if len(g) < DISPATCH_MIN_TRIPS:
+            continue
+        graded = g[g["baseline_hours"].notna()]
+        idx = (g["transit_hours"] / g["yardstick_hours"]).dropna()
+        by_hour.append({"hour": int(hr), "trips": int(len(g)),
+                        "median_transit_hours": _rnd(g["transit_hours"].median(), 2),
+                        "median_index": _rnd(idx.median(), 3) if len(idx) else None,
+                        "on_time_pct": _rnd(100 * (graded["transit_hours"] <= graded["baseline_hours"]).mean(), 1)
+                        if len(graded) else None,
+                        "median_dest_detention_hours": _rnd(g["detention_hours"].median(), 2)
+                        if g["detention_hours"].notna().any() else None})
+    ranked = [h for h in by_hour if h["median_index"] is not None]
+    best_hour = min(ranked, key=lambda h: h["median_index"])["hour"] if ranked else None
+
+    # Every week of the window, empty ones included: a week with no trips is a
+    # data gap (sync off, lost trails), and dropping it would draw a line
+    # straight across the gap as if nothing happened.
+    weeks = pd.period_range(start, win["dept_dt"].max() if win["dept_dt"].notna().any() else start,
+                            freq="W-SUN")
+
+    def weekly(frame: pd.DataFrame) -> list[dict]:
+        out = []
+        groups = dict(list(frame.groupby(frame["dept_dt"].dt.to_period("W-SUN"))))
+        for wk in weeks:
+            g = groups.get(wk)
+            if g is None:
+                out.append({"week": wk.start_time.strftime("%Y-%m-%d"), "trips": 0,
+                            "median_transit_hours": None, "on_time_pct": None,
+                            "median_dest_detention_hours": None, "unusual_per_100_trips": None})
+                continue
+            gv = g[g["ata_dt"].notna() & g["transit_hours"].notna()]
+            graded = gv[gv["baseline_hours"].notna()]
+            h = gv[gv["has_stop_data"]]
+            out.append({"week": wk.start_time.strftime("%Y-%m-%d"), "trips": int(len(g)),
+                        "median_transit_hours": _rnd(gv["transit_hours"].median(), 2) if len(gv) else None,
+                        "on_time_pct": _rnd(100 * (graded["transit_hours"] <= graded["baseline_hours"]).mean(), 1)
+                        if len(graded) else None,
+                        "median_dest_detention_hours": _rnd(g["detention_hours"].median(), 2)
+                        if g["detention_hours"].notna().any() else None,
+                        "unusual_per_100_trips": _rnd(100 * h["unusual_n"].sum() / len(h), 1) if len(h) else None})
+        return out
+
+    d = win.dropna(subset=["dept_dt"])
+    return {
+        "promise": promise,
+        "detention_free_hours": DETENTION_BREACH_H,
+        "detention_by_carrier": [{"name": r.transporter, "trips": int(r.trips),
+                                  "detained_trips": int(r.detained_trips),
+                                  "chargeable_hours": _rnd(r.chargeable_hours, 1)} for r in cost.itertuples()],
+        "detention_chargeable_hours": _rnd(float(over.sum()), 1),
+        "dispatch_by_hour": by_hour, "best_dispatch_hour": best_hour,
+        "dispatch_min_trips": DISPATCH_MIN_TRIPS,
+        "weekly": weekly(d),
+        "weekly_by_carrier": {c: weekly(g) for c, g in d.dropna(subset=["transporter"]).groupby("transporter")},
+    }
+
+
+def _detail_sections(win: pd.DataFrame) -> dict:
+    """The legacy Route Detail sections, rebuilt on the TTA frame: departure
+    time pattern, top drivers, recent trips. On time = vs the feed baseline."""
+    v = win[win["ata_dt"].notna() & win["transit_hours"].notna()]
+    on_time = (v["transit_hours"] <= v["baseline_hours"]).where(v["baseline_hours"].notna())
+
+    d = win.dropna(subset=["dept_dt"])
+    # HeatmapGrid wants MySQL DAYOFWEEK (1 = Sunday); pandas dayofweek is 0 = Monday
+    pattern = (d.assign(hour_of_day=d["dept_dt"].dt.hour,
+                        day_of_week=(d["dept_dt"].dt.dayofweek + 1) % 7 + 1)
+                .groupby(["day_of_week", "hour_of_day"])
+                .agg(trip_count=("trip_id", "count"), median_transit_hours=("transit_hours", "median"))
+                .reset_index())
+
+    drivers = []
+    for name, g in v.dropna(subset=["driver_name"]).groupby("driver_name"):
+        ot = on_time.loc[g.index].dropna()
+        drivers.append({"driver_name": name, "trips": int(len(g)),
+                        "transporter": g["transporter"].mode().iat[0] if g["transporter"].notna().any() else None,
+                        "median_transit_hours": _rnd(g["transit_hours"].median(), 2),
+                        "on_time_pct": _rnd(100 * ot.mean(), 1) if len(ot) else None})
+    drivers.sort(key=lambda r: -r["trips"])
+
+    recent = win.sort_values("dept_dt", ascending=False).head(20)
+    return {
+        "time_patterns": [{k: (_rnd(r[k], 2) if k == "median_transit_hours" else int(r[k]))
+                           for k in ("day_of_week", "hour_of_day", "trip_count", "median_transit_hours")}
+                          for _, r in pattern.iterrows()],
+        "top_drivers": drivers[:10],
+        "recent_trips": [{
+            "trip_id": int(r.trip_id), "dept": r.dept_dt.strftime("%Y-%m-%d %H:%M") if pd.notna(r.dept_dt) else None,
+            "transporter": r.transporter, "vehicle": r.vehicle_no, "driver": r.driver_name,
+            "scope": r.trip_scope, "status": r.trip_status,
+            "transit_hours": _rnd(r.transit_hours, 2) if pd.notna(r.ata_dt) else None,
+            "on_time": (None if pd.isna(r.ata_dt) or pd.isna(r.transit_hours) or pd.isna(r.baseline_hours)
+                        else bool(r.transit_hours <= r.baseline_hours)),
+            "dest_detention_hours": _rnd(r.detention_hours, 2),
+        } for r in recent.itertuples()],
+    }
+
+
 def _halt_sections(halts: pd.DataFrame, win: pd.DataFrame, origin_pt, dest_pt) -> dict:
     """Halt mix, hour-of-day profile (lane and per carrier, minutes per trip)
     and the unusual-halt fact list."""
@@ -622,6 +764,8 @@ def lane_analysis(conn, df: pd.DataFrame, origin: str, destination: str,
         "baselines": baselines,
         "overview": overview,
         "halts": _halt_sections(halts, win, origin_pt, dest_pt),
+        **_detail_sections(win),
+        "planning": _planning_sections(lane, win, start),
         "routes": _route_sections(conn, build_variants(routes, win, origin_pt, dest_pt), win,
                                   {"origin": lane["origin"].iloc[0], "destination": lane["destination"].iloc[0]}),
         "transporters": ranking,

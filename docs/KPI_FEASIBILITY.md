@@ -2470,6 +2470,37 @@ Measured on the way *(2026-10-03)*:
 - City lanes still fragment into street-level variants (GAMHARIA: 8 scored); their transit is
   mostly in-plant waiting, so the page says route choice explains little there.
 
+#### Phase 4 — planning and trends *(2026-10-03)*
+
+- **Promised transit time** per feed = P85 of transit over the 90 days before the window, rounded
+  up (whole hours from 6 h, half hours below), shown with P50/P75/P90 and the share of window
+  trips each level would have met. Still a baseline, not a contracted STD (KPI 1 option A open).
+- **Detention cost** = Σ max(0, destination detention − 4 h free) per carrier × a rate per
+  truck-hour **typed on the page**. No rate exists in the data, so none is assumed.
+- **Best dispatch hour** = the departure hour (≥ 5 arrived trips) with the lowest median transit
+  index; shown with median transit and on-time per hour.
+- **Weekly trend** for the lane and each carrier. Empty weeks are kept as zero-trip weeks so a
+  data gap breaks the line instead of being bridged.
+
+Measured *(2026-10-03)*:
+
+- JAMSHEDPUR → DHENKANAL: history P85 = 56.6 h, but only **59.6%** of Aug–Sep trips met it — the
+  lane got slower (week of 21 Sep: 160 trips, median 56 h). A promise set from history would
+  have been broken 4 times in 10.
+- JAMSHEDPUR → GAMHARIA: departures 00:00–04:00 run **88–100%** on time vs 0–58% for 05:00–09:00.
+- Weeks of 10 Aug, 17 Aug, 31 Aug and 7 Sep have **zero** trips on DHENKANAL — the 2026-08-10/11
+  trail loss (B3) and the sync pause, now visible as gaps in the trend.
+
+The legacy Route Detail sections are back on TTA data: departure heatmap, top drivers, recent
+trips (linking to `/tta/:tripNo`), and drill-downs through the `analytics.*` catalog narrowed by
+`origins`/`destinations` (added to `dashboard_filters`). "On time vs baseline" deliberately has
+no drill: `analytics.otd_pct` grades against the placeholder ETA and would not reconcile.
+
+Maps: CARTO `dark_all` now returns an "API KEY REQUIRED" placeholder for every tile. All six
+Leaflet maps go through `frontend/src/lib/mapTiles.ts`: `VITE_MAP_TILE_URL` /
+`VITE_MAP_TILE_ATTRIBUTION`, default OpenStreetMap darkened with CSS (light-use only under OSM's
+tile policy — configure a provider for production traffic).
+
 ---
 
 ## Maintaining this file
