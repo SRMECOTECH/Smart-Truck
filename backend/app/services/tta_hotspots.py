@@ -266,6 +266,17 @@ def _extract_trip(conn, trip: dict, tally: dict) -> int:
         conn.commit()
         return 0
 
+    return save_trip_stops(conn, trip, pings, tally)
+
+
+def save_trip_stops(conn, trip: dict, pings: list[dict], tally: dict) -> int:
+    """Detect + persist one trip's stops from a NON-EMPTY ordered ping list.
+
+    Shared by live extraction and the archive backfill
+    (scripts/catchup_trip_derivations.py --archive). Never call it with an
+    empty list: it rewrites the trip's rows, so empty input would erase them.
+    """
+    trip_no = trip["i_trip_no"]
     stops = [s for s in (_summarize(b, tally) for b in _blocks(pings)) if s]
 
     with conn.cursor() as cur:
@@ -305,6 +316,34 @@ def _extract_trip(conn, trip: dict, tally: dict) -> int:
         )
     conn.commit()
     return len(stops)
+
+
+def extract_trips(conn, trip_nos) -> dict:
+    """Extract stop events for the given trips, now, while their pings exist.
+
+    Called by the sync per ingested batch (tta_api_sync.ingest_and_derive) — the
+    same one-chance rule as fence metrics. run_stop_extraction stays as the
+    catch-up for trips this path missed. No _extract_lock here: work is scoped
+    per trip (delete + rewrite of that trip's rows), so a concurrent catch-up
+    touching the same trip only repeats it.
+    """
+    if not trip_nos:
+        return {"trips_processed": 0, "stops_written": 0}
+    ph = ",".join(["%s"] * len(trip_nos))
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""SELECT i_trip_no, i_cnr_id, s_asset_id, i_trans_id, s_trans_name,
+                       i_gps_ping_count
+                FROM tta_trips WHERE i_trip_no IN ({ph}) AND i_gps_ping_count > 0""",
+            list(trip_nos),
+        )
+        trips = cur.fetchall()
+    tally = {"rejected_too_few_pings": 0, "rejected_too_short": 0,
+             "rejected_drifting": 0, "skipped_no_pings": 0}
+    written = 0
+    for trip in trips:
+        written += _extract_trip(conn, trip, tally)
+    return {"trips_processed": len(trips), "stops_written": written, "rejected": tally}
 
 
 def run_stop_extraction(conn, limit: int | None = None) -> dict:

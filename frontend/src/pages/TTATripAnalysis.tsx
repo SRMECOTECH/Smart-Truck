@@ -21,6 +21,7 @@ import WeatherImpactSection from '../components/tta/WeatherImpactSection';
 import CostConfigPanel from '../components/tta/CostConfigPanel';
 import PlantDelaySection from '../components/tta/PlantDelaySection';
 import { useApi } from '../hooks/useApi';
+import { useKpiDrill } from '../hooks/useKpiDrill';
 import { getTTATripAnalysis, getTTATripGps } from '../services/tta';
 import { formatNumber, formatDuration, formatDateTime } from '../lib/formatters';
 import { CHART_COLORS } from '../lib/colors';
@@ -66,11 +67,20 @@ function Section({ icon: Icon, title, subtitle, children }: { icon: any; title: 
   );
 }
 
-function Stat({ label, value, sub, accent = 'text-gray-100' }: { label: string; value: React.ReactNode; sub?: string; accent?: string }) {
+function Stat({ label, value, sub, accent = 'text-gray-100', onDrill, drillLabel }:
+  { label: string; value: React.ReactNode; sub?: string; accent?: string;
+    onDrill?: () => void; drillLabel?: string }) {
   return (
     <div className="bg-gray-800/50 rounded-lg p-3.5">
       <p className="text-xs text-gray-500 mb-1">{label}</p>
-      <p className={`text-xl font-bold ${accent}`}>{value}</p>
+      {onDrill ? (
+        <button onClick={onDrill} title={drillLabel || 'View breakdown'}
+          className={`text-xl font-bold ${accent} text-left decoration-dotted underline-offset-4 hover:underline`}>
+          {value}
+        </button>
+      ) : (
+        <p className={`text-xl font-bold ${accent}`}>{value}</p>
+      )}
       {sub && <p className="text-[11px] text-gray-500 mt-0.5">{sub}</p>}
     </div>
   );
@@ -98,6 +108,10 @@ export default function TTATripAnalysis() {
   const { tripNo } = useParams<{ tripNo: string }>();
   const { data: a, loading, error, refetch } = useApi(() => getTTATripAnalysis(tripNo!), [tripNo]);
   const { data: gps } = useApi(() => getTTATripGps(tripNo!, 1500), [tripNo]);
+  // Every figure here derives from this trip's own GPS trail, so each tile
+  // drills to the events behind it. Served by the drill-down API, so the
+  // same breakdowns are available to any other dashboard.
+  const drill = useKpiDrill(undefined, { type: 'trip', id: tripNo });
   const [showAllStops, setShowAllStops] = useState(false);
 
   if (loading) return <PageContainer title={`Trip ${tripNo} — Analysis`}><Spinner /></PageContainer>;
@@ -109,7 +123,15 @@ export default function TTATripAnalysis() {
 
   const ov = a.overview;
   const k = ov.kpis;
+  // Pings older than the retention window are purged; without them every
+  // figure below would be a fake zero and `a.driving` is an empty object.
+  if (!k.has_gps) return (
+    <PageContainer title={`Trip ${tripNo} — Analysis`}>
+      <p className="text-gray-400">No GPS pings are held for this trip (older trips are purged after the retention window), so there is nothing to analyse.</p>
+    </PageContainer>
+  );
   const early = (ov.delivery_delta_min ?? 0) < 0;
+  const transitGps = (a.phases as any[]).find((p: any) => p.key === 'transit')?.gps;
 
   const movementDonut = [
     { name: 'Moving', value: Math.round(k.moving_min), color: '#3b82f6' },
@@ -129,6 +151,7 @@ export default function TTATripAnalysis() {
     { name: 'Fuel (idling)', value: a.cost.idle_waste_inr, color: '#f59e0b' },
     { name: 'Driver', value: a.cost.driver_cost_inr, color: '#8b5cf6' },
   ];
+
 
   return (
     <PageContainer title={`Trip ${ov.trip_no} — GPS Analysis Report`}>
@@ -163,22 +186,42 @@ export default function TTATripAnalysis() {
           <div className="text-right">
             <p className="text-xs text-gray-500">GPS distance vs declared</p>
             <p className="text-lg font-bold text-gray-100">
-              {k.distance_km} km <span className="text-xs text-gray-500">vs {k.distance_declared_km} km</span>
+              {/* Δ is measured on the dispatch → ATA window, so show that km, not the whole trail */}
+              {transitGps?.has_gps ? transitGps.distance_km : k.distance_km} km <span className="text-xs text-gray-500">vs {k.distance_declared_km ?? '-'} km</span>
             </p>
-            <p className={`text-xs ${Math.abs(k.gps_vs_declared_km ?? 0) <= 5 ? 'text-emerald-400' : 'text-amber-400'}`}>
-              Δ {k.gps_vs_declared_km} km — {Math.abs(k.gps_vs_declared_km ?? 0) <= 5 ? 'GPS confirms declared distance' : 'variance to review'}
-            </p>
+            {k.gps_vs_declared_km != null ? (
+              <p className={`text-xs ${Math.abs(k.gps_vs_declared_km) <= 5 ? 'text-emerald-400' : 'text-amber-400'}`}>
+                Δ {k.gps_vs_declared_km} km — {Math.abs(k.gps_vs_declared_km) <= 5 ? 'GPS confirms declared distance' : 'variance to review'}
+              </p>
+            ) : (
+              <p className="text-xs text-gray-500">no declared distance or no dispatch → arrival window to compare</p>
+            )}
           </div>
         </div>
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mt-5">
-          <Stat label="Distance" value={`${formatNumber(Math.round(k.distance_km))} km`} accent="text-blue-400" />
-          <Stat label="Transit Time" value={formatDuration(k.transit_time_min)} accent="text-purple-400" />
-          <Stat label="Utilization" value={`${k.utilization_pct}%`} sub="moving share of GPS time" accent={k.utilization_pct >= 50 ? 'text-emerald-400' : 'text-amber-400'} />
-          <Stat label="Avg Moving Speed" value={`${k.avg_moving_speed} km/h`} accent="text-cyan-400" />
-          <Stat label="Detention" value={formatDuration(k.detention_min)} sub="at destination" accent="text-amber-400" />
-          <Stat label="Stops" value={k.total_stops} accent="text-gray-100" />
-          <Stat label="Driving Score" value={k.driving_score} sub="0–100" accent={k.driving_score >= 80 ? 'text-emerald-400' : k.driving_score >= 60 ? 'text-amber-400' : 'text-red-400'} />
-          <Stat label="Est. Trip Cost" value={`₹${formatNumber(a.cost.total_cost_inr)}`} sub={`₹${a.cost.cost_per_km}/km`} accent="text-gray-100" />
+          <Stat label="Distance" value={`${formatNumber(Math.round(k.distance_km))} km`} accent="text-blue-400"
+            drillLabel="Trace the distance along the track"
+            onDrill={() => drill('trip.distance')} />
+          <Stat label="Transit Time" value={formatDuration(k.transit_time_min)} accent="text-purple-400"
+            drillLabel="Walk the trip chronologically"
+            onDrill={() => drill('trip.transit')} />
+          <Stat label="Utilization" value={`${k.utilization_pct}%`} sub="moving share of GPS time" accent={k.utilization_pct >= 50 ? 'text-emerald-400' : 'text-amber-400'}
+            drillLabel="See the standstill points dragging this down"
+            onDrill={() => drill('trip.stoppage')} />
+          <Stat label="Avg Moving Speed" value={`${k.avg_moving_speed} km/h`} accent="text-cyan-400"
+            drillLabel="See the fastest moving points"
+            onDrill={() => drill('trip.moving')} />
+          <Stat label="Detention" value={formatDuration(k.detention_min)} sub="at destination" accent="text-amber-400"
+            drillLabel="See the unloading / detention stops"
+            onDrill={() => drill('trip.detention')} />
+          <Stat label="Stops" value={k.total_stops} accent="text-gray-100"
+            drillLabel="List every stop"
+            onDrill={() => drill('trip.stops')} />
+          <Stat label="Driving Score" value={k.driving_score} sub="0–100" accent={k.driving_score >= 80 ? 'text-emerald-400' : k.driving_score >= 60 ? 'text-amber-400' : 'text-red-400'}
+            drillLabel="See the driving behaviour behind the score"
+            onDrill={() => drill('trip.speed')} />
+          <Stat label="Est. Trip Cost" value={`₹${formatNumber(a.cost.total_cost_inr)}`} sub={`₹${a.cost.cost_per_km}/km`} accent="text-gray-100"
+            drillLabel="See the cost breakdown" onDrill={() => drill('trip.cost')} />
         </div>
       </div>
 
@@ -264,11 +307,21 @@ export default function TTATripAnalysis() {
       <Section icon={Gauge} title="Speed Intelligence"
         subtitle={`Distribution of moving speeds, consistency, and segments above ${a.speed.kpis.overspeed_threshold} km/h`}>
         <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-5">
-          <Stat label="Avg Moving" value={`${a.speed.kpis.avg_moving_speed} km/h`} accent="text-cyan-400" />
-          <Stat label="Max Speed" value={`${a.speed.kpis.max_speed} km/h`} accent="text-blue-400" />
-          <Stat label="Consistency" value={a.speed.kpis.consistency} sub={`σ = ${a.speed.kpis.speed_std_dev}`} accent={a.speed.kpis.consistency === 'High' ? 'text-emerald-400' : 'text-amber-400'} />
-          <Stat label="Over-speed Pings" value={a.speed.kpis.overspeed_pings} sub={`${a.speed.kpis.overspeed_pct}% of pings`} accent={a.speed.kpis.overspeed_pings > 0 ? 'text-red-400' : 'text-emerald-400'} />
-          <Stat label="Provider Violations" value={formatNumber(k.speed_violations_declared)} sub="declared by TTA" accent="text-amber-400" />
+          <Stat label="Avg Moving" value={`${a.speed.kpis.avg_moving_speed} km/h`} accent="text-cyan-400"
+            drillLabel="See the moving points"
+            onDrill={() => drill('trip.moving')} />
+          <Stat label="Max Speed" value={`${a.speed.kpis.max_speed} km/h`} accent="text-blue-400"
+            drillLabel="See the fastest points"
+            onDrill={() => drill('trip.speed')} />
+          <Stat label="Consistency" value={a.speed.kpis.consistency} sub={`σ = ${a.speed.kpis.speed_std_dev}`} accent={a.speed.kpis.consistency === 'High' ? 'text-emerald-400' : 'text-amber-400'}
+            drillLabel="See the speed spread across the track"
+            onDrill={() => drill('trip.speed')} />
+          <Stat label="Over-speed Pings" value={a.speed.kpis.overspeed_pings} sub={`${a.speed.kpis.overspeed_pct}% of pings`} accent={a.speed.kpis.overspeed_pings > 0 ? 'text-red-400' : 'text-emerald-400'}
+            drillLabel="See the over-speed segments"
+            onDrill={() => drill('trip.overspeed')} />
+          <Stat label="Provider Violations" value={formatNumber(k.speed_violations_declared)} sub="declared by TTA" accent="text-amber-400"
+            drillLabel="See the fastest points on the track"
+            onDrill={() => drill('trip.speed')} />
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div>
@@ -276,7 +329,7 @@ export default function TTATripAnalysis() {
             <p className="text-center text-xs text-gray-500">Speed distribution — moving pings per 10 km/h band</p>
           </div>
           <div>
-            <BarChart data={zoneData} xKey="zone" series={[{ key: 'pct', color: '#8b5cf6', label: '% of moving time' }]} height={240} />
+            <BarChart data={zoneData} xKey="zone" series={[{ key: 'pct', color: '#8b5cf6', label: '% of moving pings' }]} height={240} />
             <p className="text-center text-xs text-gray-500">Speed zones (share of moving pings)</p>
           </div>
         </div>
@@ -301,11 +354,17 @@ export default function TTATripAnalysis() {
       <Section icon={Coffee} title="Stoppage Analysis"
         subtitle="Every standstill ≥ 5 min, classified by business phase (loading / unloading) and driver-behaviour taxonomy">
         <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-5">
-          <Stat label="Total Stops" value={a.stops.kpis.total_stops} />
-          <Stat label="Stopped Hours" value={`${a.stops.kpis.total_stop_hours} h`} accent="text-amber-400" />
-          <Stat label="Longest Stop" value={formatDuration(a.stops.kpis.longest_stop_min)} sub={a.stops.kpis.longest_stop_where ?? ''} accent="text-red-400" />
-          <Stat label="Distinct Places" value={a.stops.kpis.distinct_places} />
-          <Stat label="Unloading Share" value={`${(a.stops.categories as any[]).find((c: any) => c.reason === 'Unloading / Detention')?.share_pct ?? 0}%`} sub="of stopped time" accent="text-purple-400" />
+          <Stat label="Total Stops" value={a.stops.kpis.total_stops}
+            drillLabel="List every stop" onDrill={() => drill('trip.stops')} />
+          <Stat label="Stopped Hours" value={`${a.stops.kpis.total_stop_hours} h`} accent="text-amber-400"
+            drillLabel="See where the time went" onDrill={() => drill('trip.stops')} />
+          <Stat label="Longest Stop" value={formatDuration(a.stops.kpis.longest_stop_min)} sub={a.stops.kpis.longest_stop_where ?? ''} accent="text-red-400"
+            drillLabel="See the longest stops" onDrill={() => drill('trip.stops')} />
+          <Stat label="Distinct Places" value={a.stops.kpis.distinct_places}
+            drillLabel="See the places stopped at" onDrill={() => drill('trip.stops')} />
+          <Stat label="Unloading Share" value={`${(a.stops.categories as any[]).find((c: any) => c.reason === 'Unloading / Detention')?.share_pct ?? 0}%`} sub="of stopped time" accent="text-purple-400"
+            drillLabel="See how stopped time splits by reason"
+            onDrill={() => drill('trip.stop_reasons')} />
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div>
@@ -372,12 +431,24 @@ export default function TTATripAnalysis() {
             <p className="text-xs text-gray-500 mt-2">Driving Score</p>
           </div>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-3 flex-1">
-            <Stat label="Harsh Acceleration" value={a.driving.kpis.harsh_accel} sub={`Δ > 25 km/h between pings`} accent="text-amber-400" />
-            <Stat label="Harsh Braking" value={a.driving.kpis.harsh_brake} accent="text-red-400" />
-            <Stat label="Night Driving" value={`${a.driving.kpis.night_driving_pct}%`} sub="22:00–04:59 share of moving" accent={a.driving.kpis.night_driving_pct > 40 ? 'text-red-400' : 'text-gray-100'} />
-            <Stat label="Longest Continuous Drive" value={formatDuration(a.driving.kpis.longest_continuous_drive_min)} sub="fatigue indicator" />
-            <Stat label="Peak Driving Hour" value={`${a.driving.kpis.peak_hour}:00`} />
-            <Stat label="Harsh / 100 pings" value={a.driving.kpis.harsh_per_100_pings} />
+            <Stat label="Harsh Acceleration" value={a.driving.kpis.harsh_accel} sub={`Δ > 25 km/h between pings`} accent="text-amber-400"
+              drillLabel="Walk the track to spot the jumps"
+              onDrill={() => drill('trip.transit')} />
+            <Stat label="Harsh Braking" value={a.driving.kpis.harsh_brake} accent="text-red-400"
+              drillLabel="Walk the track to spot the drops"
+              onDrill={() => drill('trip.transit')} />
+            <Stat label="Night Driving" value={`${a.driving.kpis.night_driving_pct}%`} sub="22:00–04:59 share of moving" accent={a.driving.kpis.night_driving_pct > 40 ? 'text-red-400' : 'text-gray-100'}
+              drillLabel="See the night-time moving points"
+              onDrill={() => drill('trip.night_driving')} />
+            <Stat label="Longest Continuous Drive" value={formatDuration(a.driving.kpis.longest_continuous_drive_min)} sub="fatigue indicator"
+              drillLabel="Walk the moving stretches"
+              onDrill={() => drill('trip.moving')} />
+            <Stat label="Peak Driving Hour" value={`${a.driving.kpis.peak_hour}:00`}
+              drillLabel="See what happened in the peak hour"
+              onDrill={() => drill('trip.peak_hour')} />
+            <Stat label="Harsh / 100 pings" value={a.driving.kpis.harsh_per_100_pings}
+              drillLabel="See the track this rate is measured over"
+              onDrill={() => drill('trip.transit')} />
           </div>
         </div>
         <div className="mb-5">
@@ -404,10 +475,15 @@ export default function TTATripAnalysis() {
       <Section icon={Route} title="Waypoint Journey"
         subtitle="Consecutive GPS pings consolidated into a corridor visit timeline, with state-border crossings">
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
-          <Stat label="Waypoints Touched" value={a.waypoints.kpis.waypoints_touched} />
-          <Stat label="Visits" value={a.waypoints.kpis.visits} />
-          <Stat label="States" value={(a.waypoints.kpis.states_crossed as string[]).join(' → ')} accent="text-blue-400" />
-          <Stat label="Border Crossings" value={a.waypoints.kpis.border_crossings} />
+          <Stat label="Waypoints Touched" value={a.waypoints.kpis.waypoints_touched}
+            drillLabel="List the waypoint visits" onDrill={() => drill('trip.visits')} />
+          <Stat label="Visits" value={a.waypoints.kpis.visits}
+            drillLabel="List the visits in order" onDrill={() => drill('trip.visits')} />
+          <Stat label="States" value={(a.waypoints.kpis.states_crossed as string[]).join(' → ')} accent="text-blue-400"
+            drillLabel="See the visits by state" onDrill={() => drill('trip.visits')} />
+          <Stat label="Border Crossings" value={a.waypoints.kpis.border_crossings}
+            drillLabel="See where the borders were crossed"
+            onDrill={() => drill('trip.crossings')} />
         </div>
         {a.waypoints.state_crossings.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-5">
@@ -491,12 +567,19 @@ export default function TTATripAnalysis() {
             </PieChart>
           </ResponsiveContainer>
           <div className="lg:col-span-2 grid grid-cols-2 md:grid-cols-3 gap-3 content-start">
-            <Stat label="Total Cost" value={`₹${formatNumber(a.cost.total_cost_inr)}`} accent="text-gray-100" />
-            <Stat label="Cost / km" value={`₹${a.cost.cost_per_km}`} />
-            <Stat label="Fuel Consumed" value={`${a.cost.fuel_liters} L`} accent="text-blue-400" />
-            <Stat label="Fuel Cost" value={`₹${formatNumber(a.cost.fuel_cost_inr)}`} />
-            <Stat label="Driver Cost" value={`₹${formatNumber(a.cost.driver_cost_inr)}`} accent="text-purple-400" />
-            <Stat label="Idle Fuel Waste" value={`₹${formatNumber(a.cost.idle_waste_inr)}`} sub="engine-on standstill estimate" accent="text-amber-400" />
+            <Stat label="Total Cost" value={`₹${formatNumber(a.cost.total_cost_inr)}`} accent="text-gray-100"
+              drillLabel="See the cost breakdown" onDrill={() => drill('trip.cost')} />
+            <Stat label="Cost / km" value={`₹${a.cost.cost_per_km}`}
+              drillLabel="See the cost breakdown" onDrill={() => drill('trip.cost')} />
+            <Stat label="Fuel Consumed" value={`${a.cost.fuel_liters} L`} accent="text-blue-400"
+              drillLabel="See the cost breakdown" onDrill={() => drill('trip.cost')} />
+            <Stat label="Fuel Cost" value={`₹${formatNumber(a.cost.fuel_cost_inr)}`}
+              drillLabel="See the cost breakdown" onDrill={() => drill('trip.cost')} />
+            <Stat label="Driver Cost" value={`₹${formatNumber(a.cost.driver_cost_inr)}`} accent="text-purple-400"
+              drillLabel="See the cost breakdown" onDrill={() => drill('trip.cost')} />
+            <Stat label="Idle Fuel Waste" value={`₹${formatNumber(a.cost.idle_waste_inr)}`} sub="engine-on standstill estimate" accent="text-amber-400"
+              drillLabel="See the standstill points behind the waste"
+              onDrill={() => drill('trip.stoppage')} />
           </div>
         </div>
       </Section>

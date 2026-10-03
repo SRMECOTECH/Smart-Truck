@@ -16,3 +16,5 @@ numpy==2.2.1
 aiofiles==24.1.0
 requests==2.32.3
 apscheduler==3.10.4
+# Route trace simplification (services/trip_route.py)
+shapely==2.1.2

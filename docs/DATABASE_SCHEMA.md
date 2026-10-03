@@ -383,6 +383,56 @@ erDiagram
 
 ---
 
+## Trip scope and the local feed (`migrations/add_trip_scope.sql`)
+
+Two eTrans feeds land in the same tables. `tta_trips.s_trip_scope` says which one a
+trip came from, so every KPI can filter and compare them. Full treatment of the ETL in
+**[the design spec](superpowers/specs/2026-08-29-local-trip-etl-design.md)**.
+
+| Column | Table | Notes |
+|---|---|---|
+| `s_trip_scope` | `tta_trips` | `VARCHAR(10) NOT NULL DEFAULT 'ZONAL'`, indexed (`idx_tta_trips_scope`). The default is what stamped the 5,882 pre-existing rows without a backfill. |
+| `s_load_plant`, `s_load_plant_code` | `tta_trips` | Loading plant, split out of the feed's `Name ( CODE )` string. Local only. |
+| `s_dest_node_code`, `s_cne_code` | `tta_trips` | Destination and consignee codes, split off the same way. |
+| `i_ext_geo_id` | `tta_trips` | eTrans's own geofence id. **Does not join to `geofences.i_fence_id`** — it is an upstream identifier in a different namespace (verified: 0/8 match). |
+| `s_ship_to_address` | `tta_trip_metrics` | Free-text delivery address. Local only. |
+| `s_trip_scope` | `tta_sync_runs` | `VARCHAR(10) NOT NULL DEFAULT 'ZONAL'`. Both feeds write run rows here; without this the ETL screen cannot tell them apart. Added by tolerated `ALTER` in `tta_api_sync._bootstrap_runs`, not by a migration file, because that table's DDL lives inline. |
+
+**Why the codes are split at ingest.** The local feed sends `transporter`, `consignee`,
+`destination` and `load_plant` as `Name ( CODE )`. Storing them raw would fork every lane
+in two — `CRM BARA` from the zonal feed and `CRM BARA ( C036 )` from local would never
+group together. All 7 local destinations observed match an existing zonal
+`s_dest_node_name` byte-for-byte once stripped.
+
+**Why a trip number cannot change feed.** `i_trip_no` is a bare primary key shared by both
+feeds (zonal ~28.8–29.2M, local ~769k — namespaces do not currently collide). An upsert
+across scopes would silently destroy the other feed's row, so `tta_ingestion.ingest_blocks`
+refuses it: the block is skipped, counted in `scope_conflicts`, and reported in the run's
+error field rather than aborting the window.
+
+---
+
+## Geofence tables (`migrations/schema_geofence.sql`)
+
+The TTA feed carries origin and destination as **names only** — 56 keys, not one
+coordinate. These three tables supply the boundary the feed does not, and store
+the crossing metrics derived from it. Full treatment in **[GEOFENCE.md](GEOFENCE.md)**.
+
+| Table | Grain | Notes |
+|---|---|---|
+| `geofences` | one active fence per (consignor, node, role) | `g_boundary POLYGON NOT NULL SRID 4326`; a circle is buffered into its polygon on write so there is one geometry and one code path. `i_cnr_id = 0` = shared. Bounding box maintained on write for the ping prefilter. |
+| `tta_trip_fence_visits` | one confirmed stay inside a fence | `i_visit_seq > 1` = a re-entry. `b_entry_open` / `b_exit_open` mark a stay the trail did not fully contain — its dwell is a lower bound. `i_fence_id` is intentionally NOT a foreign key so re-authoring a boundary cannot erase crossing history. |
+| `tta_trip_fence_metrics` | 1:1 with `tta_trips` | Origin detention, arrival lag, true detention, line-haul, stamp drift. Written for **every** processed trip including the unanswerable ones (`s_status = 'no_fence'` / `'no_gps'`) — the purge guard keys on the row existing, not on a value. |
+
+**Two traps.** (1) For SRID 4326 `ST_GeomFromText` WKT is `lat lng` but the
+`POINT(x,y)` constructor is `lng lat`; both are used deliberately and the wrong
+one makes every ping read "outside" with no error. (2) These metrics are
+forward-only — `tta_trip_gps` is purged after `GPS_RETENTION_DAYS`, so they are
+derived during the sync and the purge refuses to delete pings for a trip that
+has not been through derivation.
+
+---
+
 ## Regenerating the images
 
 The diagrams are **diagrams-as-code**: edit the `.mmd` source, re-render, commit. No drawing

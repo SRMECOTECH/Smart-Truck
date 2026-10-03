@@ -15,9 +15,14 @@ Why this exists (and why the declared metrics are not enough):
 
 Approach:
   1. Anchor the origin from the first few minutes of pings.
-  2. Find the moment the truck leaves the origin region for good
-     (last ping within `radius_km` of the anchor) — this is the true
+  2. Find the moment the truck leaves the origin region for good — the true
      end of the pre-dispatch window, independent of the dispatch stamp.
+     If an authored geofence exists for this origin, that is the boundary
+     used; otherwise it falls back to the last ping within `radius_km` of
+     the anchor. The radius was always a stand-in for a boundary nobody had
+     drawn: 25 km is generous enough to include the yards and far too coarse
+     to tell a gate queue from a yard wait. A real fence answers the same
+     question without the guess. See backend/app/services/geofence.py.
   3. Consolidate the origin-window pings into station visits, rank by
      stopped time, and classify each (gate queue / weighbridge / yard
      wait / loading / plant floor).
@@ -140,6 +145,71 @@ def _build_stations(origin_pings):
     return stations
 
 
+def _origin_fence_departure(conn, trip, pings):
+    """Departure index taken from the authored origin fence, or None.
+
+    Returns (last_index_inside, ever_left, fence_id) so the caller can swap it
+    in for the radius answer.
+
+    Runs the SAME debounced detector the metrics use (geofence.detect_visits),
+    not the raw per-ping inside flag. Taking the last inside-ping directly was
+    wrong twice over, and both cases are real here:
+
+      * a JAMSHEDPUR -> JAMSHEDPUR trip (128 of them in this data) re-enters
+        the origin fence on the return leg, so the last inside-ping lands near
+        the END of the trail and the "pre-dispatch window" silently became the
+        whole journey -- reported as boundary="geofence" as if it were the
+        trustworthy path
+      * a single stray fix near the boundary hours into the line-haul does the
+        same thing; geofence.py measured a p90 of 2115 minutes from exactly
+        that naive reading
+
+    So the window ends at the first CONFIRMED exit at or after gate-out --
+    the same instant Origin Detention is measured to, which also keeps the two
+    screens from disagreeing about when the truck left.
+
+    Returns None when no fence is authored for this origin, when the trail
+    never enters it, or when no confirmed departure follows gate-out. A trail
+    that says nothing about leaving is not evidence of index 0, and falling
+    back to the radius is more honest than inventing a window.
+    """
+    from backend.app.services.geofence import (
+        detect_visits, fence_pings, resolve_fence,
+    )
+
+    fence = resolve_fence(conn, trip.get("s_org_node_name"), "origin",
+                          trip.get("i_cnr_id") or 0)
+    if not fence:
+        return None
+
+    rows = fence_pings(conn, trip["i_trip_no"], fence["i_fence_id"])
+    visits = detect_visits(rows)
+    if not visits:
+        return None
+
+    dt_start = trip.get("dt_trip_start")
+    confirmed = [v for v in visits if v["dt_exit"] is not None]
+    if dt_start is not None:
+        after = [v["dt_exit"] for v in confirmed if v["dt_exit"] >= dt_start]
+        exit_ts = min(after) if after else None
+    else:
+        exit_ts = confirmed[0]["dt_exit"] if confirmed else None
+    if exit_ts is None:
+        return None
+
+    # Alignment is by timestamp, not position: both lists come from
+    # tta_trip_gps ordered by dt_message for the same trip, but matching on the
+    # value rather than the offset means a future change to either query cannot
+    # silently shift the window.
+    last_in, ever_left = 0, False
+    for i, p in enumerate(pings):
+        if p["ts"] < exit_ts:
+            last_in = i
+        else:
+            ever_left = True
+    return last_in, ever_left, fence["i_fence_id"]
+
+
 def build_plant_delay(conn, trip_no: int,
                       radius_km: float = DEFAULT_RADIUS_KM,
                       benchmark_min: float = DEFAULT_BENCHMARK_MIN) -> dict | None:
@@ -172,7 +242,16 @@ def build_plant_delay(conn, trip_no: int,
                 "note": "No GPS pings stored for this trip."}
 
     anchor_lat, anchor_lng, anchor_name = _origin_anchor(pings)
+    # Always run the radius pass: besides the departure index it stamps
+    # `_dist_km` on every ping, which the station classifier below needs.
     dep_idx, left_origin = _departure_index(pings, anchor_lat, anchor_lng, radius_km)
+
+    # Prefer a real boundary when one has been authored for this origin.
+    boundary = "radius"
+    fence = _origin_fence_departure(conn, trip, pings)
+    if fence is not None:
+        dep_idx, left_origin, fence_id = fence
+        boundary = "geofence"
     origin_pings = pings[:dep_idx + 1]
 
     stats = _gps_stats(origin_pings)
@@ -191,12 +270,13 @@ def build_plant_delay(conn, trip_no: int,
     # Best estimate of time NOT spent driving = the real "lost" time at origin.
     idle_min = round(window_min - moving_min, 0)
 
-    # Split idle time by geography: physically in the plant vs. origin yards.
+    # Split idle time into inside the gate vs. yards/parking outside it, by
+    # station category (a named PARKING 0.25 km from the anchor is a yard wait,
+    # not plant time) — the same split the drill-down behind these tiles uses.
     # Use wall-clock dwell (time present), which survives device-silent gaps.
-    in_plant_dwell = sum(s["dwell_min"] for s in stations
-                         if s["dist_from_origin_km"] <= IN_PLANT_KM)
-    yard_dwell = sum(s["dwell_min"] for s in stations
-                     if s["dist_from_origin_km"] > IN_PLANT_KM)
+    from backend.app.services.drilldown_catalog import IN_PLANT_CATS
+    in_plant_dwell = sum(s["dwell_min"] for s in stations if s["category"] in IN_PLANT_CATS)
+    yard_dwell = sum(s["dwell_min"] for s in stations if s["category"] not in IN_PLANT_CATS)
 
     # Rank the stations that actually cost time — by wall-clock dwell, since
     # a long park with sparse pings has small stopped_min but large dwell.
@@ -243,6 +323,8 @@ def build_plant_delay(conn, trip_no: int,
         **base,
         "has_gps": True,
         "params": {
+            "boundary": boundary,
+            "geofence_id": fence[2] if fence is not None else None,
             "radius_km": radius_km,
             "in_plant_km": IN_PLANT_KM,
             "benchmark_min": benchmark_min,
@@ -258,8 +340,11 @@ def build_plant_delay(conn, trip_no: int,
             "total_min": window_min,
             "left_origin_region": left_origin,
             "method": (
+                "GPS: first ping → last ping inside the authored origin geofence"
+                if boundary == "geofence" else
                 "GPS: first ping → last ping within "
-                f"{radius_km:g} km of the origin anchor"
+                f"{radius_km:g} km of the origin anchor (no geofence authored "
+                "for this origin — the radius is a stand-in for a boundary)"
             ),
         },
         "kpis": {

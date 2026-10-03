@@ -65,7 +65,7 @@ def density_heatmap(conn, mode: str = "all", max_cells: int = 20000, cnr_id: int
     cid = _scope_id(cnr_id)
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT lat, lng, weight FROM gps_grid_agg
+            """SELECT lat, lng, weight, COUNT(*) OVER () AS total_cells FROM gps_grid_agg
                WHERE cnr_id = %s AND mode = %s
                ORDER BY weight DESC LIMIT %s""",
             (cid, mode, max_cells),
@@ -79,6 +79,9 @@ def density_heatmap(conn, mode: str = "all", max_cells: int = 20000, cnr_id: int
         "cells": [[float(c["lat"]), float(c["lng"]), round(c["weight"] / max_w, 4)] for c in cells],
         "max_weight": max_w,
         "cell_count": len(cells),
+        # cells is the top max_cells by weight; these say whether any were cut
+        "total_cells": int(cells[0]["total_cells"]) if cells else 0,
+        "truncated": bool(cells) and int(cells[0]["total_cells"]) > len(cells),
     }
 
 
@@ -166,7 +169,26 @@ def refresh_network_aggregates(conn) -> dict:
     exact; distinct 'vehicles' at the rollup is a slight over-count when a vehicle
     serves multiple consignors — acceptable for these leaderboards). The KPI
     rollup is computed directly for correct distinct counts.
+
+    Refuses (returns {"status": "refused", ...}) when every ping behind the
+    stored rollup has since been purged by retention: the DELETE+INSERT below
+    would silently replace that history with whatever pings remain, and the
+    rollups are then the only record of it.
+    ponytail: only catches total loss (oldest ping newer than the last build);
+    partial loss needs additive per-day aggregates.
     """
+    with conn.cursor() as cur:
+        cur.execute("SELECT MAX(dt_refreshed) AS built FROM gps_network_kpi")
+        built = (cur.fetchone() or {}).get("built")
+        if built is not None:
+            cur.execute("SELECT MIN(dt_message) AS oldest FROM tta_trip_gps")
+            oldest = (cur.fetchone() or {}).get("oldest")
+            if oldest is not None and oldest > built:
+                logger.warning("Network aggregate rebuild refused: rollups built %s, "
+                               "oldest raw ping %s — rebuilding would erase that history",
+                               built, oldest)
+                return {"status": "refused", "rollups_built": str(built),
+                        "oldest_ping": str(oldest)}
     out = {}
     with conn.cursor() as cur:
         # ---- 1. Dwell leaders (gps_waypoint_agg) ----
@@ -316,7 +338,8 @@ def _live_density_heatmap(conn, mode: str = "all", max_cells: int = 20000, cnr_i
     where = "WHERE gp.is_moving = 0" if mode == "stops" else ""
     with conn.cursor() as cur:
         cur.execute(f"""
-            SELECT ROUND(gp.d_lat, 2) AS lat, ROUND(gp.d_long, 2) AS lng, COUNT(*) AS weight
+            SELECT ROUND(gp.d_lat, 2) AS lat, ROUND(gp.d_long, 2) AS lng, COUNT(*) AS weight,
+                   COUNT(*) OVER () AS total_cells
             FROM {source} {where}
             GROUP BY ROUND(gp.d_lat, 2), ROUND(gp.d_long, 2)
             ORDER BY weight DESC LIMIT %s
@@ -328,6 +351,9 @@ def _live_density_heatmap(conn, mode: str = "all", max_cells: int = 20000, cnr_i
         "cells": [[float(c["lat"]), float(c["lng"]), round(c["weight"] / max_w, 4)] for c in cells],
         "max_weight": max_w,
         "cell_count": len(cells),
+        # cells is the top max_cells by weight; these say whether any were cut
+        "total_cells": int(cells[0]["total_cells"]) if cells else 0,
+        "truncated": bool(cells) and int(cells[0]["total_cells"]) > len(cells),
     }
 
 

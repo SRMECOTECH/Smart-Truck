@@ -57,8 +57,15 @@ def _key(radius_km: float, benchmark_min: float):
     return round(float(radius_km), 2), int(round(float(benchmark_min)))
 
 
+# Bump when build_plant_delay's output changes, so analyses cached under the
+# old logic are recomputed (the inside/yard split moved from distance to
+# category; trip 30009783 kept serving 781/85 instead of 547/319).
+_SIG_VERSION = "v2"
+
+
 def _gps_sig(conn, trip_no: int) -> str:
-    """Cheap signature of the trip's GPS: ping count + last ping timestamp."""
+    """Cheap signature of the trip's GPS: ping count + last ping timestamp,
+    prefixed with the analysis version."""
     with conn.cursor() as cur:
         cur.execute(
             "SELECT COUNT(*) AS c, MAX(dt_message) AS m FROM tta_trip_gps WHERE i_trip_no = %s",
@@ -67,7 +74,7 @@ def _gps_sig(conn, trip_no: int) -> str:
         r = cur.fetchone() or {}
     c = r.get("c", 0)
     m = r.get("m")
-    return f"{c}:{m.isoformat() if m else ''}"
+    return f"{_SIG_VERSION}|{c}:{m.isoformat() if m else ''}"
 
 
 def _as_obj(val):
@@ -92,8 +99,11 @@ def get_cached(conn, trip_no: int, radius_km: float, benchmark_min: float) -> di
         row = cur.fetchone()
     if not row:
         return None
-    if row.get("s_gps_sig") != _gps_sig(conn, trip_no):
-        return None  # stale — new GPS landed, force a re-analysis
+    sig = _gps_sig(conn, trip_no)
+    if row.get("s_gps_sig") != sig and not sig.endswith("|0:"):
+        return None  # stale — new GPS or new logic, force a re-analysis
+    # A purged trail (0 pings) keeps the stored analysis: recomputing it would
+    # overwrite a real result with has_gps=false.
     return {"analysis": _as_obj(row["j_analysis"]), "insight": _as_obj(row["j_insight"])}
 
 

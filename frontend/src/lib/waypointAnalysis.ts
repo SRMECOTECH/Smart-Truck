@@ -105,7 +105,10 @@ export function analyzeWaypoint(wp: WaypointLike, visits: WaypointVisit[] = []):
   const longest = Number(wp.longest_stop_min) || 0;
   const pingGap = longest > stopped * 1.1 && longest - stopped > 45;
 
-  const { detained, passThrough } = splitVisits(visits, stopped);
+  // Floor scales with the visits listed (live, last 50 trips), not the
+  // all-time rollup: 15% of TSPDL BARA's 170,983 min is 25,648 min, which no
+  // visit can reach, so every visit but one read "passed through".
+  const { detained, passThrough } = splitVisits(visits, sum(visits.map(v => Number(v.stopped_min) || 0)));
 
   // standstill by vehicle → dominance
   const byVeh = new Map<string, number>();

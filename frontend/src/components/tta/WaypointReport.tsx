@@ -6,7 +6,7 @@ import LeafletTrackMap from './LeafletTrackMap';
 import { formatDuration, formatDateTime, formatNumber } from '../../lib/formatters';
 import { analyzeWaypoint } from '../../lib/waypointAnalysis';
 import type { WaypointLike, WaypointVisit, Zone } from '../../lib/waypointAnalysis';
-import { useDrillDown } from '../../context/DrillDownContext';
+import { useKpiDrill } from '../../hooks/useKpiDrill';
 
 const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -33,14 +33,14 @@ function Mini({ label, value, sub, accent = 'text-gray-100', onClick }:
   );
 }
 
-/** Thin 24-bar standstill fingerprint; night hours (22–06) tint blue. */
+/** Thin 24-bar standstill fingerprint; night hours (22–05) tint blue. */
 function HourFingerprint({ hours, accent }: { hours: number[]; accent: string }) {
   const max = Math.max(...hours, 1);
   return (
     <div>
       <div className="flex items-end gap-[2px] h-20">
         {hours.map((v, h) => {
-          const night = h >= 22 || h <= 6;
+          const night = h >= 22 || h <= 5; // same hours as nightShare (NIGHT_HOURS)
           const pct = v > 0 ? Math.max(6, (v / max) * 100) : 0;
           return (
             <div key={h} className="flex-1 bg-gray-800 rounded-t-sm flex items-end group relative" style={{ minHeight: 2 }}>
@@ -66,24 +66,11 @@ export default function WaypointReport({ wp, visits }:
   { wp: WaypointLike & Record<string, any>; visits: WaypointVisit[] }) {
   const a = analyzeWaypoint(wp, visits);
   const sev = SEV_STYLE[a.severity] || SEV_STYLE.moderate;
-  const { open } = useDrillDown();
+  // These tiles all summarise the same visit list. Served by the drill-down
+  // API (subject = this waypoint) so other dashboards get them too.
+  const drill = useKpiDrill(undefined, { type: 'waypoint', id: wp.id });
 
-  // Drill-down: reveal the actual vehicles/trips behind the "N trips / M vehicles"
-  // count as a clickable table — each row opens that trip.
-  const openVisits = () => open({
-    title: `Vehicles caught at ${wp.s_wpnt}`,
-    subtitle: `${a.detained.length} detained · ${a.passThrough.length} passed through`,
-    columns: [
-      { key: 'vehicle', label: 'Vehicle', render: (r: WaypointVisit) => r.vehicle || '—' },
-      { key: 'route', label: 'Route', render: (r: WaypointVisit) => r.route || '—' },
-      { key: 'driver', label: 'Driver', render: (r: WaypointVisit) => r.driver || '—' },
-      { key: 'first_ping', label: 'Arrived', render: (r: WaypointVisit) => formatDateTime(r.first_ping) },
-      { key: 'stopped_min', label: 'Stood here', align: 'right', render: (r: WaypointVisit) => formatDuration(r.stopped_min) },
-    ],
-    rowLink: (r: WaypointVisit) => r.i_trip_no ? `/trips/${r.i_trip_no}` : null,
-    rows: [...a.detained, ...a.passThrough],
-    empty: 'No trip-level visits stored for this waypoint.',
-  });
+
   const ZIcon = ZONE_ICON[a.zone];
   const hours = (wp.hour_profile && wp.hour_profile.length === 24) ? wp.hour_profile.map(Number) : new Array(24).fill(0);
   const dow = (wp.dow_profile && wp.dow_profile.length === 7) ? wp.dow_profile.map(Number) : new Array(7).fill(0);
@@ -117,12 +104,17 @@ export default function WaypointReport({ wp, visits }:
 
       {/* KPI strip */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-        <Mini label="Standstill" value={formatDuration(wp.stopped_min)} accent="text-amber-400" sub={`${(a.stoppedShare * 100).toFixed(0)}% of time here`} />
-        <Mini label="Moving time" value={formatDuration(wp.moving_min)} accent="text-blue-400" sub="rolling through" />
-        <Mini label="Stop events" value={wp.stop_events ?? '-'} sub={a.fragmentation >= 5 ? 'fragmented / queue' : 'sustained'} />
-        <Mini label="Avg stop" value={formatDuration(wp.avg_stop_min)} sub={`longest ${formatDuration(wp.longest_stop_min)}`} accent="text-gray-100" />
-        <Mini label="Trips / vehicles" value={`${wp.total_trips ?? '-'} / ${wp.total_vehicles ?? '-'}`} sub={`${a.detained.length} detained, ${a.passThrough.length} passed · click to list`} onClick={openVisits} />
-        <Mini label="Dominant vehicle" value={a.topVehicle || '-'} accent="text-gray-100" sub={a.topVehicle ? `${Math.round(a.topVehicleShare * 100)}% of standstill` : undefined} />
+        <Mini label="Standstill" value={formatDuration(wp.stopped_min)} accent="text-amber-400" sub={`${(a.stoppedShare * 100).toFixed(0)}% of time here`}
+          onClick={() => drill('waypoint.detained')} />
+        <Mini label="Moving time" value={formatDuration(wp.moving_min)} accent="text-blue-400" sub="rolling through"
+          onClick={() => drill('waypoint.rolled_through')} />
+        <Mini label="Stop events" value={wp.stop_events ?? '-'} sub={a.fragmentation >= 5 ? 'fragmented / queue' : 'sustained'}
+          onClick={() => drill('waypoint.detained')} />
+        <Mini label="Avg stop" value={formatDuration(wp.avg_stop_min)} sub={`longest ${formatDuration(wp.longest_stop_min)}`} accent="text-gray-100"
+          onClick={() => drill('waypoint.detained')} />
+        <Mini label="Trips / vehicles" value={`${wp.total_trips ?? '-'} / ${wp.total_vehicles ?? '-'}`} sub={`${a.detained.length} detained, ${a.passThrough.length} passed · click to list`} onClick={() => drill('waypoint.visits')} />
+        <Mini label="Dominant vehicle" value={a.topVehicle || '-'} accent="text-gray-100" sub={a.topVehicle ? `${Math.round(a.topVehicleShare * 100)}% of standstill` : undefined}
+          onClick={() => drill('waypoint.visits')} />
       </div>
 
       {/* Data reading */}
@@ -196,7 +188,7 @@ export default function WaypointReport({ wp, visits }:
       <div>
         <h3 className="text-sm font-semibold text-gray-300 mb-2 flex items-center gap-2">
           <RouteIcon className="w-4 h-4 text-blue-400" /> Vehicles caught here
-          <span className="text-xs text-gray-600 font-normal">· detained vs passed through</span>
+          <span className="text-xs text-gray-600 font-normal">· latest 50 trips still in GPS retention (live) · detained vs passed through</span>
         </h3>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
@@ -233,7 +225,7 @@ export default function WaypointReport({ wp, visits }:
           </table>
         </div>
         <p className="text-[10px] text-gray-600 mt-2">
-          {formatNumber(wp.total_pings)} GPS pings analysed · pattern refreshed {formatDateTime(wp.last_refreshed)}
+          {formatNumber(wp.total_pings)} GPS pings analysed (pattern) · pattern refreshed {formatDateTime(wp.last_refreshed)} · visit list is live
         </p>
       </div>
     </div>

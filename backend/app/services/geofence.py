@@ -229,9 +229,27 @@ def fence_pings(conn, trip_no: int, fence_id: int) -> list:
     """
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT d_centre_lat FROM geofences WHERE i_fence_id = %s", (fence_id,))
-        row = cur.fetchone()
-        lat0 = float(row["d_centre_lat"]) if row and row["d_centre_lat"] is not None else 0.0
+            "SELECT d_centre_lat, d_min_lat, d_max_lat FROM geofences WHERE i_fence_id = %s",
+            (fence_id,))
+        row = cur.fetchone() or {}
+
+        # The latitude the LONGITUDE pad is computed at. cos() shrinks as |lat|
+        # grows, so the pad has to widen there -- take the most extreme latitude
+        # of the box, never its centre and never a default of 0.
+        #
+        # d_centre_lat is circle provenance and is NULL for every authored
+        # POLYGON (schema_geofence.sql). The previous `else 0.0` therefore padded
+        # longitude at the equator for exactly those fences -- cos(0) = 1 against
+        # cos(22.78) = 0.922 at Jamshedpur, an 8% UNDER-pad. A ping genuinely
+        # within EXIT_HYSTERESIS_M then fell outside the padded box, was handed
+        # FAR_SENTINEL_M, and detect_visits compared that sentinel against
+        # EXIT_HYSTERESIS_M and CONFIRMED A DEPARTURE THAT NEVER HAPPENED.
+        #
+        # Over-padding costs a few more ST_Distance calls and changes no answer.
+        # Under-padding fabricates exits. So when in doubt, pad wider.
+        lats = [abs(float(row[c])) for c in ("d_min_lat", "d_max_lat", "d_centre_lat")
+                if row.get(c) is not None]
+        lat0 = max(lats) if lats else 0.0
 
         pad_lat = EXIT_HYSTERESIS_M * _DEG_PER_M_LAT
         pad_long = pad_lat / max(math.cos(math.radians(lat0)), 0.1)
@@ -521,26 +539,68 @@ def _load_trip(conn, trip_no: int):
 
 
 def _persist(conn, trip_no: int, metrics: dict, visits_by_fence: dict):
-    """Write the trip's visits and metrics. Replaces any earlier derivation."""
+    """Write the trip's visits and metrics. Replaces THIS PASS's derivation only."""
+    # The fences this pass actually rescanned. derive_trip seeds a key for every
+    # fence it scanned, including ones that produced no visits, so an empty list
+    # here still correctly clears that fence's stale rows.
+    fence_ids = sorted({fid for fid, _role in visits_by_fence})
+
+    versions = {}
+    if fence_ids:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT i_fence_id, i_boundary_version FROM geofences "
+                "WHERE i_fence_id IN ({})".format(",".join(["%s"] * len(fence_ids))),
+                fence_ids)
+            versions = {r["i_fence_id"]: r["i_boundary_version"] for r in cur.fetchall()}
+
     with conn.cursor() as cur:
-        cur.execute("DELETE FROM tta_trip_fence_visits WHERE i_trip_no = %s", (trip_no,))
+        # SCOPE THE DELETE TO THE FENCES THIS PASS RESCANNED.
+        #
+        # This used to be an unconditional DELETE ... WHERE i_trip_no = %s. With
+        # exactly two always-resolved fences that was harmless. It stops being
+        # harmless the moment the candidate set varies: a later pass that
+        # resolves fewer fences would wipe the visits of the ones it did not
+        # look at, and tta_trip_gps is purged after GPS_RETENTION_DAYS so they
+        # can never be rebuilt. It also broke the promise documented at
+        # schema_geofence.sql:133-137 -- no FK, so crossing history survives a
+        # re-author -- by deleting the very history that justified the edit.
+        if fence_ids:
+            cur.execute(
+                "DELETE FROM tta_trip_fence_visits "
+                "WHERE i_trip_no = %s AND i_fence_id IN ({})".format(
+                    ",".join(["%s"] * len(fence_ids))),
+                [trip_no, *fence_ids])
+
         for (fence_id, role), visits in visits_by_fence.items():
             for v in visits:
                 cur.execute(
                     """INSERT INTO tta_trip_fence_visits
                        (i_trip_no, i_fence_id, s_role, i_visit_seq, dt_entry, dt_exit,
-                        i_dwell_min, i_pings, b_entry_open, b_exit_open)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        i_dwell_min, i_pings, b_entry_open, b_exit_open, i_boundary_version)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (trip_no, fence_id, role, v["i_visit_seq"], v["dt_entry"], v["dt_exit"],
-                     v["i_dwell_min"], v["i_pings"], v["b_entry_open"], v["b_exit_open"]),
+                     v["i_dwell_min"], v["i_pings"], v["b_entry_open"], v["b_exit_open"],
+                     versions.get(fence_id)),
                 )
+
+        # The metrics row has ONE version column, so it can only carry one number
+        # honestly. Stamp it when every fence this pass used is at the same
+        # version -- the usual case, and always true when only one resolved.
+        # When they disagree, a stamp would make v_fence_metrics_stale report a
+        # false 'drifted' against whichever fence it did not describe, so leave
+        # it NULL. The view reads NULL as 'unknown' and documents that as absence
+        # of evidence rather than a fault, which is exactly what it is.
+        seen = set(versions.values())
+        metrics_version = seen.pop() if len(seen) == 1 else None
 
         cols = ["i_trip_no", "s_status", "i_origin_fence_id", "i_dest_fence_id",
                 "dt_origin_exit", "i_origin_detention_min", "i_origin_reentries",
                 "i_start_drift_min", "dt_dest_entry", "dt_dest_exit",
                 "i_dest_arrival_lag_min", "i_dest_dwell_min", "i_post_release_min",
-                "i_line_haul_min", "i_pings_used"]
-        vals = [trip_no] + [metrics.get(c) for c in cols[1:]]
+                "i_line_haul_min", "i_pings_used", "i_boundary_version"]
+        row_vals = dict(metrics, i_boundary_version=metrics_version)
+        vals = [trip_no] + [row_vals.get(c) for c in cols[1:]]
         updates = ", ".join("{} = VALUES({})".format(c, c) for c in cols[1:])
         cur.execute(
             "INSERT INTO tta_trip_fence_metrics ({}) VALUES ({}) "
@@ -551,17 +611,29 @@ def _persist(conn, trip_no: int, metrics: dict, visits_by_fence: dict):
 
 
 def _has_measurements(conn, trip_no: int) -> bool:
-    """True when this trip already carries fence metrics worth keeping."""
+    """True when this trip already carries fence evidence worth keeping.
+
+    A CONFIRMED VISIT COUNTS, even when no origin/destination metric was ever
+    derived from it. This guard exists to stop an unmeasurable pass overwriting
+    a measurement that can never be recomputed, and it used to ask only about
+    the three origin/dest columns below. Any trip whose evidence is a stay in
+    some other fence -- a parking area, a loading bay, a weighbridge -- answered
+    False, fell through to _persist, and had those visits deleted. The metrics
+    columns are the narrowest possible reading of "did we learn anything".
+    """
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT 1 FROM tta_trip_fence_metrics
-               WHERE i_trip_no = %s
-                 AND (i_origin_detention_min IS NOT NULL
-                      OR dt_dest_entry IS NOT NULL
-                      OR i_line_haul_min IS NOT NULL)""",
-            (trip_no,),
+            """SELECT EXISTS (
+                   SELECT 1 FROM tta_trip_fence_metrics
+                   WHERE i_trip_no = %s
+                     AND (i_origin_detention_min IS NOT NULL
+                          OR dt_dest_entry IS NOT NULL
+                          OR i_line_haul_min IS NOT NULL))
+                OR EXISTS (
+                   SELECT 1 FROM tta_trip_fence_visits WHERE i_trip_no = %s) AS has_any""",
+            (trip_no, trip_no),
         )
-        return cur.fetchone() is not None
+        return bool(cur.fetchone()["has_any"])
 
 
 def derive_trip(conn, trip_no: int) -> dict:

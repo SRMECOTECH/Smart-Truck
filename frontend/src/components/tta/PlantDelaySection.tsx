@@ -4,6 +4,7 @@ import {
   Sparkles, AlertTriangle, MapPin, Clock, TrendingUp, ChevronDown, ChevronUp,
 } from 'lucide-react';
 import { useApi } from '../../hooks/useApi';
+import { useKpiDrill } from '../../hooks/useKpiDrill';
 import { getTTAPlantDelay } from '../../services/tta';
 import { formatDuration } from '../../lib/formatters';
 import Spinner from '../ui/Spinner';
@@ -28,6 +29,9 @@ function catStyle(cat: string) {
   return CATEGORY_STYLE[cat] || CATEGORY_STYLE['Standing / halt'];
 }
 
+/** Categories that sit inside the plant fence — everything else is a yard or
+ *  roadside halt. Drives the in-plant vs yard split in the KPI drill-downs. */
+
 function shortTime(iso: string | null | undefined): string {
   if (!iso) return '-';
   return new Date(iso).toLocaleString('en-IN', {
@@ -35,12 +39,20 @@ function shortTime(iso: string | null | undefined): string {
   });
 }
 
-function Mini({ label, value, sub, accent = 'text-gray-100' }:
-  { label: string; value: React.ReactNode; sub?: string; accent?: string }) {
+function Mini({ label, value, sub, accent = 'text-gray-100', onDrill, drillLabel }:
+  { label: string; value: React.ReactNode; sub?: string; accent?: string;
+    onDrill?: () => void; drillLabel?: string }) {
   return (
     <div className="bg-gray-800/50 rounded-lg p-3">
       <p className="text-[11px] text-gray-500 mb-1">{label}</p>
-      <p className={`text-lg font-bold leading-tight ${accent}`}>{value}</p>
+      {onDrill ? (
+        <button onClick={onDrill} title={drillLabel || 'View breakdown'}
+          className={`text-lg font-bold leading-tight ${accent} text-left decoration-dotted underline-offset-4 hover:underline`}>
+          {value}
+        </button>
+      ) : (
+        <p className={`text-lg font-bold leading-tight ${accent}`}>{value}</p>
+      )}
       {sub && <p className="text-[10px] text-gray-500 mt-0.5">{sub}</p>}
     </div>
   );
@@ -48,6 +60,9 @@ function Mini({ label, value, sub, accent = 'text-gray-100' }:
 
 export default function PlantDelaySection({ tripNo }: { tripNo: number | string }) {
   const { data, loading, error } = useApi(() => getTTAPlantDelay(tripNo), [tripNo]);
+  // Each figure is a slice of the same station leaderboard, served by the
+  // drill-down API so other dashboards get these breakdowns too.
+  const drill = useKpiDrill(undefined, { type: 'trip', id: tripNo });
   const [showAll, setShowAll] = useState(false);
   const [expanded, setExpanded] = useState(false);
 
@@ -129,13 +144,25 @@ export default function PlantDelaySection({ tripNo }: { tripNo: number | string 
       <>
       {/* KPI strip */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-5">
-        <Mini label="Origin window" value={formatDuration(k.origin_window_min)} sub="first ping → left plant region" />
-        <Mini label="Non-driving (idle)" value={formatDuration(k.idle_min)} accent="text-amber-400" sub={`${k.utilization_pct}% moving`} />
-        <Mini label="Inside plant" value={formatDuration(inPlant)} accent="text-blue-400" sub="gate / weighbridge / dock" />
-        <Mini label="At yards / outside" value={formatDuration(yard)} accent="text-orange-400" sub="parking away from gate" />
+        {/* Every figure here is a slice of the same station leaderboard, so each
+            opens that leaderboard filtered to the stations behind it. */}
+        <Mini label="Origin window" value={formatDuration(k.origin_window_min)} sub="first ping → left plant region"
+          drillLabel="See where the time went" onDrill={() => drill('trip.plant_stations')} />
+        <Mini label="Non-driving (idle)" value={formatDuration(k.idle_min)} accent="text-amber-400" sub={`${k.utilization_pct}% moving`}
+          drillLabel="See the idle stations" onDrill={() => drill('trip.plant_stations')} />
+        <Mini label="Inside plant" value={formatDuration(inPlant)} accent="text-blue-400" sub="gate / weighbridge / dock"
+          drillLabel="See the in-plant stations"
+          onDrill={() => drill('trip.plant_inside')} />
+        <Mini label="At yards / outside" value={formatDuration(yard)} accent="text-orange-400" sub="parking away from gate"
+          drillLabel="See the yard stations"
+          onDrill={() => drill('trip.plant_outside')} />
         <Mini label="vs benchmark" value={`${excess >= 0 ? '+' : ''}${formatDuration(Math.abs(excess))}`}
-          accent={excess > 0 ? 'text-red-400' : 'text-emerald-400'} sub={`SLA ${formatDuration(k.benchmark_min)}`} />
-        <Mini label="Declared plant vivo" value={data.declared?.plant_vivo_label || '-'} accent="text-gray-400" sub="provider figure" />
+          accent={excess > 0 ? 'text-red-400' : 'text-emerald-400'} sub={`SLA ${formatDuration(k.benchmark_min)}`}
+          drillLabel="See what pushed past the benchmark"
+          onDrill={() => drill('trip.plant_stations')} />
+        <Mini label="Declared plant vivo" value={data.declared?.plant_vivo_label || '-'} accent="text-gray-400" sub="provider figure"
+          drillLabel="Compare against the reconstructed stations"
+          onDrill={() => drill('trip.plant_stations')} />
       </div>
 
       {/* Inside-plant vs yard split bar */}

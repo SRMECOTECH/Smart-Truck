@@ -62,7 +62,7 @@ def _stop_events_by_waypoint(conn) -> dict[str, list[float]]:
             if block:
                 mins = (block[-1]["dt_message"] - block[0]["dt_message"]).total_seconds() / 60
                 if mins >= STOP_MIN_MINUTES:
-                    wpnts = [b["s_wpnt1"] for b in block if b["s_wpnt1"]]
+                    wpnts = [b["s_wpnt1"].lower() for b in block if b["s_wpnt1"]]
                     near = max(set(wpnts), key=wpnts.count) if wpnts else None
                     if near:
                         out.setdefault(near, []).append(round(mins, 1))
@@ -74,8 +74,57 @@ def _stop_events_by_waypoint(conn) -> dict[str, list[float]]:
 # REFRESH (idempotent full rebuild)
 # ============================================
 
-def refresh_waypoints(conn) -> dict:
-    """Discover new waypoints + rebuild their accumulated pattern stats."""
+# A rebuild that would shrink the corpus by more than this is refused. Chosen
+# loose on purpose: normal churn is a few percent, a retention-driven wipe is
+# an order of magnitude.
+SHRINK_REFUSAL_RATIO = 0.5
+
+
+def refresh_waypoints(conn, force: bool = False) -> dict:
+    """Discover new waypoints + rebuild their accumulated pattern stats.
+
+    REFUSES TO SHRINK THE CORPUS unless `force`.
+
+    This is a FULL REBUILD from tta_trip_gps, writing every stat with
+    `ON DUPLICATE KEY UPDATE ... VALUES(...)`. That was safe while GPS was
+    retained for 180 days and the docstring could honestly call the table
+    "derived, rebuildable any time without data loss". With GPS_RETENTION_DAYS
+    at 10 it is not: the pings behind the existing all-time figures are gone,
+    so a rebuild silently replaces them with ten days' worth and the history
+    cannot be recovered. On the configured 6-hourly cadence that happens
+    unattended.
+
+    Fixing the aggregate to be incremental is the real answer and a bigger
+    change. Until then the guard converts silent loss into a loud refusal:
+    a rebuild that would drop total pings below SHRINK_REFUSAL_RATIO of what
+    is already stored stops and says so. `force=True` is the deliberate
+    override for a genuine corpus reset.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT COALESCE(SUM(total_pings), 0) AS p FROM tta_waypoint_stats")
+        stored_pings = int(cur.fetchone()["p"] or 0)
+        cur.execute("SELECT COUNT(*) AS p FROM tta_trip_gps WHERE s_wpnt1 IS NOT NULL")
+        available_pings = int(cur.fetchone()["p"] or 0)
+        # The ratio alone misses "history replaced by newer history": July
+        # stats (2.8M pings) over Aug-Sep raw (12.6M) pass it, and the rebuild
+        # would overwrite every July figure. Same total-loss test as
+        # refresh_network_aggregates: every ping behind the stats is gone.
+        cur.execute("SELECT (SELECT MAX(last_refreshed) FROM tta_waypoint_stats) AS built, "
+                    "(SELECT MIN(dt_message) FROM tta_trip_gps) AS oldest")
+        r = cur.fetchone()
+        history_gone = bool(r["built"] and r["oldest"] and r["oldest"] > r["built"])
+
+    if (not force and stored_pings
+            and (history_gone or available_pings < stored_pings * SHRINK_REFUSAL_RATIO)):
+        logger.error(
+            "REFUSING waypoint refresh: it would rebuild from %s ping(s) over stats "
+            "built from %s. GPS_RETENTION_DAYS has aged out the history behind the "
+            "stored figures and they cannot be recomputed. Pass force=True to accept "
+            "the reset.", f"{available_pings:,}", f"{stored_pings:,}")
+        return {"status": "refused", "reason": "would shrink the waypoint corpus",
+                "stored_pings": stored_pings, "available_pings": available_pings,
+                "waypoints": 0, "rows_touched_in_dim": 0}
+
     with conn.cursor() as cur:
         # 1. discover / update the dimension (new waypoints auto-register)
         cur.execute("""
@@ -94,7 +143,12 @@ def refresh_waypoints(conn) -> dict:
         discovered = cur.rowcount
 
         cur.execute("SELECT id, s_wpnt FROM tta_waypoints")
-        wp_ids = {r["s_wpnt"]: r["id"] for r in cur.fetchall()}
+        # Keyed lower-case: the feed spells one place several ways (RAMGARH /
+        # Ramgarh) and the case-insensitive GROUP BYs below return whichever
+        # spelling they meet first, so an exact-case lookup silently skipped
+        # the waypoint (RAMGARH froze at 3 pings vs 23,779 in gps_waypoint_agg).
+        # ponytail: lower() ~ utf8mb4_0900_ai_ci for ASCII names; accents would need unidecode.
+        wp_ids = {r["s_wpnt"].lower(): r["id"] for r in cur.fetchall()}
 
         # 2. time / ping aggregates
         cur.execute(_GAP_CTE + """
@@ -117,7 +171,7 @@ def refresh_waypoints(conn) -> dict:
         """)
         hour_prof: dict[str, list] = {}
         for r in cur.fetchall():
-            hour_prof.setdefault(r["wpnt"], [0] * 24)[int(r["h"])] = float(r["m"])
+            hour_prof.setdefault(r["wpnt"].lower(), [0] * 24)[int(r["h"])] = float(r["m"])
 
         # 4. day-of-week profile (0 = Monday)
         cur.execute(_GAP_CTE + """
@@ -127,7 +181,7 @@ def refresh_waypoints(conn) -> dict:
         """)
         dow_prof: dict[str, list] = {}
         for r in cur.fetchall():
-            dow_prof.setdefault(r["wpnt"], [0] * 7)[int(r["d"])] = float(r["m"])
+            dow_prof.setdefault(r["wpnt"].lower(), [0] * 7)[int(r["d"])] = float(r["m"])
 
     # 5. stop events (python pass)
     stop_events = _stop_events_by_waypoint(conn)
@@ -136,6 +190,7 @@ def refresh_waypoints(conn) -> dict:
     written = 0
     with conn.cursor() as cur:
         for wpnt, agg in aggregates.items():
+            wpnt = wpnt.lower()
             wid = wp_ids.get(wpnt)
             if wid is None:
                 continue
@@ -164,7 +219,8 @@ def refresh_waypoints(conn) -> dict:
             written += 1
     conn.commit()
     logger.info("Waypoint registry refreshed: %d waypoints", written)
-    return {"status": "ok", "waypoints": written, "rows_touched_in_dim": discovered}
+    return {"status": "ok", "waypoints": written, "rows_touched_in_dim": discovered,
+            "pings_aggregated": available_pings, "pings_previously": stored_pings}
 
 
 # ============================================
@@ -242,8 +298,25 @@ def waypoint_detail(conn, waypoint_id: int) -> dict | None:
                 except Exception:
                     wp[k] = None
 
-        # per-trip visits at this waypoint
-        cur.execute(_GAP_CTE + """
+        # per-trip visits at this waypoint. The gap window is partitioned per
+        # trip, so restricting it to trips that touched the waypoint gives the
+        # same numbers without sorting the whole ping table on every click
+        # (which also spilled to a full tmpdir and 500'd). Pick the 50 latest
+        # trips first (same ORDER BY as below), then run the window over just
+        # those trails via idx_gps_trip_time. The IN-subquery form planned as
+        # two full scans + a window over every matching trip and hit the 300 s
+        # read timeout (503) on TSPDL BARA's 1,120 trips.
+        # ponytail: step 1 is still a full scan while s_wpnt1 has no index.
+        cur.execute("""
+            SELECT i_trip_no FROM tta_trip_gps WHERE s_wpnt1 = %s
+            GROUP BY i_trip_no ORDER BY MIN(dt_message) DESC LIMIT 50
+        """, (wp["s_wpnt"],))
+        trip_nos = [r["i_trip_no"] for r in cur.fetchall()] or [None]
+        trip_gap_cte = _GAP_CTE.replace(
+            "FROM tta_trip_gps\n",
+            "FROM tta_trip_gps\n        WHERE i_trip_no IN ({})\n".format(
+                ",".join(["%s"] * len(trip_nos))), 1)
+        cur.execute(trip_gap_cte + """
             SELECT g.i_trip_no, MAX(g.s_asset_id) AS vehicle,
                    MIN(g.dt_message) AS first_ping, MAX(g.dt_message) AS last_ping,
                    COUNT(*) AS pings,
@@ -254,7 +327,7 @@ def waypoint_detail(conn, waypoint_id: int) -> dict | None:
             GROUP BY g.i_trip_no
             ORDER BY MIN(g.dt_message) DESC
             LIMIT 50
-        """, (wp["s_wpnt"],))
+        """, trip_nos + [wp["s_wpnt"]])
         visits = cur.fetchall()
 
         # join trip context (route, driver, consignor)

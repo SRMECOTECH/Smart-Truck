@@ -14,6 +14,10 @@ Every step is idempotent and safe to run on each boot:
   5. migrations/schema_plant_delay_cache.sql      (plant-delay + LLM insight cache)
   6. migrations/add_trip_closed_at.sql            (closure split off trips.trip_end)
   7. migrations/schema_hotspots.sql               (stop events + pilferage hotspots)
+  8. migrations/schema_geofence.sql               (geofence master + fence-crossing metrics)
+  9. migrations/schema_geofence_purposes.sql      (fence purposes + boundary versioning)
+ 10. migrations/widen_fence_role.sql              (s_role VARCHAR(12) -> VARCHAR(32))
+ 11. migrations/schema_trip_route.sql             (per-trip route trace, survives GPS purge)
 
 Controlled by settings.AUTO_MIGRATE (env AUTO_MIGRATE, default on).
 """
@@ -114,10 +118,31 @@ def bootstrap_database() -> dict:
             # queue — the extract/refresh endpoints create the schema themselves,
             # but a read must not depend on a write having run first.
             _apply_sql_file(conn, "schema_hotspots.sql"),
+            # Geofence master + the fence-crossing metrics derived from it.
+            # Must come after schema_tta.sql (FKs to tta_trips) and after
+            # schema_hotspots.sql (the derive path seeds fences from
+            # gps_facility_anchors). db_maintenance's purge guard reads
+            # tta_trip_fence_metrics, so a boot that skipped this file would
+            # make the purge refuse everything.
+            _apply_sql_file(conn, "schema_geofence.sql"),
+            # Fence PURPOSE as its own table, plus boundary versioning. Additive
+            # only: s_role and uq_fence are untouched, so resolve_fence and every
+            # existing metric keep working. Swapping the unique key is phase 1b and
+            # collides on JAMSHEDPUR -- see
+            # docs/superpowers/decisions/2026-09-05-geofence-model.md.
+            _apply_sql_file(conn, "schema_geofence_purposes.sql"),
+            # s_role is VARCHAR(12) and the purpose vocabulary it draws from is
+            # VARCHAR(32); LOADING_PLANT is 13 characters and raises 1406 under
+            # STRICT_TRANS_TABLES, or truncates silently without it. Pure
+            # widening, after the purposes file that introduces the vocabulary.
+            _apply_sql_file(conn, "widen_fence_role.sql"),
             # Trip scope (ZONAL/LOCAL) + the local feed's own columns. Must run
             # after schema_tta.sql. The DEFAULT marks every existing row as
             # ZONAL as it applies, so no backfill step exists to be skipped.
             _apply_sql_file(conn, "add_trip_scope.sql"),
+            # Per-trip route trace for Route Analysis. db_maintenance's purge
+            # guard reads it, so like schema_geofence.sql it must exist on boot.
+            _apply_sql_file(conn, "schema_trip_route.sql"),
         ]
     finally:
         conn.close()

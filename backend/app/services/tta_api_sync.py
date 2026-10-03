@@ -12,7 +12,10 @@ Duplicate safety (the core requirement) is guaranteed downstream by the DB:
 so re-fetching an overlapping time window never creates duplicate rows.
 
 This module only adds the *fetch*, *watermark* and *run-lock* layers:
-  * fetch_blocks(since, until) — auth'd, paginated pull → block list
+  * iter_block_batches(since, until, entities) — auth'd pull in BOUNDED
+    batches; the only fetch path. The unbounded fetch_blocks() it
+    replaced is gone: it materialised 22,723,069 ping dicts on
+    2026-08-26 and exhausted the machine.
   * get/set_watermark          — last successful window-end in app_settings
   * run_sync(trigger)          — orchestrates one run (skip-if-running)
 
@@ -20,6 +23,7 @@ Auth (JWT access + refresh, ~10-min access token) lives in tms_auth.py.
 """
 
 import json
+import os
 import logging
 import threading
 import time
@@ -171,15 +175,9 @@ def _build_block_safe(trip: dict) -> tuple[dict, object]:
         return {"vehicle": vehicle, "trip": trip, "gps": []}, trip_no
 
 
-def fetch_blocks(since: datetime, until: datetime,
-                 entity_ids: list[int]) -> tuple[list[dict], list]:
-    """Fetch trips (+ per-trip GPS) for the given entities over the window.
-
-    Trips are fetched sequentially (one cheap POST per entity); the per-trip
-    GPS pulls — the real bottleneck — run in a bounded thread pool. Returns
-    (blocks, failed_trip_nos); a non-empty failure list means some GPS could
-    not be fetched and the window should be retried (watermark held).
-    """
+def _collect_trips(since: datetime, until: datetime,
+                   entity_ids: list[int]) -> list[dict]:
+    """Trip headers only (one cheap POST per entity) — no GPS yet."""
     trips: list[dict] = []
     for entity_id in entity_ids:
         entity_trips = fetch_trips(entity_id, since, until)
@@ -190,7 +188,28 @@ def fetch_blocks(since: datetime, until: datetime,
         for trip in entity_trips:
             if trip.get("trip_no") is not None or trip.get("i_trip_no") is not None:
                 trips.append(trip)
+    return trips
 
+
+def _block_trip_no(block: dict):
+    """Trip number out of a fetched block, matching how ingest resolves it.
+
+    The upstream sends `trip_no`; `i_trip_no` is accepted for the same reason
+    tta_ingestion accepts both.
+    """
+    trip = (block or {}).get("trip") or {}
+    for key in ("trip_no", "i_trip_no"):
+        val = trip.get(key)
+        if val is not None:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _build_batch(trips: list[dict]) -> tuple[list[dict], list]:
+    """Pull GPS for one bounded slice of trips."""
     blocks: list[dict] = []
     failed: list = []
     workers = max(1, settings.TMS_GPS_WORKERS)
@@ -206,11 +225,212 @@ def fetch_blocks(since: datetime, until: datetime,
         blocks.append(block)
         if fail is not None:
             failed.append(fail)
-
-    total_gps = sum(len(b["gps"]) for b in blocks)
-    logger.info("TMS fetch: %d trip block(s), %d GPS ping(s), %d GPS failure(s) [%d workers]",
-                len(blocks), total_gps, len(failed), workers)
     return blocks, failed
+
+
+def iter_block_batches(since: datetime, until: datetime, entity_ids: list[int],
+                       batch_size: int | None = None):
+    """Yield (blocks, failed) in bounded batches.
+
+    THE ONLY FETCH PATH. The caller ingests each batch and lets it go, so peak
+    memory is bounded by (batch_size x pings-per-trip) instead of the entire
+    window — measured at 173 MB for 252,332 pings. Fetching a 25-day window
+    whole produced 22,723,069 ping dicts on 2026-08-26 and exhausted the
+    machine; the helper that did that has been removed rather than deprecated,
+    so the shape cannot come back by accident.
+
+    `failed` is per-batch; a caller that holds the watermark on failure should
+    accumulate across batches (a non-empty list anywhere means the window was
+    not fully captured).
+    """
+    size = batch_size or max(1, settings.TMS_GPS_BATCH_SIZE)
+    trips = _collect_trips(since, until, entity_ids)
+    workers = max(1, settings.TMS_GPS_WORKERS)
+    n_blocks = n_gps = n_failed = 0
+
+    for i in range(0, len(trips), size):
+        blocks, failed = _build_batch(trips[i:i + size])
+        n_blocks += len(blocks)
+        n_gps += sum(len(b["gps"]) for b in blocks)
+        n_failed += len(failed)
+        yield blocks, failed
+
+    logger.info("TMS fetch: %d trip block(s), %d GPS ping(s), %d GPS failure(s) "
+                "[%d workers, batch=%d]", n_blocks, n_gps, n_failed, workers, size)
+
+
+# ============================================================== #
+# Bounded hold — liveness when a GPS fetch will never succeed
+# ============================================================== #
+
+# How many consecutive runs may hold the watermark for the SAME window before
+# the feed gives up on those trips and moves on.
+MAX_HOLD_RUNS = int(os.getenv("TMS_SYNC_MAX_HOLD_RUNS", "3"))
+
+
+def _hold_key(watermark_key: str) -> str:
+    return f"{watermark_key}_hold"
+
+
+def should_hold(conn, watermark_key: str, window_end: datetime,
+                failures: list) -> tuple:
+    """Decide whether to hold the watermark. Returns (hold, attempts, giving_up).
+
+    Holding on a GPS failure is right for a blip and catastrophic for a
+    permanent one. Before the window cap, a held watermark meant the next
+    window simply grew; with the cap it is PINNED, so a single trip whose GPS
+    can never be fetched -- a decommissioned device, a vehicle the upstream no
+    longer knows -- freezes the feed forever while every run reports
+    "partial". At ~529 local trips a day that is close to inevitable.
+
+    So the hold is bounded. The same window may be retried MAX_HOLD_RUNS times;
+    after that the watermark advances and the trips are reported as
+    permanently deferred, because a stalled feed is a worse outcome than a
+    known gap somebody can re-backfill.
+    """
+    if not failures:
+        _clear_hold(conn, watermark_key)
+        return False, 0, False
+
+    key = _hold_key(watermark_key)
+    stamp = window_end.isoformat()
+    with conn.cursor() as cur:
+        cur.execute("SELECT s_value FROM app_settings WHERE s_key = %s", (key,))
+        row = cur.fetchone()
+    prev = {}
+    if row and row.get("s_value"):
+        try:
+            prev = json.loads(row["s_value"]) if isinstance(row["s_value"], str) else row["s_value"]
+        except (TypeError, ValueError):
+            prev = {}
+    attempts = (prev.get("attempts", 0) + 1) if prev.get("window_end") == stamp else 1
+
+    if attempts >= MAX_HOLD_RUNS:
+        _clear_hold(conn, watermark_key)
+        return False, attempts, True
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO app_settings (s_key, s_value) VALUES (%s, %s) "
+            "ON DUPLICATE KEY UPDATE s_value = VALUES(s_value)",
+            (key, json.dumps({"window_end": stamp, "attempts": attempts})),
+        )
+    conn.commit()
+    return True, attempts, False
+
+
+def _clear_hold(conn, watermark_key: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM app_settings WHERE s_key = %s", (_hold_key(watermark_key),))
+    conn.commit()
+
+
+def cap_window(window_start: datetime, window_end: datetime,
+               anchor: datetime | None = None) -> tuple:
+    """Clamp a sync window to TMS_SYNC_MAX_WINDOW_HOURS. Returns (end, capped).
+
+    Moves the END, never the start. Clamping the start would silently skip the
+    backlog; clamping the end makes a backlogged feed advance one bounded step
+    per run and walk forward until it catches up, because the watermark is set
+    to whatever end we actually covered.
+
+    `anchor` is the point progress is measured FROM -- the watermark. It must
+    not default to `window_start`, because window_start is already
+    `watermark - lookback`: capping from there means each run advances
+    (cap - lookback) instead of cap, and at lookback >= cap the watermark stops
+    moving or moves BACKWARDS while every run still reports "ok". Measured with
+    a 24h cap: lookback 120min advances 22h, lookback 1440min advances 0h
+    (frozen forever), lookback 1500min goes -1h per run. `lookback_minutes` is
+    operator-editable and validated only as 0..100000, so this was reachable
+    from the ETL screen.
+
+    This is what makes re-enabling a long-idle schedule safe. Memory is already
+    bounded by the batched fetch, but wall clock is not: with the zonal
+    watermark at 2026-08-01, a run started on 2026-08-31 would have asked for
+    30.6 days -- ~92,000 trips at one GPS request each -- and held the shared
+    sync lock for the whole of it.
+    """
+    max_hours = int(getattr(settings, "TMS_SYNC_MAX_WINDOW_HOURS", 0) or 0)
+    if max_hours <= 0:
+        return window_end, False
+    limit = (anchor or window_start) + timedelta(hours=max_hours)
+    if window_end <= limit:
+        return window_end, False
+    return limit, True
+
+
+# ============================================================== #
+# Batch ingest + derive — shared by the zonal and local pipelines
+# ============================================================== #
+
+def _new_totals() -> dict:
+    return {"trips_upserted": 0, "gps_inserted": 0, "gps_skipped": 0,
+            "legacy_trips_synced": 0, "scope_conflicts": 0,
+            "blocks_fetched": 0, "trips_with_gps": 0,
+            "fence_metrics_derived": 0, "fence_by_status": {}, "errors": []}
+
+
+def ingest_and_derive(conn, blocks: list[dict], totals: dict) -> None:
+    """Ingest ONE batch and derive its fence metrics, accumulating into `totals`.
+
+    The unit of work is a batch, not a window. Both pipelines call this once
+    per batch and then let the batch go, which is what bounds peak memory —
+    see iter_block_batches.
+
+    Fence metrics are derived HERE, inline, and deliberately not on a separate
+    cadence. tta_trip_gps is purged after GPS_RETENTION_DAYS, so a ping-derived
+    metric has exactly one chance to be computed: now, while the pings that
+    feed it are in front of us. Deferring it to a nightly job is precisely how
+    stop-event extraction lost 4,258 trips permanently. It is also why the
+    purge refuses to delete pings for a trip with no tta_trip_fence_metrics
+    row — if this step fails, pings back up instead of disappearing.
+    """
+    if not blocks:
+        return
+    totals["blocks_fetched"] += len(blocks)
+    totals["trips_with_gps"] += sum(1 for b in blocks if b.get("gps"))
+
+    # Skip the inline waypoint-registry rebuild — it runs on its own cadence
+    # (run_waypoint_refresh) so the per-run path stays fast.
+    summary = ingest_blocks(conn, blocks, refresh_waypoint_registry=False)
+    for key in ("trips_upserted", "gps_inserted", "gps_skipped",
+                "legacy_trips_synced", "scope_conflicts"):
+        totals[key] += summary.get(key, 0)
+    totals["errors"].extend(summary.get("errors", []))
+
+    trip_nos = [n for n in (_block_trip_no(b) for b in blocks) if n is not None]
+    if not trip_nos:
+        return
+    try:
+        from backend.app.services.geofence import derive_fence_metrics
+        res = derive_fence_metrics(conn, trip_nos)
+        totals["fence_metrics_derived"] += res.get("processed", 0)
+        for k, v in (res.get("by_status") or {}).items():
+            totals["fence_by_status"][k] = totals["fence_by_status"].get(k, 0) + v
+    except Exception as e:  # noqa: BLE001
+        # Never fail a sync over derivation: the trips and pings are already
+        # stored, and the purge guard holds those pings until a later run.
+        logger.exception("Geofence derivation failed for a batch")
+        totals["errors"].append(f"geofence derivation: {e}")
+
+    # Same one-chance rule for stop events and the route trace: both are read
+    # from pings and must exist before the purge (whose guard checks them too).
+    try:
+        from backend.app.services.tta_hotspots import extract_trips
+        totals["stops_extracted"] = (totals.get("stops_extracted", 0)
+                                     + extract_trips(conn, trip_nos)["stops_written"])
+    except Exception as e:  # noqa: BLE001
+        conn.rollback()
+        logger.exception("Stop extraction failed for a batch")
+        totals["errors"].append(f"stop extraction: {e}")
+    try:
+        from backend.app.services.trip_route import build_trip_routes
+        totals["routes_built"] = (totals.get("routes_built", 0)
+                                  + build_trip_routes(conn, trip_nos)["trips_built"])
+    except Exception as e:  # noqa: BLE001
+        conn.rollback()
+        logger.exception("Route trace build failed for a batch")
+        totals["errors"].append(f"route trace: {e}")
 
 
 # ============================================================== #
@@ -261,6 +481,7 @@ CREATE TABLE IF NOT EXISTS tta_sync_runs (
     gps_inserted INT DEFAULT 0,            -- records into tta_trip_gps
     gps_skipped INT DEFAULT 0,             -- duplicate pings ignored
     gps_failed INT DEFAULT 0,              -- trips whose GPS deferred for retry
+    s_trip_scope VARCHAR(10) NOT NULL DEFAULT 'ZONAL',  -- which feed this run pulled
     legacy_trips_synced INT DEFAULT 0,
     error TEXT NULL,
     started_at DATETIME NULL,
@@ -275,11 +496,20 @@ CREATE TABLE IF NOT EXISTS tta_sync_runs (
 def _bootstrap_runs(conn):
     with conn.cursor() as cur:
         cur.execute(_RUNS_DDL)
-        # Add gps_failed to a table created before this column existed.
-        try:
-            cur.execute("ALTER TABLE tta_sync_runs ADD COLUMN gps_failed INT DEFAULT 0")
-        except Exception:
-            pass  # column already present
+        # Columns added to a table created before they existed. This table is
+        # created by inline DDL rather than a migrations/ file, so additions
+        # follow this tolerated-ALTER pattern to keep its definition in one
+        # place. Without s_trip_scope the ETL screen cannot tell a local run
+        # from a zonal one — both feeds write here.
+        for ddl in (
+            "ALTER TABLE tta_sync_runs ADD COLUMN gps_failed INT DEFAULT 0",
+            "ALTER TABLE tta_sync_runs ADD COLUMN s_trip_scope VARCHAR(10) "
+            "NOT NULL DEFAULT 'ZONAL'",
+        ):
+            try:
+                cur.execute(ddl)
+            except Exception:
+                pass  # column already present
     conn.commit()
 
 
@@ -292,12 +522,13 @@ def _record_run(conn, row: dict) -> None:
                 """INSERT INTO tta_sync_runs
                    (trigger_type, status, window_start, window_end, blocks_fetched,
                     trips_upserted, gps_inserted, gps_skipped, gps_failed, legacy_trips_synced,
-                    error, started_at, finished_at, elapsed_seconds)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    s_trip_scope, error, started_at, finished_at, elapsed_seconds)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (row.get("trigger"), row.get("status"),
                  row.get("window_start"), row.get("window_end"), row.get("blocks_fetched", 0),
                  row.get("trips_upserted", 0), row.get("gps_inserted", 0), row.get("gps_skipped", 0),
-                 row.get("gps_failed", 0), row.get("legacy_trips_synced", 0), row.get("error"),
+                 row.get("gps_failed", 0), row.get("legacy_trips_synced", 0),
+                 row.get("trip_scope", "ZONAL"), row.get("error"),
                  row.get("started_at"), row.get("finished_at"), row.get("elapsed_seconds")),
             )
         conn.commit()
@@ -305,17 +536,26 @@ def _record_run(conn, row: dict) -> None:
         logger.warning("Could not record sync run: %s", e)
 
 
-def get_recent_runs(conn, limit: int = 10) -> list[dict]:
-    """Last N scheduled/manual runs, newest first."""
+def get_recent_runs(conn, limit: int = 10, trip_scope: str | None = None) -> list[dict]:
+    """Last N scheduled/manual runs, newest first.
+
+    `trip_scope` ('ZONAL' | 'LOCAL') narrows to one feed. Both feeds write here,
+    so an unfiltered list interleaves them — the column is what lets the ETL
+    screen keep them apart.
+    """
     _bootstrap_runs(conn)
+    where, args = "", []
+    if trip_scope:
+        where = "WHERE s_trip_scope = %s"
+        args.append(trip_scope.strip().upper())
     with conn.cursor() as cur:
         cur.execute(
             """SELECT id, trigger_type, status, window_start, window_end,
                       blocks_fetched, trips_upserted, gps_inserted, gps_skipped,
-                      gps_failed, legacy_trips_synced, error, started_at, finished_at,
-                      elapsed_seconds, created_at
-               FROM tta_sync_runs ORDER BY id DESC LIMIT %s""",
-            (int(limit),),
+                      gps_failed, legacy_trips_synced, s_trip_scope, error,
+                      started_at, finished_at, elapsed_seconds, created_at
+               FROM tta_sync_runs {} ORDER BY id DESC LIMIT %s""".format(where),
+            args + [int(limit)],
         )
         rows = cur.fetchall()
     for r in rows:
@@ -373,38 +613,75 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
         # Always re-fetch a lookback overlap so nothing slips between runs; the
         # DB dedup absorbs the re-fetched rows.
         window_start = (watermark or window_end) - lookback
+        window_end, window_capped = cap_window(window_start, window_end,
+                                               anchor=watermark)
+        if window_capped:
+            backlog_h = round((datetime.now() - window_end).total_seconds() / 3600, 1)
+            logger.warning(
+                "Sync window capped at %dh: covering %s .. %s, %sh of backlog remains. "
+                "The watermark advances to the covered end, so the next run continues "
+                "from there until the feed catches up.",
+                settings.TMS_SYNC_MAX_WINDOW_HOURS, window_start, window_end, backlog_h)
 
         log_event("run", status="started", detail=trigger,
                   window_start=window_start.isoformat(), window_end=window_end.isoformat(),
                   entities=entity_ids)
 
-        blocks, gps_failures = fetch_blocks(window_start, window_end, entity_ids)
+        # BOUNDED, BATCHED FETCH — never the whole window at once.
+        #
+        # This used to fetch the whole window at once, materialising every
+        # trip's pings before ingesting. On 2026-08-26 a 25-day window built
+        # 22,723,069 ping dicts and exhausted the machine, and the zonal sync
+        # has been switched off ever since. iter_block_batches ingests each
+        # batch and lets it go, so peak memory is bounded by
+        # (TMS_GPS_BATCH_SIZE x pings-per-trip) REGARDLESS of how wide the
+        # window is — measured at 173 MB for 252,332 pings on the local feed,
+        # where the same shape would have been ~47 GB unbounded.
+        #
+        # Widening the window can no longer widen the memory; it only costs
+        # time. That is the property that makes this safe to re-enable.
+        totals = _new_totals()
+        gps_failures: list = []
+        for blocks, failed in iter_block_batches(window_start, window_end, entity_ids):
+            gps_failures.extend(failed)
+            ingest_and_derive(conn, blocks, totals)
 
-        if blocks:
-            # Skip the inline waypoint-registry rebuild — it runs on its own
-            # cadence (run_waypoint_refresh) so the per-run path stays fast.
-            summary = ingest_blocks(conn, blocks, refresh_waypoint_registry=False)
-        else:
-            summary = {"status": "ok", "trips_upserted": 0,
-                       "gps_inserted": 0, "gps_skipped": 0, "errors": []}
+        summary = totals
+        fence = {"processed": totals["fence_metrics_derived"],
+                 "by_status": totals["fence_by_status"]}
 
         # Advance the watermark ONLY when the window is fully captured. If any
         # trip's GPS could not be fetched, HOLD the watermark so the whole
         # window (and that trip's GPS) is retried next run — no GPS is lost.
         # The trip rows themselves are already ingested (idempotent), so this
         # only re-pulls; dedup absorbs the overlap.
-        if gps_failures:
-            logger.warning("Holding watermark: %d trip(s) had GPS fetch failures "
-                           "(will retry next run): %s",
-                           len(gps_failures), gps_failures[:20])
+        hold, hold_attempts, gave_up = should_hold(conn, WATERMARK_KEY, window_end,
+                                                   gps_failures)
+        if hold:
+            logger.warning("Holding watermark (attempt %d/%d): %d trip(s) had GPS "
+                           "fetch failures, retrying this window next run: %s",
+                           hold_attempts, MAX_HOLD_RUNS, len(gps_failures),
+                           gps_failures[:20])
         else:
+            if gave_up:
+                logger.error("GIVING UP on %d trip(s) whose GPS failed %d runs in a row; "
+                             "advancing the watermark so the feed does not stall. "
+                             "Re-backfill %s..%s to fill the gap. Trips: %s",
+                             len(gps_failures), hold_attempts,
+                             window_start, window_end, gps_failures[:50])
+                summary.setdefault("errors", []).append(
+                    f"{len(gps_failures)} trip(s) GPS permanently deferred after "
+                    f"{hold_attempts} attempts; re-backfill {window_start:%Y-%m-%d} "
+                    f"..{window_end:%Y-%m-%d}")
             set_watermark(conn, window_end)
 
         # Per-run breakdown for the ETL log.
-        trips_fetched = len(blocks)                          # returned by trip API
+        # Counted as the batches went by — there is no whole-window block list
+        # to measure any more, which is the entire point.
+        trips_fetched = totals["blocks_fetched"]             # returned by trip API
         trips_passed = summary.get("trips_upserted", 0)      # stored into tta_trips
         trips_failed = max(0, trips_fetched - trips_passed)  # couldn't be ingested
-        trips_with_gps = sum(1 for b in blocks if b.get("gps"))  # got >=1 ping
+        trips_with_gps = totals["trips_with_gps"]            # got >=1 ping
         gps_deferred = len(gps_failures)                     # GPS fetch failed → retry
 
         status = "partial" if gps_failures else "ok"
@@ -422,8 +699,15 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
             "gps_inserted": summary.get("gps_inserted", 0),
             "gps_skipped": summary.get("gps_skipped", 0),
             "gps_failed": gps_deferred,
-            "watermark_advanced": not gps_failures,
+            "watermark_advanced": not hold,
+            "gps_hold_attempt": hold_attempts,
+            "gps_permanently_deferred": gave_up,
+            "window_capped": window_capped,
+            "backlog_hours": (round((datetime.now() - window_end).total_seconds() / 3600, 1)
+                              if window_capped else 0),
             "legacy_trips_synced": summary.get("legacy_trips_synced", 0),
+            "fence_metrics_derived": fence.get("processed", 0),
+            "fence_metrics_by_status": fence.get("by_status", {}),
             "errors": summary.get("errors", []),
             "finished_at": datetime.now().isoformat(),
             "elapsed_seconds": round((datetime.now() - started).total_seconds(), 1),
@@ -436,7 +720,7 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
         _record_run(conn, {
             "trigger": trigger, "status": status,
             "window_start": window_start, "window_end": window_end,
-            "blocks_fetched": len(blocks),
+            "blocks_fetched": totals["blocks_fetched"],
             "trips_upserted": summary.get("trips_upserted", 0),
             "gps_inserted": summary.get("gps_inserted", 0),
             "gps_skipped": summary.get("gps_skipped", 0),
@@ -509,10 +793,18 @@ def run_waypoint_refresh(conn=None) -> dict:
         )
         ping_counts = refresh_gps_ping_counts(conn)
         net = refresh_network_aggregates(conn)
+        # One bounded catch-up pass for stops/routes the per-batch path missed.
+        # Stop extraction stalled for a month once because nothing scheduled it.
+        from backend.app.services.tta_hotspots import run_stop_extraction
+        from backend.app.services.trip_route import build_trip_routes, pending_route_trips
+        catchup = {"stops": run_stop_extraction(conn),
+                   "routes": build_trip_routes(conn, pending_route_trips(conn))}
         elapsed = round((datetime.now() - started).total_seconds(), 1)
-        logger.info("Waypoint + network refresh in %.1fs: registry=%s net=%s", elapsed, res, net)
+        logger.info("Waypoint + network refresh in %.1fs: registry=%s net=%s catchup=%s",
+                    elapsed, res, net, catchup)
         return {"status": "ok", "elapsed_seconds": elapsed, "result": res,
-                "ping_counts_reconciled": ping_counts, "network_aggregates": net}
+                "ping_counts_reconciled": ping_counts, "network_aggregates": net,
+                "catchup": catchup}
     except Exception as e:
         logger.exception("Waypoint refresh failed")
         return {"status": "error", "error": str(e)}
@@ -536,6 +828,31 @@ def get_sync_status(conn) -> dict:
         last_run = dict(_last_run)
         running = _running
         backfill = dict(_backfill_state)
+    # _last_run lives in process memory and resets on every restart; fall back
+    # to the newest persisted ZONAL run so the panel doesn't claim "never".
+    if last_run.get("status") == "never":
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT trigger_type, status, error, blocks_fetched, trips_upserted,
+                              gps_inserted, gps_skipped, gps_failed, started_at,
+                              finished_at, elapsed_seconds
+                       FROM tta_sync_runs WHERE s_trip_scope = 'ZONAL'
+                       ORDER BY id DESC LIMIT 1""")
+                r = cur.fetchone()
+            if r:
+                last_run = {
+                    "status": r["status"], "trigger": r["trigger_type"], "error": r["error"],
+                    "blocks_fetched": r["blocks_fetched"], "trips_upserted": r["trips_upserted"],
+                    "gps_inserted": r["gps_inserted"], "gps_skipped": r["gps_skipped"],
+                    "gps_failed": r["gps_failed"],
+                    "started_at": r["started_at"].isoformat() if r["started_at"] else None,
+                    "finished_at": r["finished_at"].isoformat() if r["finished_at"] else None,
+                    "elapsed_seconds": (float(r["elapsed_seconds"])
+                                        if r["elapsed_seconds"] is not None else None),
+                }
+        except Exception as e:
+            logger.warning("Could not read last sync run: %s", e)
     return {
         "running": running,
         "enabled": cfg.get("enabled"),
@@ -610,12 +927,18 @@ def run_backfill(from_date: datetime, to_date: datetime,
                         chunks_done + 1, total_chunks,
                         cursor.date(), chunk_end.date())
             try:
-                blocks, gps_failures = fetch_blocks(cursor, chunk_end, entity_ids)
-                if blocks:
-                    summary = ingest_blocks(conn, blocks, refresh_waypoint_registry=False)
-                    totals["trips"] += summary.get("trips_upserted", 0)
-                    totals["gps_ins"] += summary.get("gps_inserted", 0)
-                    totals["gps_skip"] += summary.get("gps_skipped", 0)
+                # Bounded per chunk AND within it: a chunk is a date range, but
+                # a single day of a busy entity is still enough pings to matter,
+                # so the batches inside it are ingested and released one at a
+                # time rather than accumulated.
+                chunk_totals = _new_totals()
+                gps_failures: list = []
+                for blocks, failed in iter_block_batches(cursor, chunk_end, entity_ids):
+                    gps_failures.extend(failed)
+                    ingest_and_derive(conn, blocks, chunk_totals)
+                totals["trips"] += chunk_totals["trips_upserted"]
+                totals["gps_ins"] += chunk_totals["gps_inserted"]
+                totals["gps_skip"] += chunk_totals["gps_skipped"]
                 totals["gps_fail"] += len(gps_failures)
                 if gps_failures:
                     # No data lost: re-run this range (idempotent) to fill the

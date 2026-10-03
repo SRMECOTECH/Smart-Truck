@@ -85,9 +85,27 @@ class Settings:
         return Path(self.DATA_DIR)
 
     # --- Data lifecycle (scale: ~3000 trips/day) ---
-    # GPS pings for trips that ENDED more than this many days ago are
-    # archived to compressed files and deleted from MySQL.
-    GPS_RETENTION_DAYS: int = int(os.getenv("GPS_RETENTION_DAYS", "180"))
+    # GPS pings older than this many days are archived to compressed files and
+    # deleted from MySQL. At ~100 MB/day of pings this is the only thing that
+    # bounds table growth, so keep it short unless the disk is generous.
+    GPS_RETENTION_DAYS: int = int(os.getenv("GPS_RETENTION_DAYS", "10"))
+    # How "older than" is measured:
+    #   trip_end (default) — age of the parent trip's end. A trip's pings are
+    #                        kept as one unit, so a surviving trip always has a
+    #                        COMPLETE trail (a long-running trip is never
+    #                        half-deleted, which would render as a broken path).
+    #   ping             — age of the ping's own dt_message. Reclaims slightly
+    #                        more, but truncates the start of long-running trips.
+    GPS_RETENTION_MODE: str = os.getenv("GPS_RETENTION_MODE", "trip_end").strip().lower()
+    # --- Route Analysis lane baseline (services/route_insights.lane_baseline) ---
+    # The feed's ETA is a padded placeholder, so each lane's baseline transit
+    # time is this percentile of transit over the DAYS before the graded window
+    # (frozen, never the same window — KPI_FEASIBILITY KPI 1 / B3). P85 and the
+    # n>=30 / n>=10 low-confidence tiers follow KPI 1's Option B.
+    ROUTE_STD_PERCENTILE: float = float(os.getenv("ROUTE_STD_PERCENTILE", "0.85"))
+    ROUTE_STD_DAYS: int = int(os.getenv("ROUTE_STD_DAYS", "90"))
+    ROUTE_STD_MIN_TRIPS: int = int(os.getenv("ROUTE_STD_MIN_TRIPS", "30"))
+    ROUTE_STD_LOW_CONF_TRIPS: int = int(os.getenv("ROUTE_STD_LOW_CONF_TRIPS", "10"))
     BACKUP_DIR: str = os.getenv("BACKUP_DIR", str(PROJECT_ROOT / "backups"))
     BACKUP_KEEP: int = int(os.getenv("BACKUP_KEEP", "14"))
     MYSQL_BIN_DIR: str = os.getenv(
@@ -135,6 +153,11 @@ class Settings:
     # failure; a trip whose GPS still can't be fetched holds the watermark so
     # the window is retried next run (no GPS is ever silently dropped).
     TMS_GPS_WORKERS: int = int(os.getenv("TMS_GPS_WORKERS", "8"))
+    # How many trips' GPS are held in memory at once while fetching. The fetch
+    # used to materialise EVERY trip's pings before a single insert — 22,723,069
+    # of them on 2026-08-26, which exhausted the box. Batching bounds peak
+    # memory to (batch x pings-per-trip) regardless of how wide the window is.
+    TMS_GPS_BATCH_SIZE: int = int(os.getenv("TMS_GPS_BATCH_SIZE", "200"))
     TMS_GPS_RETRIES: int = int(os.getenv("TMS_GPS_RETRIES", "3"))
     TMS_GPS_RETRY_BACKOFF: float = float(os.getenv("TMS_GPS_RETRY_BACKOFF", "1.5"))
     # The derived waypoint registry (a full rebuild from all GPS) is refreshed
@@ -167,6 +190,22 @@ class Settings:
         os.getenv("TMS_LOCAL_SYNC_LOOKBACK_MINUTES", "180"))
 
     @property
+    def TMS_LOCAL_SYNC_READY(self) -> bool:
+        """True when enough is configured to log in and pull the local feed.
+
+        Deliberately NOT TMS_SYNC_READY: that also requires TMS_ENTITY_IDS,
+        which the local report does not use — it is one flat report for the
+        whole account, scoped by the credentials rather than by an entity in
+        the path. Reusing the zonal check would make the local feed
+        un-runnable on an account that only has local trips.
+        """
+        return bool(
+            self.TMS_AUTH_URL and self.TMS_API_BASE_URL
+            and self.TMS_USERNAME and self.TMS_AUTH_KEY
+            and self.TMS_LOCAL_TRIP_ENDPOINT
+        )
+
+    @property
     def TMS_ENTITY_ID_LIST(self) -> list[int]:
         out = []
         for part in self.TMS_ENTITY_IDS.split(","):
@@ -184,6 +223,17 @@ class Settings:
     # Overlap window: each run re-fetches from (watermark - lookback) so no
     # record slips through the gap between runs. DB dedup absorbs the overlap.
     TMS_SYNC_LOOKBACK_MINUTES: int = int(os.getenv("TMS_SYNC_LOOKBACK_MINUTES", "30"))
+    # Hard ceiling on how much time ONE run may cover. Applies to both feeds.
+    #
+    # The window is (watermark - lookback) .. now, so a sync that has been off
+    # for a month asks for a month in a single tick. On 2026-08-31 the zonal
+    # watermark sat at 2026-08-01: switching the schedule back on would have
+    # attempted 30.6 days, roughly 92,000 trips at one GPS request each.
+    #
+    # Capping moves the window END, never the start, so no window is ever
+    # skipped: a backlogged feed advances at most this far per run and walks
+    # forward until it catches up. 0 disables the cap.
+    TMS_SYNC_MAX_WINDOW_HOURS: int = int(os.getenv("TMS_SYNC_MAX_WINDOW_HOURS", "24"))
 
     @property
     def TMS_SYNC_READY(self) -> bool:

@@ -415,8 +415,15 @@ def test_line_haul_decomposition_is_exact(db_available):
     OUTSIDE the transit window (they end at dt_trip_start and start at
     dt_trip_ata respectively), so neither can account for time inside it.
 
-    Rounding to whole minutes happens independently on each term, so allow a
-    minute of slack; anything larger is a definition drift.
+    Rounding is the only slack, and it has an exact bound. The provider's
+    transit is truncated (TIMESTAMPDIFF floors: T-1 < transit <= T); each fence
+    term is round()ed independently (error within +-0.5, three terms +-1.5). So
+    transit - (line_haul + origin_det + arrival_lag) lies in (-2.5, 1.5], i.e.
+    an integer in [-2, 1]. The old "abs <= 1" bound only held on ZONAL, whose
+    stamps sit on whole minutes; LOCAL stamps carry seconds and hit -2
+    legitimately (trip 769497: 176.95 min true, 176 truncated, terms
+    8.53/63.88/104.53 all round up to 178). Anything outside [-2, 1] is a
+    definition drift, not rounding.
     """
     from backend.app.core.database import get_connection
     conn = get_connection()
@@ -424,9 +431,9 @@ def test_line_haul_decomposition_is_exact(db_available):
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT COUNT(*) AS n,
-                          SUM(ABS((m.i_transit_time_min - f.i_line_haul_min)
-                                  - (f.i_origin_detention_min
-                                     + f.i_dest_arrival_lag_min)) > 1) AS drifted
+                          SUM((m.i_transit_time_min - f.i_line_haul_min)
+                              - (f.i_origin_detention_min + f.i_dest_arrival_lag_min)
+                              NOT BETWEEN -2 AND 1) AS drifted
                    FROM tta_trip_fence_metrics f
                    JOIN tta_trip_metrics m ON m.i_trip_no = f.i_trip_no
                    WHERE f.i_line_haul_min IS NOT NULL
@@ -563,4 +570,155 @@ def test_one_failed_trip_does_not_discard_the_batch(db_available):
             gf.derive_fence_metrics(conn, trips[:3])
         except Exception:
             pass
+        conn.close()
+
+
+# ======================================================================
+# Geometry that cannot be stored must be REFUSED, not quietly trimmed
+#
+# g_boundary is a single POLYGON. A hole (an excluded yard inside a works) and
+# the second part of a MultiPolygon (a split site) have nowhere to go. The
+# import used to keep the first ring and drop the rest in silence, which
+# resizes the fence with no error and leaves every derived number looking
+# entirely plausible -- the exact failure docs/GEOFENCE.md warns about when it
+# says the fence, not the formula, sets the value.
+# ======================================================================
+
+from backend.app.services import geofence_import as gi   # noqa: E402
+
+
+def test_single_ring_polygon_still_imports():
+    """The ordinary case keeps working, and still swaps [lng, lat] -> (lat, lng)."""
+    ring = gi._ring_from_geojson([[[86.19, 22.77], [86.19, 22.80], [86.24, 22.80]]])
+    assert ring == [(22.77, 86.19), (22.80, 86.19), (22.80, 86.24)]
+
+
+def test_multipolygon_with_one_part_still_imports():
+    ring = gi._ring_from_geojson([[[[86.19, 22.77], [86.19, 22.80], [86.24, 22.80]]]])
+    assert ring == [(22.77, 86.19), (22.80, 86.19), (22.80, 86.24)]
+
+
+def test_multipolygon_with_two_parts_is_refused():
+    """A split site must become two fences, not silently become its first half."""
+    two_parts = [
+        [[[86.19, 22.77], [86.19, 22.80], [86.24, 22.80]]],
+        [[[86.30, 22.90], [86.30, 22.95], [86.35, 22.95]]],
+    ]
+    with pytest.raises(ValueError, match="2 parts"):
+        gi._ring_from_geojson(two_parts)
+
+
+def test_polygon_with_a_hole_is_refused():
+    """Dropping the hole ENLARGES the fence, so the truck reads as inside the
+    excluded area. Nothing downstream could tell."""
+    with_hole = [
+        [[86.19, 22.77], [86.19, 22.80], [86.24, 22.80], [86.19, 22.77]],
+        [[86.20, 22.78], [86.20, 22.79], [86.21, 22.79], [86.20, 22.78]],
+    ]
+    with pytest.raises(ValueError, match="inner ring"):
+        gi._ring_from_geojson(with_hole)
+
+
+def test_wkt_with_two_rings_is_refused():
+    """Without the guard, index('))') clips at the first ring and float() dies
+    later on a coordinate carrying a stray bracket -- a confusing crash where a
+    plain refusal belongs."""
+    wkt = ("POLYGON((22.77 86.19, 22.80 86.19, 22.80 86.24, 22.77 86.19),"
+           "(22.78 86.20, 22.79 86.20, 22.79 86.21, 22.78 86.20))")
+    with pytest.raises(ValueError, match="more than one ring"):
+        gi._parse_wkt_ring(wkt)
+
+
+def test_single_ring_wkt_still_parses():
+    ring = gi._parse_wkt_ring("POLYGON((22.77 86.19, 22.80 86.19, 22.77 86.19))")
+    assert ring == [(22.77, 86.19), (22.80, 86.19), (22.77, 86.19)]
+
+
+# ======================================================================
+# _persist must not delete evidence it did not look at
+#
+# Pings are purged after GPS_RETENTION_DAYS, so a visit destroyed by a later
+# pass can never be rebuilt. Both tests run inside a transaction and roll back.
+# ======================================================================
+
+def _a_trip_no(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT i_trip_no FROM tta_trips LIMIT 1")
+        row = cur.fetchone()
+    return row["i_trip_no"] if row else None
+
+
+def _insert_visit(conn, trip_no, fence_id, role="origin"):
+    with conn.cursor() as cur:
+        cur.execute(
+            """INSERT INTO tta_trip_fence_visits
+               (i_trip_no, i_fence_id, s_role, i_visit_seq, dt_entry, dt_exit,
+                i_dwell_min, i_pings, b_entry_open, b_exit_open)
+               VALUES (%s, %s, %s, 1, '2026-01-01 00:00:00', '2026-01-01 01:00:00',
+                       60, 10, 0, 0)""",
+            (trip_no, fence_id, role),
+        )
+
+
+def test_rederiving_one_fence_keeps_another_fences_visits(db_available):
+    """The regression that matters: a pass resolving FEWER fences than an
+    earlier one used to wipe the ones it never scanned."""
+    from backend.app.core.database import get_connection
+    conn = get_connection()
+    try:
+        trip_no = _a_trip_no(conn)
+        if trip_no is None:
+            pytest.skip("no trips in the local DB")
+
+        # Synthetic fence ids: i_fence_id is deliberately not a foreign key.
+        scanned, untouched = 900001, 900002
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM tta_trip_fence_visits WHERE i_trip_no = %s",
+                        (trip_no,))
+        _insert_visit(conn, trip_no, scanned)
+        _insert_visit(conn, trip_no, untouched)
+
+        # A pass that rescanned ONLY `scanned`, and found nothing there.
+        # The two counters are NOT NULL, and _persist writes an explicit NULL
+        # for any key the caller omits -- derive_trip always seeds every key.
+        gf._persist(conn, trip_no,
+                    {"s_status": "partial", "i_origin_reentries": 0, "i_pings_used": 0},
+                    {(scanned, "origin"): []})
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT i_fence_id FROM tta_trip_fence_visits WHERE i_trip_no = %s",
+                (trip_no,))
+            left = {r["i_fence_id"] for r in cur.fetchall()}
+
+        assert untouched in left, "a fence this pass never scanned lost its visits"
+        assert scanned not in left, "the rescanned fence's stale rows should be gone"
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_a_visit_alone_counts_as_a_measurement(db_available):
+    """A trip whose only evidence is a stay in a parking/loading/weighbridge
+    fence must not read as 'nothing measured' -- that sends it straight into
+    _persist, which deletes the visit."""
+    from backend.app.core.database import get_connection
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT t.i_trip_no FROM tta_trips t
+                   LEFT JOIN tta_trip_fence_metrics m ON m.i_trip_no = t.i_trip_no
+                   LEFT JOIN tta_trip_fence_visits v ON v.i_trip_no = t.i_trip_no
+                   WHERE m.i_trip_no IS NULL AND v.i_trip_no IS NULL LIMIT 1""")
+            row = cur.fetchone()
+        if row is None:
+            pytest.skip("no trip without existing fence rows")
+        trip_no = row["i_trip_no"]
+
+        assert gf._has_measurements(conn, trip_no) is False
+        _insert_visit(conn, trip_no, 900003, role="parking")
+        assert gf._has_measurements(conn, trip_no) is True
+    finally:
+        conn.rollback()
         conn.close()

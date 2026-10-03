@@ -78,14 +78,40 @@ def _ring_from_geojson(coords) -> list:
 
     GeoJSON positions are [lng, lat] per RFC 7946; our WKT is "lat lng". The
     swap happens here and nowhere else.
+
+    REFUSES what it cannot store instead of quietly keeping the first ring.
+    g_boundary is a single POLYGON (schema_geofence.sql), so a hole -- an
+    excluded yard inside a works -- and the second part of a MultiPolygon -- a
+    split site -- have nowhere to go. Dropping them silently resizes the fence
+    with no error anywhere, and every number derived from it still looks
+    entirely reasonable. A refused import costs an afternoon; a silently wrong
+    boundary costs months of wrong KPIs, and docs/GEOFENCE.md already makes the
+    point that the fence, not the formula, sets the value.
     """
     if not coords:
         raise ValueError("empty geometry coordinates")
-    # MultiPolygon nests one level deeper than Polygon.
-    ring = coords[0]
-    if ring and isinstance(ring[0], (list, tuple)) and ring[0] and isinstance(ring[0][0], (list, tuple)):
-        ring = ring[0]
-    return [(float(pos[1]), float(pos[0])) for pos in ring]
+
+    # Polygon nests [ring][position][x]; MultiPolygon one level deeper.
+    is_multi = (isinstance(coords[0], (list, tuple)) and coords[0]
+                and isinstance(coords[0][0], (list, tuple)) and coords[0][0]
+                and isinstance(coords[0][0][0], (list, tuple)))
+
+    if is_multi:
+        if len(coords) > 1:
+            raise ValueError(
+                "MultiPolygon has {} parts but g_boundary holds one POLYGON. "
+                "Import each part as its own fence.".format(len(coords)))
+        rings = coords[0]
+    else:
+        rings = coords
+
+    if len(rings) > 1:
+        raise ValueError(
+            "polygon carries {} inner ring(s) (holes) but g_boundary stores an "
+            "outer ring only. Re-author the boundary without holes.".format(
+                len(rings) - 1))
+
+    return [(float(pos[1]), float(pos[0])) for pos in rings[0]]
 
 
 def ring_centroid(ring) -> tuple:
@@ -352,6 +378,14 @@ def _parse_wkt_ring(wkt: str) -> list:
     if not body.upper().startswith("POLYGON"):
         raise ValueError("wkt must be a POLYGON, got {!r}".format(body[:24]))
     inner = body[body.index("((") + 2: body.index("))")]
+    # A single-ring polygon has no parentheses left inside. A multi-ring one
+    # does, and without this guard index("))") clips at the first ring and
+    # float() later dies on a coordinate with a stray bracket -- a confusing
+    # crash where a plain refusal belongs.
+    if "(" in inner or ")" in inner:
+        raise ValueError(
+            "wkt carries more than one ring but g_boundary stores an outer "
+            "ring only. Re-author the boundary without holes.")
     ring = []
     for pair in inner.split(","):
         a, b = pair.split()

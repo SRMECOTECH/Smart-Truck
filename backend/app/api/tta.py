@@ -195,9 +195,9 @@ def list_tta_trips(
                        SUM(LOWER(t.c_trip_status) LIKE '%%close%%') AS closed_trips,
                        SUM(LOWER(COALESCE(t.c_trip_status, '')) NOT LIKE '%%close%%') AS active_trips,
                        ROUND(100 * SUM(m.i_delivery_delta_min <= 0) / NULLIF(SUM(m.i_delivery_delta_min IS NOT NULL), 0), 1) AS ontime_pct,
-                       ROUND(AVG(m.i_transit_time_min), 0) AS avg_transit_min,
+                       ROUND(AVG(CASE WHEN t.dt_trip_ata IS NULL AND m.i_transit_time_min = 0 THEN NULL ELSE m.i_transit_time_min END), 0) AS avg_transit_min,
                        ROUND(SUM(m.d_distance_travelled_km), 1) AS total_distance_km,
-                       ROUND(AVG(m.i_detention_min), 0) AS avg_detention_min,
+                       ROUND(AVG(CASE WHEN m.dt_ata_out IS NULL AND m.i_detention_min = 0 THEN NULL ELSE m.i_detention_min END), 0) AS avg_detention_min,
                        ROUND(100 * SUM(t.i_gps_ping_count > 0) / NULLIF(COUNT(*), 0), 0) AS gps_coverage_pct
                 FROM tta_trips t
                 LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
@@ -224,7 +224,9 @@ def list_tta_trips(
                        t.s_trans_name,
                        m.d_distance_travelled_km, m.s_delivery_status, m.i_speed_violation,
                        m.i_transit_time_min, m.i_moving_time_min, m.i_stoppage_time_min,
-                       t.i_gps_ping_count AS gps_points
+                       -- live count: i_gps_ping_count is a lifetime counter the
+                       -- retention purge never resets (showed 10,834 for 0 held)
+                       (SELECT COUNT(*) FROM tta_trip_gps g WHERE g.i_trip_no = t.i_trip_no) AS gps_points
                 FROM tta_trips t
                 LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
                 {where}
@@ -490,7 +492,9 @@ def analytics_waypoints(limit: int = 25, scope: ConsignorScope = Depends(consign
     return fleet_waypoints(conn, limit, cnr_id=scope.id)
 
 
-@router.get("/analytics/heatmap")
+@router.get("/analytics/heatmap", description=(
+    "GPS density grid from the pre-built rollup. It has no date dimension, so the "
+    "figures are for the rollup's build period, whatever window the page shows."))
 def analytics_heatmap(mode: str = "all", scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     from backend.app.services.tta_network import density_heatmap
     if mode not in ("all", "stops"):
@@ -498,7 +502,9 @@ def analytics_heatmap(mode: str = "all", scope: ConsignorScope = Depends(consign
     return density_heatmap(conn, mode, cnr_id=scope.id)
 
 
-@router.get("/analytics/waypoint-hours")
+@router.get("/analytics/waypoint-hours", description=(
+    "Top dwell waypoints x hour of day from the pre-built rollup. It has no date "
+    "dimension, so the figures are for the rollup's build period."))
 def analytics_waypoint_hours(top_n: int = 12, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     from backend.app.services.tta_network import waypoint_hour_heatmap
     return waypoint_hour_heatmap(conn, min(max(top_n, 3), 30), cnr_id=scope.id)
@@ -553,11 +559,39 @@ def maintenance_backup():
 
 @router.post("/maintenance/purge")
 def maintenance_purge(dry_run: bool = True, retention_days: int | None = None,
-                      conn=Depends(get_db)):
-    """Archive + delete GPS pings of trips older than the retention window.
-    Defaults to dry_run=true — call with dry_run=false to actually purge."""
+                      mode: str | None = None, conn=Depends(get_db)):
+    """Archive + delete GPS pings outside the retention window.
+
+    Defaults to dry_run=true — call with dry_run=false to actually purge.
+    `mode` overrides GPS_RETENTION_MODE for this call: trip_end (default, purges
+    a whole trip at a time so surviving trips keep a complete trail) or ping.
+
+    NOTE: this frees pages inside the tablespace but does NOT shrink the file on
+    disk. Follow with POST /maintenance/reclaim to return space to the OS.
+    """
     from backend.app.services.db_maintenance import run_gps_purge
-    return run_gps_purge(conn, retention_days, dry_run)
+    try:
+        return run_gps_purge(conn, retention_days, dry_run, mode)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@router.post("/maintenance/reclaim")
+def maintenance_reclaim(dry_run: bool = True, force: bool = False,
+                        conn=Depends(get_db)):
+    """Shrink tta_trip_gps on disk by rebuilding it (OPTIMIZE TABLE).
+
+    On demand only — never scheduled. A purge frees pages for InnoDB's own reuse
+    but never returns bytes to the filesystem; only this does. The rebuild writes
+    a full second copy first, so it refuses when free disk < the table size
+    unless force=true. Defaults to dry_run=true, which reports the sizes and the
+    pre-flight verdict without touching anything.
+    """
+    from backend.app.services.db_maintenance import run_gps_reclaim
+    try:
+        return run_gps_reclaim(conn, force=force, dry_run=dry_run)
+    except Exception as e:
+        raise HTTPException(500, f"Reclaim failed: {e}")
 
 
 @router.get("/trips/{trip_no}/gps")
