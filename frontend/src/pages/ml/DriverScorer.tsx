@@ -48,7 +48,7 @@ export default function DriverScorer() {
   };
 
   const scoreColor = (score: number) =>
-    score >= 80 ? 'text-emerald-400' : score >= 60 ? 'text-amber-400' : score >= 40 ? 'text-orange-400' : 'text-red-400';
+    score > 75 ? 'text-emerald-400' : score > 55 ? 'text-amber-400' : score > 35 ? 'text-orange-400' : 'text-red-400';
 
   const riskBadge = (level: string) => {
     const v = level === 'low' ? 'success' : level === 'medium' ? 'warning' : 'danger';
@@ -87,10 +87,10 @@ export default function DriverScorer() {
             </InfoCard>
             <InfoCard title="Risk Levels" icon={HelpCircle} iconColor="text-amber-400">
               <div className="space-y-2 mt-2">
-                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-emerald-500" /><span><strong className="text-emerald-400">Low</strong> — Score 80+, reliable driver</span></div>
-                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-amber-500" /><span><strong className="text-amber-400">Medium</strong> — Score 60-79, needs monitoring</span></div>
-                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-orange-500" /><span><strong className="text-orange-400">High</strong> — Score 40-59, performance issues</span></div>
-                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-red-500" /><span><strong className="text-red-400">Critical</strong> — Score {'<'}40, requires intervention</span></div>
+                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-emerald-500" /><span><strong className="text-emerald-400">Low</strong> — Score above 75, reliable driver</span></div>
+                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-amber-500" /><span><strong className="text-amber-400">Medium</strong> — Score 55-75, needs monitoring</span></div>
+                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-orange-500" /><span><strong className="text-orange-400">High</strong> — Score 35-55, performance issues</span></div>
+                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-red-500" /><span><strong className="text-red-400">Critical</strong> — Score 35 or below, requires intervention</span></div>
               </div>
             </InfoCard>
           </div>
@@ -138,7 +138,7 @@ export default function DriverScorer() {
                           <div key={k} className="flex items-center gap-1">
                             <span className="text-[9px] text-gray-600 w-16 truncate capitalize">{k.replace(/_/g, ' ')}</span>
                             <div className="flex-1 h-1.5 bg-gray-800 rounded-full overflow-hidden">
-                              <div className="h-full bg-purple-500/60 rounded-full animate-progress-fill" style={{ width: `${(v as number) * 100}%` }} />
+                              <div className="h-full bg-purple-500/60 rounded-full animate-progress-fill" style={{ width: `${Math.min(100, Number(v) || 0)}%` }} />
                             </div>
                           </div>
                         ))}

@@ -2,18 +2,27 @@ from fastapi import APIRouter, Depends, Query
 from typing import Optional
 from backend.app.core.database import get_db
 from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
+from backend.app.core.sql import ZONAL_ONLY_NOTE, zonal_trip_scope
+from backend.app.services.data_migration import all_trip_counts, summary_source
 import math
 
 router = APIRouter(prefix="/vehicles", tags=["Vehicles"])
 
 
-@router.get("")
+@router.get("", description=(
+    "Vehicles with trip, ETA, speed and distance KPIs. All-time by default (stored "
+    "summary); with date_from/date_to (YYYY-MM-DD) the same summary is computed live over "
+    "trips departing in that window. `total_trips` counts trips with ETA data, `all_trips` "
+    "every trip. " + ZONAL_ONLY_NOTE))
 def list_vehicles(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     search: Optional[str] = None,
     sort_by: str = "total_trips",
     sort_order: str = "desc",
+    date_from: str = "",
+    date_to: str = "",
+    _zonal=Depends(zonal_trip_scope),
     scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
@@ -30,23 +39,30 @@ def list_vehicles(
         conditions.append("(asset_id LIKE %s OR asset_type LIKE %s)")
         params = params + [f"%{search}%", f"%{search}%"]
     where = "WHERE " + " AND ".join(conditions)
+    src, src_p = summary_source("vehicle_summary", scope, date_from, date_to)
+    params = src_p + params
 
     with conn.cursor() as cur:
-        cur.execute(f"SELECT COUNT(*) AS cnt FROM vehicle_summary {where}", params)
+        cur.execute(f"SELECT COUNT(*) AS cnt FROM {src} {where}", params)
         total = cur.fetchone()["cnt"]
 
         cur.execute(
             f"""
             SELECT vehicle_id, asset_id, asset_type, total_trips, drivers_used,
                    avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate
-            FROM vehicle_summary
+            FROM {src}
             {where}
-            ORDER BY {sort_by} {sort_order}
+            ORDER BY {sort_by} {sort_order}, vehicle_id  -- unique tie-break keeps paging stable
             LIMIT %s OFFSET %s
             """,
             params + [limit, offset],
         )
         rows = cur.fetchall()
+
+    counts = all_trip_counts(conn, scope, "vehicle_id", [r["vehicle_id"] for r in rows],
+                             date_from, date_to)
+    for r in rows:
+        r["all_trips"] = counts.get(r["vehicle_id"], 0)
 
     return {
         "data": rows,
@@ -70,6 +86,8 @@ def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consigno
         summary = cur.fetchone()
         if not summary:
             return {"error": "Vehicle not found"}
+        # total_trips counts trips with ETA data; all_trips counts every trip
+        summary["all_trips"] = all_trip_counts(conn, scope, "vehicle_id", [vehicle_id]).get(vehicle_id, 0)
 
         # Drivers who drove this vehicle
         cur.execute(
@@ -204,7 +222,7 @@ def get_vehicle_trips(
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             WHERE t.vehicle_id = %s{tfilter}
-            ORDER BY t.trip_start DESC
+            ORDER BY t.trip_start DESC, t.id DESC
             LIMIT %s OFFSET %s
             """,
             [vehicle_id] + tparams + [limit, offset],

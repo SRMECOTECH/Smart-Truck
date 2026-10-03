@@ -213,7 +213,9 @@ def _build_phases(trip, metrics, pings):
         if duration is not None and duration < 0:
             anomaly = "closed before this window ended (provider closed trip at arrival)"
             duration = 0.0
-        sub = _slice(pings, start, end) if (start or end) else []
+        # a phase with an unknown bound has no window; open-ended slicing would
+        # attribute the whole trail to it
+        sub = _slice(pings, start, end) if (start is not None and end is not None) else []
         phases.append({
             "key": key, "label": label, "description": desc,
             "from_ts": _fmt(start), "to_ts": _fmt(end),
@@ -576,6 +578,7 @@ def build_trip_analysis(conn, trip_no: int) -> dict | None:
     speed = _build_speed_section(pings)
     driving = _build_driving_section(pings)
     phases = _build_phases(trip, metrics, pings)
+    transit_gps = next((p["gps"] for p in phases if p["key"] == "transit"), overall)
 
     dm = metrics.get("d_distance_travelled_km")
     delivery_delta = metrics.get("i_delivery_delta_min")
@@ -593,9 +596,18 @@ def build_trip_analysis(conn, trip_no: int) -> dict | None:
         "kpis": {
             **overall,
             "distance_declared_km": float(dm) if dm is not None else None,
-            "gps_vs_declared_km": round(overall["distance_km"] - float(dm), 1) if dm is not None else None,
-            "transit_time_min": metrics.get("i_transit_time_min"),
-            "detention_min": metrics.get("i_detention_min"),
+            # declared km is line-haul: compare the transit-phase trail, not the
+            # whole trail (which includes loading/shunting at the plant)
+            "gps_vs_declared_km": (round(transit_gps["distance_km"] - float(dm), 1)
+                                   if dm is not None and transit_gps["has_gps"] else None),
+            # the feed sends "00:00" for a trip that never arrived / was never
+            # released; that is unknown, not zero (same rule as the list KPIs)
+            "transit_time_min": (None if trip.get("dt_trip_ata") is None
+                                 and metrics.get("i_transit_time_min") == 0
+                                 else metrics.get("i_transit_time_min")),
+            "detention_min": (None if metrics.get("dt_ata_out") is None
+                              and metrics.get("i_detention_min") == 0
+                              else metrics.get("i_detention_min")),
             "speed_violations_declared": metrics.get("i_speed_violation"),
             "driving_score": driving.get("score"),
             "total_stops": stops["kpis"]["total_stops"],

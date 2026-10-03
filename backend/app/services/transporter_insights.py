@@ -63,6 +63,41 @@ def _dt_str(v):
 # Scorecard (all carriers)
 # ----------------------------------------------------------------------
 
+def composite_score(g: pd.DataFrame, weights, min_trips: int) -> pd.DataFrame:
+    """Add score / grade / qualified / rank to a one-row-per-carrier frame.
+
+    `weights` is [(column, lower_is_better, weight)]. Shared by the network
+    scorecard and the per-lane ranking (route_insights), which ranks on
+    different columns but must score the same way.
+    """
+    qual = g["trips"] >= min_trips
+    g["score"] = np.nan
+    if qual.sum():
+        q = g.loc[qual]
+        num = pd.Series(0.0, index=q.index)
+        den = pd.Series(0.0, index=q.index)
+        measured = pd.Series(False, index=q.index)
+        for col, lower_better, w in weights:
+            vals = q[col]
+            if vals.notna().sum() < 2:
+                continue  # nothing to rank against — leave the axis out
+            pct = vals.rank(pct=True, ascending=not lower_better)
+            pct = pct.fillna(0.5)  # a carrier missing the metric sits mid-pack
+            num += pct * w
+            den += w
+            measured |= vals.notna()
+        # a carrier with no measured axis at all would score exactly 50 from
+        # the mid-pack fill alone — that is not a score, leave it unscored
+        score = (100 * num / den.replace(0, np.nan)).round(1).where(measured)
+        g.loc[qual, "score"] = score
+    g["grade"] = g["score"].map(_grade)
+    g["qualified"] = qual
+
+    g = g.sort_values(["score", "trips"], ascending=[False, False])
+    g["rank"] = np.where(g["score"].notna(), g["score"].rank(ascending=False, method="min"), np.nan)
+    return g
+
+
 def _scorecard(df: pd.DataFrame, min_trips: int = DEFAULT_MIN_TRIPS) -> pd.DataFrame:
     """One row per transporter with KPIs, composite score, grade and rank."""
     sub = df.dropna(subset=["transporter"])
@@ -75,11 +110,12 @@ def _scorecard(df: pd.DataFrame, min_trips: int = DEFAULT_MIN_TRIPS) -> pd.DataF
         avg_transit_hours=("transit_hours", "mean"),
         median_transit_hours=("transit_hours", "median"),
         avg_planned_transit_hours=("planned_transit_hours", "mean"),
+        _sched_var=("sched_var_hours", "mean"),
         avg_detention_hours=("detention_hours", "mean"),
         avg_plant_vivo_hours=("plant_vivo_hours", "mean"),
         avg_dispatch_lead_hours=("dispatch_lead_hours", "mean"),
         avg_distance_km=("distance_km", "mean"),
-        total_km=("distance_km", "sum"),
+        total_km=("distance_km", lambda s: s.sum(min_count=1)),  # no distance -> null, not 0 km
         avg_speed_kmph=("avg_speed_kmph", "mean"),
         speed_violations=("speed_violations", "sum"),
         avg_gps_uptime=("gps_uptime", "mean"),
@@ -97,13 +133,21 @@ def _scorecard(df: pd.DataFrame, min_trips: int = DEFAULT_MIN_TRIPS) -> pd.DataF
     g["avg_delay_when_late_hours"] = g["name"].map(late)
 
     # market-fleet reliance: share of this carrier's trips run on market trucks
-    market = sub.assign(_m=(sub["own_market"] == "Market").astype(float)) \
+    # (among trips that record own/market; LOCAL trips don't, and are not "own")
+    market = sub.assign(_m=(sub["own_market"] == "Market").astype(float)
+                        .where(sub["own_market"].notna())) \
                 .groupby("transporter")["_m"].mean() * 100
     g["market_pct"] = g["name"].map(market)
 
-    g["violations_per_trip"] = (g["speed_violations"] / g["trips"]).round(1)
+    # per trip that reports violation telemetry, not per trip overall
+    viol_trips = sub.groupby("transporter")["has_violation_data"].sum()
+    g["violations_per_trip"] = (g["speed_violations"]
+                                / g["name"].map(viol_trips).replace(0, np.nan)).round(1)
     g["share_pct"] = (100 * g["trips"] / len(sub)).round(1)
-    g["schedule_variance_hours"] = (g["avg_transit_hours"] - g["avg_planned_transit_hours"]).round(1)
+    # mean of each trip's own (transit - plan): subtracting two averages taken
+    # over different trips (plan exists where transit doesn't) is not a variance
+    g["schedule_variance_hours"] = g["_sched_var"].round(1)
+    g = g.drop(columns="_sched_var")
     g["trips_per_vehicle"] = (g["trips"] / g["vehicles"].replace(0, np.nan)).round(1)
     g["market_pct"] = g["market_pct"].round(1)
     for c in ("avg_transit_hours", "median_transit_hours", "avg_planned_transit_hours",
@@ -113,28 +157,7 @@ def _scorecard(df: pd.DataFrame, min_trips: int = DEFAULT_MIN_TRIPS) -> pd.DataF
         g[c] = g[c].round(1)
     g["total_km"] = g["total_km"].round(0)
 
-    # ---- composite score over the qualifying carriers only -------------
-    qual = g["trips"] >= min_trips
-    g["score"] = np.nan
-    if qual.sum():
-        q = g.loc[qual]
-        num = pd.Series(0.0, index=q.index)
-        den = pd.Series(0.0, index=q.index)
-        for col, lower_better, w in SCORE_WEIGHTS:
-            vals = q[col]
-            if vals.notna().sum() < 2:
-                continue  # nothing to rank against — leave the axis out
-            pct = vals.rank(pct=True, ascending=not lower_better)
-            pct = pct.fillna(0.5)  # a carrier missing the metric sits mid-pack
-            num += pct * w
-            den += w
-        score = (100 * num / den.replace(0, np.nan)).round(1)
-        g.loc[qual, "score"] = score
-    g["grade"] = g["score"].map(_grade)
-    g["qualified"] = qual
-
-    g = g.sort_values(["score", "trips"], ascending=[False, False])
-    g["rank"] = np.where(g["score"].notna(), g["score"].rank(ascending=False, method="min"), np.nan)
+    g = composite_score(g, SCORE_WEIGHTS, min_trips)
 
     for c in ("first_trip", "last_trip"):
         g[c] = g[c].map(_dt_str)
@@ -169,7 +192,8 @@ def _fleet_benchmark(score_df: pd.DataFrame, df: pd.DataFrame) -> dict:
 
 
 def list_transporters(conn, f: dict, search: str = "",
-                      min_trips: int = DEFAULT_MIN_TRIPS) -> dict:
+                      min_trips: int = DEFAULT_MIN_TRIPS,
+                      sort_by: str | None = None, sort_order: str = "desc") -> dict:
     """Scored league table of every carrier in the filtered window."""
     df = apply_filters(load_df(conn), f)
     score_df = _scorecard(df, min_trips)
@@ -179,6 +203,11 @@ def list_transporters(conn, f: dict, search: str = "",
     fleet = _fleet_benchmark(score_df, df)
     if search:
         score_df = score_df[score_df["name"].str.contains(search, case=False, na=False)]
+    # optional; any returned column, unknowns last, name breaks ties.
+    # Without sort_by the order is unchanged (by trips).
+    if sort_by and sort_by in score_df.columns and sort_by != "qualified":
+        score_df = score_df.sort_values([sort_by, "name"], ascending=[sort_order == "asc", True],
+                                        na_position="last", kind="stable")
     rows = clean_records(score_df.drop(columns=["qualified"]))
     return {"data": rows, "total": len(rows), "fleet": fleet, "min_trips": min_trips}
 
@@ -245,12 +274,12 @@ def _movers(df: pd.DataFrame, prev_df: pd.DataFrame, min_trips: int) -> list[dic
     return clean_records(joined.sort_values("otd_delta", ascending=False))
 
 
-def _lane_dependency(df: pd.DataFrame, limit: int = 15) -> list[dict]:
+def _lane_dependency(df: pd.DataFrame, limit: int = 15) -> tuple[list[dict], int, int]:
     """Lanes ranked by single-carrier exposure — where one carrier walking away
-    would strand the freight."""
+    would strand the freight. Returns (top `limit` rows, all lanes, single-carrier lanes)."""
     sub = df.dropna(subset=["destination", "transporter"]).copy()
     if sub.empty:
-        return []
+        return [], 0, 0
     sub["lane"] = sub["origin"].fillna("?") + " → " + sub["destination"].fillna("?")
     g = sub.groupby("lane").agg(
         trips=("trip_id", "count"),
@@ -267,12 +296,13 @@ def _lane_dependency(df: pd.DataFrame, limit: int = 15) -> list[dict]:
     g = g.drop(columns=["n"])
     # single-carrier lanes first, then by volume — that is the risk ordering
     g = g.sort_values(["carriers", "trips"], ascending=[True, False])
-    return clean_records(g.head(limit))
+    return clean_records(g.head(limit)), len(g), int((g["carriers"] == 1).sum())
 
 
 def overview_analytics(conn, f: dict, top: int = 8,
                        granularity: str = "M",
-                       min_trips: int = DEFAULT_MIN_TRIPS) -> dict:
+                       min_trips: int = DEFAULT_MIN_TRIPS,
+                       lane_limit: int = 15) -> dict:
     """Everything the transporter overview compares *across* carriers."""
     df = apply_filters(load_df(conn), f)
     key = PERIOD_KEYS.get(granularity, "dept_month")
@@ -280,7 +310,8 @@ def overview_analytics(conn, f: dict, top: int = 8,
              "trend_otd": [], "trend_transit": [], "heatmap_otd": {"rows": [], "cols": [], "values": []},
              "boxplot_transit": [], "boxplot_detention": [], "mix_own_market": {"categories": [], "rows": []},
              "mix_category": {"categories": [], "rows": []}, "mix_delivery": {"categories": [], "rows": []},
-             "movers": [], "lane_dependency": []}
+             "movers": [], "lane_dependency": [],
+             "lane_dependency_total": 0, "single_carrier_lanes": 0}
     if df.empty:
         return empty
 
@@ -306,6 +337,7 @@ def overview_analytics(conn, f: dict, top: int = 8,
         full = apply_filters(load_df(conn), {**f, "date_from": None, "date_to": None})
         prev_df = full[(full["dept_dt"] >= start - span) & (full["dept_dt"] < start)]
 
+    lanes, lanes_total, single_lanes = _lane_dependency(df, lane_limit)
     return {
         "granularity": granularity,
         "top_names": names,
@@ -319,7 +351,11 @@ def overview_analytics(conn, f: dict, top: int = 8,
         "mix_category": _stack(df, "vehicle_category", names),
         "mix_delivery": _stack(df, "delivery_status", names),
         "movers": _movers(df, prev_df, min_trips),
-        "lane_dependency": _lane_dependency(df),
+        # lane_dependency is capped at lane_limit rows; the two counts say how
+        # many lanes (and single-carrier lanes) exist in all
+        "lane_dependency": lanes,
+        "lane_dependency_total": lanes_total,
+        "single_carrier_lanes": single_lanes,
     }
 
 
@@ -329,7 +365,9 @@ def overview_analytics(conn, f: dict, top: int = 8,
 
 def _mix(sub: pd.DataFrame, col: str) -> list[dict]:
     """Trip split across a categorical dimension, with OTD per slice."""
-    s = sub.dropna(subset=[col])
+    # keep trips without a value as 'Unknown' (as the partner pages do), so the
+    # split covers all of the carrier's trips rather than only the known ones
+    s = sub.assign(**{col: sub[col].fillna("Unknown")})
     if s.empty:
         return []
     g = s.groupby(col).agg(
@@ -348,7 +386,7 @@ def _monthly(sub: pd.DataFrame) -> list[dict]:
         otd_pct=("is_on_time", _otd),
         avg_transit_hours=("transit_hours", "mean"),
         avg_detention_hours=("detention_hours", "mean"),
-        total_km=("distance_km", "sum"),
+        total_km=("distance_km", lambda s: s.sum(min_count=1)),  # no distance -> null, not 0 km
         speed_violations=("speed_violations", "sum"),
     ).reset_index().rename(columns={"dept_month": "month"}).sort_values("month")
     return clean_records(g)
@@ -363,10 +401,14 @@ def _lanes(sub: pd.DataFrame, limit: int = 12) -> list[dict]:
         otd_pct=("is_on_time", _otd),
         avg_transit_hours=("transit_hours", "mean"),
         avg_planned_transit_hours=("planned_transit_hours", "mean"),
+        _sched_var=("sched_var_hours", "mean"),
         avg_distance_km=("distance_km", "mean"),
         avg_detention_hours=("detention_hours", "mean"),
     ).reset_index()
-    g["schedule_variance_hours"] = (g["avg_transit_hours"] - g["avg_planned_transit_hours"]).round(1)
+    # mean of each trip's own (transit - plan): subtracting two averages taken
+    # over different trips (plan exists where transit doesn't) is not a variance
+    g["schedule_variance_hours"] = g["_sched_var"].round(1)
+    g = g.drop(columns="_sched_var")
     g["lane"] = g["origin"].fillna("?") + " → " + g["destination"].fillna("?")
     for c in ("avg_transit_hours", "avg_planned_transit_hours",
               "avg_distance_km", "avg_detention_hours"):
@@ -381,13 +423,16 @@ def _vehicles(sub: pd.DataFrame, limit: int = 12) -> list[dict]:
     g = s.groupby("vehicle_no").agg(
         trips=("trip_id", "count"),
         otd_pct=("is_on_time", _otd),
-        total_km=("distance_km", "sum"),
+        total_km=("distance_km", lambda s: s.sum(min_count=1)),  # no distance -> null, not 0 km
         avg_speed_kmph=("avg_speed_kmph", "mean"),
         speed_violations=("speed_violations", "sum"),
+        _viol_n=("has_violation_data", "sum"),
         avg_gps_uptime=("gps_uptime", "mean"),
         vehicle_type=("vehicle_type", "first"),
     ).reset_index()
-    g["violations_per_trip"] = (g["speed_violations"] / g["trips"]).round(1)
+    # per trip that reports violation telemetry (LOCAL trips carry none)
+    g["violations_per_trip"] = (g["speed_violations"] / g["_viol_n"].replace(0, np.nan)).round(1)
+    g = g.drop(columns="_viol_n")
     for c in ("total_km", "avg_speed_kmph", "avg_gps_uptime"):
         g[c] = g[c].round(1)
     return clean_records(g.sort_values("trips", ascending=False).head(limit))
@@ -403,9 +448,12 @@ def _drivers(sub: pd.DataFrame, limit: int = 12) -> list[dict]:
         otd_pct=("is_on_time", _otd),
         avg_speed_kmph=("avg_speed_kmph", "mean"),
         speed_violations=("speed_violations", "sum"),
-        total_km=("distance_km", "sum"),
+        _viol_n=("has_violation_data", "sum"),
+        total_km=("distance_km", lambda s: s.sum(min_count=1)),  # no distance -> null, not 0 km
     ).reset_index().rename(columns={"driver_name": "name"})
-    g["violations_per_trip"] = (g["speed_violations"] / g["trips"]).round(1)
+    # per trip that reports violation telemetry (LOCAL trips carry none)
+    g["violations_per_trip"] = (g["speed_violations"] / g["_viol_n"].replace(0, np.nan)).round(1)
+    g = g.drop(columns="_viol_n")
     return clean_records(g.sort_values("trips", ascending=False).head(limit))
 
 
@@ -486,7 +534,8 @@ def _insights(row: dict, fleet: dict, spread: dict) -> list[dict]:
         arrow = "below" if gap < 0 else "above"
         out.append({
             "tone": "good" if better else "bad",
-            "text": f"{label} {round(val, 1)}{unit} — {abs(round(gap, 1))}{unit} {arrow} the fleet median "
+            # a gap between two percentages is percentage points, not percent
+            "text": f"{label} {round(val, 1)}{unit} — {abs(round(gap, 1))}{' pp' if unit == '%' else unit} {arrow} the fleet median "
                     f"({ref}{unit}), {'better' if better else 'worse'} than the typical carrier.",
         })
 
@@ -536,9 +585,11 @@ def transporter_detail(conn, name: str, f: dict,
     if df.empty:
         raise HTTPException(404, "No trips in the selected window")
 
-    sub = df[df["transporter"] == name]
+    # load_df folds case variants onto one spelling; accept any of them here
+    sub = df[df["transporter"].str.strip().str.upper() == name.strip().upper()]
     if sub.empty:
         raise HTTPException(404, f"Transporter '{name}' has no trips in the selected window")
+    name = sub["transporter"].iloc[0]
 
     score_df = _scorecard(df, min_trips)
     fleet = _fleet_benchmark(score_df, df)
@@ -633,6 +684,9 @@ def _shared_lanes(df: pd.DataFrame, names: list[str], limit: int = 20) -> list[d
     ).reset_index()
 
     out = []
+    # the lane's own average trip distance — a mean of per-carrier means would
+    # let a 1-trip carrier weigh as much as a 150-trip one
+    lane_km = sub.groupby("lane")["distance_km"].mean()
     for lane, part in g.groupby("lane"):
         if part["transporter"].nunique() < 2:
             continue  # nothing to compare against on this lane
@@ -641,7 +695,7 @@ def _shared_lanes(df: pd.DataFrame, names: list[str], limit: int = 20) -> list[d
             "lane": str(lane),
             "carriers": int(part["transporter"].nunique()),
             "trips": int(part["trips"].sum()),
-            "avg_distance_km": _rnd(part["avg_distance_km"].mean(), 1),
+            "avg_distance_km": _rnd(lane_km.get(lane), 1),
             "cells": [
                 None if n not in by else {
                     "trips": int(by[n]["trips"]),
@@ -674,6 +728,12 @@ def compare_transporters(conn, names: list[str], f: dict,
     df = apply_filters(load_df(conn), f)
     if df.empty:
         raise HTTPException(404, "No trips in the selected window")
+
+    # load_df folds case variants onto one spelling; map picks onto it
+    canon = dict(zip(df["transporter"].str.strip().str.upper(), df["transporter"]))
+    names = list(dict.fromkeys(canon.get(n.upper(), n) for n in names))
+    if len(names) < 2:
+        raise HTTPException(400, "Pick at least 2 transporters to compare")
 
     # Carriers with no trips in the window are reported back rather than
     # silently dropped — an empty column is a finding, not a glitch.

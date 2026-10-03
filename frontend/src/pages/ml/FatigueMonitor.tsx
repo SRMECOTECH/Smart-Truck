@@ -39,7 +39,7 @@ export default function FatigueMonitor() {
       .finally(() => setLoading(false));
   }, []);
 
-  const drivers = data?.at_risk_drivers || data?.drivers || [];
+  const drivers = data?.at_risk_drivers || data?.drivers || [...(data?.critical_drivers || []), ...(data?.high_risk_drivers || [])];
   const summary = data?.summary || {};
   const filtered = filter === 'all' ? drivers : drivers.filter((d: any) => d.risk_level === filter);
 
@@ -47,7 +47,7 @@ export default function FatigueMonitor() {
     <PageContainer title="">
       <ModelPageHeader
         title="Fatigue Monitor"
-        subtitle="Real-time driver fatigue risk assessment. Monitors driving hours, rest periods, consecutive days, and night trips to protect driver safety and prevent accidents."
+        subtitle="Driver fatigue risk assessment, computed at the last training run. Monitors driving hours, rest periods, consecutive days, and night trips to protect driver safety and prevent accidents."
         icon={Brain} iconColor="text-red-400"
         gradientFrom="from-red-600/20" gradientTo="to-rose-600/20" accentBorder="border-red-500/30"
       />
@@ -67,10 +67,10 @@ export default function FatigueMonitor() {
             </InfoCard>
             <InfoCard title="Safety Thresholds" icon={HelpCircle} iconColor="text-amber-400">
               <div className="space-y-2 mt-2">
-                <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">&gt;11 hours/24h</strong> — Critical fatigue risk</span></div>
-                <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">&gt;8 consecutive days</strong> — Mandatory rest needed</span></div>
-                <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">&gt;60 hours/week</strong> — Weekly limit exceeded</span></div>
-                <div className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">&gt;50% night trips</strong> — Elevated fatigue factor</span></div>
+                <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">&gt;10 hours driving in 24h</strong> — +3 (&gt;7h: +2)</span></div>
+                <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">7+ consecutive active days</strong> — +2 (5+: +1)</span></div>
+                <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">4+ trips in 24h</strong> — +2</span></div>
+                <div className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">3+ night trips in 7 days</strong> — +1. Score 7+ critical, 5+ high, 3+ medium; windows end at the driver's last trip</span></div>
               </div>
             </InfoCard>
           </div>
@@ -131,9 +131,9 @@ export default function FatigueMonitor() {
                       </div>
                       <div className="grid grid-cols-4 gap-3 text-xs">
                         <div className="flex items-center gap-1.5"><Timer className="w-3 h-3 text-gray-600" /><span className="text-gray-500">24h:</span><span className="text-gray-300 font-medium">{d.hours_driving_24h?.toFixed(1) ?? d.hours_driving_last_24h?.toFixed(1) ?? '-'}h</span></div>
-                        <div className="flex items-center gap-1.5"><CalendarDays className="w-3 h-3 text-gray-600" /><span className="text-gray-500">7d:</span><span className="text-gray-300 font-medium">{d.hours_driving_7d?.toFixed(1) ?? '-'}h</span></div>
+                        <div className="flex items-center gap-1.5"><CalendarDays className="w-3 h-3 text-gray-600" /><span className="text-gray-500">Trips 24h:</span><span className="text-gray-300 font-medium">{d.trips_24h ?? '-'}</span></div>
                         <div className="flex items-center gap-1.5"><Activity className="w-3 h-3 text-gray-600" /><span className="text-gray-500">Streak:</span><span className="text-gray-300 font-medium">{d.consecutive_days ?? d.consecutive_days_active ?? '-'}d</span></div>
-                        <div className="flex items-center gap-1.5"><Moon className="w-3 h-3 text-gray-600" /><span className="text-gray-500">Night:</span><span className="text-gray-300 font-medium">{d.night_trips_ratio != null ? `${(d.night_trips_ratio * 100).toFixed(0)}%` : '-'}</span></div>
+                        <div className="flex items-center gap-1.5"><Moon className="w-3 h-3 text-gray-600" /><span className="text-gray-500">Night:</span><span className="text-gray-300 font-medium">{d.night_trips_7d ?? '-'}</span></div>
                       </div>
                       {d.contributing_factors && d.contributing_factors.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1">

@@ -35,7 +35,7 @@ export default function AnomalyScanner() {
     setLoading(true); setResult(null); setError('');
     try {
       const res = await scanAnomalies(days);
-      setResult(res.data);
+      if (res.data?.error) setError(res.data.error); else setResult(res.data);
     } catch (err: any) {
       setError(err?.response?.data?.detail || err.message || 'Scan failed');
     }
@@ -147,11 +147,10 @@ export default function AnomalyScanner() {
                           <Badge label={`Score: ${(a.anomaly_score * 100).toFixed(0)}%`}
                             variant={a.anomaly_score >= 0.9 ? 'danger' : a.anomaly_score >= 0.7 ? 'warning' : 'info'} />
                         </div>
-                        <p className="text-xs text-gray-400">{a.origin} → {a.destination}</p>
-                        <p className="text-xs text-amber-400/80 mt-1">{a.anomaly_reason}</p>
+                        <p className="text-xs text-gray-400">{a.route}</p>
                         <div className="flex gap-4 mt-1 text-[11px] text-gray-500">
-                          <span className="flex items-center gap-1"><Clock className="w-3 h-3" />{formatDuration(a.trip_duration_minutes)}</span>
-                          <span className="flex items-center gap-1"><Gauge className="w-3 h-3" />Route avg: {formatDuration(a.route_avg_duration)}</span>
+                          <span className="flex items-center gap-1"><Clock className="w-3 h-3" />{formatDuration(a.duration_min)}</span>
+                          <span className="flex items-center gap-1"><Gauge className="w-3 h-3" />Route avg: {formatDuration(a.route_avg_min)}</span>
                         </div>
                       </div>
                     ))}

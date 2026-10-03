@@ -139,7 +139,7 @@ def route_stats_preview(origin: str, destination: str,
                    JOIN drivers d ON d.id = t.driver_id
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
-                   WHERE o.name = %s AND dest.name = %s AND t.trip_status = 'C'{tfilter}
+                   WHERE o.name = %s AND dest.name = %s AND t.trip_status IN ('C', 'Close'){tfilter}
                    ORDER BY t.trip_start DESC LIMIT 5""",
                 [origin, destination] + tparams,
             )
@@ -151,7 +151,7 @@ def route_stats_preview(origin: str, destination: str,
                    FROM trips t
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
-                   WHERE o.name = %s AND dest.name = %s AND t.trip_status = 'C'{tfilter}""",
+                   WHERE o.name = %s AND dest.name = %s AND t.trip_status IN ('C', 'Close'){tfilter}""",
                 [origin, destination] + tparams,
             )
             row = cur.fetchone()
@@ -164,7 +164,7 @@ def route_stats_preview(origin: str, destination: str,
                    FROM trips t
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
-                   WHERE o.name = %s AND dest.name = %s AND t.trip_status = 'C'
+                   WHERE o.name = %s AND dest.name = %s AND t.trip_status IN ('C', 'Close')
                      AND trip_duration_minutes > 0{tfilter}""",
                 [origin, destination] + tparams,
             )

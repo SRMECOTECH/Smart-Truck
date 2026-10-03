@@ -28,11 +28,12 @@ export default function ClientForecast() {
   const [search, setSearch] = useState('');
   const [selectedClient, setSelectedClient] = useState<any>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     getClients()
       .then(res => setClients(res.data?.clients || []))
-      .catch(() => {})
+      .catch(err => setError(err?.response?.data?.detail || 'Failed to load clients'))
       .finally(() => setLoading(false));
   }, []);
 
@@ -118,7 +119,7 @@ export default function ClientForecast() {
                     </button>
                   );
                 })}
-                {filtered.length === 0 && <div className="p-8 text-center text-gray-500 text-sm">No clients found</div>}
+                {filtered.length === 0 && <div className="p-8 text-center text-gray-500 text-sm">{error || 'No clients found'}</div>}
               </div>
             )}
           </div>

@@ -21,7 +21,6 @@ const FEATURES = [
   { name: 'Driver Track Record', description: 'Driver ETA success rate and consistency', importance: 'high' as const },
   { name: 'Time Patterns', description: 'Time-of-day and day-of-week success rates', importance: 'medium' as const },
   { name: 'Vehicle Performance', description: 'Vehicle speed and reliability metrics', importance: 'medium' as const },
-  { name: 'Predicted Duration', description: 'ETA model prediction as input feature', importance: 'high' as const },
   { name: 'Historical Delay', description: 'Average delay on this route', importance: 'medium' as const },
 ];
 
@@ -70,13 +69,12 @@ export default function SLAPredictor() {
         <div className="lg:col-span-2 space-y-5">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 animate-fade-in-up stagger-1">
             <InfoCard title="How It Works" icon={BookOpen} iconColor="text-emerald-400" defaultOpen={true}>
-              <p className="mt-2">The SLA Predictor combines ETA prediction with historical reliability data to assess delivery risk:</p>
+              <p className="mt-2">The SLA Predictor uses historical route, driver and vehicle reliability data to assess delivery risk:</p>
               <ul className="list-disc list-inside space-y-1 mt-2">
                 <li><strong className="text-gray-300">On-Time Probability</strong> — Likelihood of meeting the ETA deadline (0-100%)</li>
                 <li><strong className="text-gray-300">Risk Level</strong> — Low / Medium / High / Critical classification</li>
                 <li><strong className="text-gray-300">Contributing Factors</strong> — Which factors increase or decrease risk</li>
               </ul>
-              <p className="mt-3 text-[13px] text-gray-500">Uses the ETA model internally, plus additional SLA-specific features.</p>
             </InfoCard>
             <InfoCard title="When to Use" icon={HelpCircle} iconColor="text-amber-400">
               <ul className="space-y-2 mt-2">
@@ -135,7 +133,7 @@ export default function SLAPredictor() {
                 {/* Probability Gauge */}
                 <div className="md:col-span-2 bg-gray-900/60 rounded-lg p-5 border border-gray-800 text-center">
                   <p className="text-xs text-gray-500 uppercase tracking-wider mb-2">On-Time Probability</p>
-                  <p className={`text-5xl font-bold animate-count-up ${prob >= 70 ? 'text-emerald-400' : prob >= 40 ? 'text-amber-400' : 'text-red-400'}`}>
+                  <p className={`text-5xl font-bold animate-count-up ${prob >= 0.7 ? 'text-emerald-400' : prob >= 0.4 ? 'text-amber-400' : 'text-red-400'}`}>
                     {prob != null ? `${(prob * 100).toFixed(1)}%` : '-'}
                   </p>
                   <div className="w-full bg-gray-800 rounded-full h-3 mt-3 overflow-hidden">
@@ -145,23 +143,20 @@ export default function SLAPredictor() {
                 </div>
                 {/* Risk Level */}
                 <div className={`${risk.bg} rounded-lg p-5 border ${risk.border} flex flex-col items-center justify-center`}>
-                  {result.prediction === 'yes' ? <CheckCircle2 className={`w-10 h-10 ${risk.text} mb-2`} /> : <XCircle className={`w-10 h-10 ${risk.text} mb-2`} />}
+                  {result.prediction === 'on_time' ? <CheckCircle2 className={`w-10 h-10 ${risk.text} mb-2`} /> : <XCircle className={`w-10 h-10 ${risk.text} mb-2`} />}
                   <p className={`text-lg font-bold ${risk.text}`}>{risk.label}</p>
-                  <p className="text-xs text-gray-500 mt-1">{result.prediction === 'yes' ? 'Likely on time' : 'May be delayed'}</p>
+                  <p className="text-xs text-gray-500 mt-1">{result.prediction === 'on_time' ? 'Likely on time' : 'May be delayed'}</p>
                 </div>
               </div>
               {/* Contributing Factors */}
-              {result.contributing_factors && Object.keys(result.contributing_factors).length > 0 && (
+              {result.contributing_factors?.length > 0 && (
                 <div className="bg-gray-900/60 rounded-lg p-4 border border-gray-800">
                   <p className="text-xs text-gray-500 uppercase tracking-wider mb-3">Contributing Factors</p>
                   <div className="space-y-2">
-                    {Object.entries(result.contributing_factors).map(([k, v]) => (
-                      <div key={k} className="flex items-start gap-2 text-sm">
+                    {result.contributing_factors.map((f: string, i: number) => (
+                      <div key={i} className="flex items-start gap-2 text-sm">
                         <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                        <div>
-                          <span className="text-gray-400 capitalize">{k.replace(/_/g, ' ')}: </span>
-                          <span className="text-gray-300">{String(v)}</span>
-                        </div>
+                        <span className="text-gray-300">{f}</span>
                       </div>
                     ))}
                   </div>

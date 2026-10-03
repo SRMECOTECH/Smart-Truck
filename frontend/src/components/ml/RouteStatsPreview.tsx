@@ -98,8 +98,8 @@ export default function RouteStatsPreview({ origin, destination }: Props) {
                       <span className="text-gray-400 w-28 truncate">{t.driver_name}</span>
                       <span className="text-gray-500">{formatDuration(t.trip_duration_minutes)}</span>
                       <span className="text-gray-500">{formatSpeed(t.avg_speed_kmph)}</span>
-                      <span className={`text-xs font-medium ${t.eta_met ? 'text-emerald-400' : 'text-red-400'}`}>
-                        {t.eta_met ? 'On Time' : 'Late'}
+                      <span className={`text-xs font-medium ${t.eta_met == null ? 'text-gray-500' : t.eta_met ? 'text-emerald-400' : 'text-red-400'}`}>
+                        {t.eta_met == null ? 'Unknown' : t.eta_met ? 'On Time' : 'Late'}
                       </span>
                     </div>
                   ))}

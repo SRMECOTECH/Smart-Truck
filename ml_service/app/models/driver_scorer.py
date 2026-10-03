@@ -36,7 +36,7 @@ def fetch_driver_data(conn) -> pd.DataFrame:
                 ds.avg_distance_km,
                 ds.avg_eta_delay_min
             FROM driver_summary ds
-            WHERE ds.total_trips >= 3
+            WHERE ds.total_trips >= 3 AND ds.cnr_id = 0
         """)
         rows = cur.fetchall()
     return pd.DataFrame(rows) if rows else pd.DataFrame()

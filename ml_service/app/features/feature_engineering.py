@@ -43,7 +43,7 @@ def get_route_features(conn, origin_name: str, dest_name: str) -> Dict:
             """
             SELECT avg_duration_min, avg_distance_km, avg_speed_kmph, trip_count, eta_success_rate
             FROM route_summary
-            WHERE origin = %s AND destination = %s
+            WHERE origin = %s AND destination = %s AND cnr_id = 0
             """,
             (origin_name, dest_name),
         )
@@ -70,7 +70,7 @@ def get_driver_features(conn, driver_id: int) -> Dict:
             SELECT avg_duration_min, avg_speed_kmph, eta_success_rate,
                    total_trips, vehicles_used, total_distance_km
             FROM driver_summary
-            WHERE driver_id = %s
+            WHERE driver_id = %s AND cnr_id = 0
             """,
             (driver_id,),
         )
@@ -96,7 +96,7 @@ def get_vehicle_features(conn, vehicle_id: int) -> Dict:
             """
             SELECT avg_speed_kmph, total_trips, total_distance_km, eta_success_rate
             FROM vehicle_summary
-            WHERE vehicle_id = %s
+            WHERE vehicle_id = %s AND cnr_id = 0
             """,
             (vehicle_id,),
         )

@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, Query
 from backend.app.core.database import get_db
 from backend.app.core.consignor import (ConsignorScope, consignor_scope, base_clause,
                                         summary_clause)
-from backend.app.core.sql import date_frags
+from backend.app.core.sql import ZONAL_ONLY_NOTE, date_frags, zonal_trip_scope
+from backend.app.services.data_migration import all_trip_counts, summary_source
 from backend.app.schemas.driver import DriverSummaryOut
 
 logger = logging.getLogger(__name__)
@@ -14,9 +15,26 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/drivers", tags=["Drivers"])
 
 
-def _compute_scores(rows: list) -> list:
+def _fleet_priors(conn, scope: ConsignorScope, source: tuple[str, list] = ("driver_summary", [])
+                  ) -> tuple[float | None, int | None]:
+    """Fleet-wide (scoped) priors for the driver score. They must come from the
+    whole fleet, not from the rows being scored: computed per page they made a
+    driver's score depend on which page, search or detail view showed it.
+    `source` is the summary the rows came from (stored, or live for a window)."""
+    clause, params = summary_clause(scope)
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT AVG(eta_success_rate) AS eta, MAX(total_trips) AS mx "
+                    f"FROM {source[0]} WHERE {clause}", source[1] + params)
+        r = cur.fetchone() or {}
+    return (float(r["eta"]) if r.get("eta") is not None else None,
+            int(r["mx"]) if r.get("mx") else None)
+
+
+def _compute_scores(rows: list, priors: tuple | None = None) -> list:
     """Compute composite driver score for every row using Bayesian-smoothed ETA
-    + experience + speed safety.  Same formula as ml_service driver_scorer."""
+    + experience + speed safety.  Same formula as ml_service driver_scorer.
+    `priors` = (fleet ETA avg, fleet max trips) from `_fleet_priors`; without it
+    they fall back to the rows passed in."""
     if not rows:
         return rows
 
@@ -29,6 +47,9 @@ def _compute_scores(rows: list) -> list:
 
     global_eta_avg = sum(known_eta) / len(known_eta) if known_eta else 55.0
     max_trips = max(all_trips) if all_trips else 1
+    if priors:
+        global_eta_avg = priors[0] if priors[0] is not None else global_eta_avg
+        max_trips = priors[1] or max_trips
     confidence_trips = 15.0  # Bayesian smoothing constant
 
     for r in rows:
@@ -64,13 +85,20 @@ def _compute_scores(rows: list) -> list:
     return rows
 
 
-@router.get("")
+@router.get("", description=(
+    "Drivers with trip, ETA and speed KPIs and a composite score. All-time by default "
+    "(stored summary); with date_from/date_to (YYYY-MM-DD) the same summary is computed "
+    "live over trips departing in that window. `total_trips` counts trips with ETA data, "
+    "`all_trips` every trip. " + ZONAL_ONLY_NOTE))
 def list_drivers(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     search: Optional[str] = None,
     sort_by: str = "total_trips",
     sort_order: str = "desc",
+    date_from: str = "",
+    date_to: str = "",
+    _zonal=Depends(zonal_trip_scope),
     scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
@@ -90,9 +118,11 @@ def list_drivers(
         conditions.append("(driver_name LIKE %s OR driver_mobile LIKE %s)")
         params = params + [f"%{search}%", f"%{search}%"]
     where = "WHERE " + " AND ".join(conditions)
+    src, src_p = summary_source("driver_summary", scope, date_from, date_to)
+    params = src_p + params
 
     with conn.cursor() as cur:
-        cur.execute(f"SELECT COUNT(*) AS cnt FROM driver_summary {where}", params)
+        cur.execute(f"SELECT COUNT(*) AS cnt FROM {src} {where}", params)
         total = cur.fetchone()["cnt"]
 
         cur.execute(
@@ -101,9 +131,9 @@ def list_drivers(
                    eta_met_count, eta_known_count, eta_success_rate, avg_duration_min,
                    max_duration_min, min_duration_min, avg_speed_kmph,
                    vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min
-            FROM driver_summary
+            FROM {src}
             {where}
-            ORDER BY {sort_by} {sort_order}
+            ORDER BY {sort_by} {sort_order}, driver_id  -- unique tie-break keeps paging stable
             LIMIT %s OFFSET %s
             """,
             params + [limit, offset],
@@ -111,7 +141,11 @@ def list_drivers(
         rows = cur.fetchall()
 
     # Compute composite score for every driver in the page
-    rows = _compute_scores(rows)
+    rows = _compute_scores(rows, _fleet_priors(conn, scope, (src, src_p)))
+    counts = all_trip_counts(conn, scope, "driver_id", [r["driver_id"] for r in rows],
+                             date_from, date_to)
+    for r in rows:
+        r["all_trips"] = counts.get(r["driver_id"], 0)
 
     return {
         "data": rows,
@@ -139,7 +173,9 @@ def get_driver_detail(driver_id: int, scope: ConsignorScope = Depends(consignor_
 
         # Compute score for this driver
         if summary:
-            _compute_scores([summary])
+            _compute_scores([summary], _fleet_priors(conn, scope))
+            # total_trips counts trips with ETA data; all_trips counts every trip
+            summary["all_trips"] = all_trip_counts(conn, scope, "driver_id", [driver_id]).get(driver_id, 0)
 
         # Recent trips
         cur.execute(
@@ -237,7 +273,7 @@ def get_driver_trips(
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN vehicles v ON t.vehicle_id = v.id
             WHERE t.driver_id = %s{tfilter}
-            ORDER BY t.trip_start DESC
+            ORDER BY t.trip_start DESC, t.id DESC
             LIMIT %s OFFSET %s
             """,
             [driver_id] + tparams + [limit, offset],
@@ -282,11 +318,13 @@ def get_driver_trend(
     where_clause = " AND ".join(where_parts)
 
     if group_by == "day":
-        date_expr = "DATE(trip_start)"
-        date_format = "DATE_FORMAT(trip_start, '%%Y-%%m-%%d')"
+        # group by the selected expression itself (ONLY_FULL_GROUP_BY)
+        date_expr = "DATE_FORMAT(trip_start, '%%Y-%%m-%%d')"
+        date_format = date_expr
     elif group_by == "week":
         date_expr = "YEARWEEK(trip_start, 1)"
-        date_format = "DATE_FORMAT(MIN(trip_start), '%%Y-W%%v')"
+        # %x = ISO year, matching YEARWEEK(...,1) and %v (a 1-3 Jan week is W52/53 of the old year)
+        date_format = "DATE_FORMAT(MIN(trip_start), '%%x-W%%v')"
     else:
         date_expr = "DATE_FORMAT(trip_start, '%%Y-%%m')"
         date_format = "DATE_FORMAT(trip_start, '%%Y-%%m')"

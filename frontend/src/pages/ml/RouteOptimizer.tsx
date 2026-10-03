@@ -30,10 +30,23 @@ export default function RouteOptimizer() {
   const [hubs, setHubs] = useState<any>(null);
 
   useEffect(() => {
-    getHubLocations().then(r => setHubs(r.data)).catch(() => {});
+    // API returns an object keyed by location, or {error} when the model isn't loaded
+    getHubLocations().then(r => {
+      if (!r.data || r.data.error) return;
+      setHubs(Object.entries(r.data).map(([hub_name, h]: [string, any]) => ({
+        hub_name, importance_score: h.hub_score / 100, avg_degree: h.total_trips,
+      })));
+    }).catch(() => {});
   }, []);
 
   const canOptimize = origin && destination;
+
+  const rec = result?.recommended;
+  const segs: any[] = rec?.segments || [];
+  const distanceKm = segs.length ? segs.reduce((a, sg) => a + (sg.avg_distance_km || 0), 0) : null;
+  const timeMin = result?.time_aware_estimate_min ?? rec?.total_duration_min;
+  const efficiency = result?.direct_stats?.eta_success_rate != null ? result.direct_stats.eta_success_rate / 100 : null;
+  const conditions = rec ? (rec.stops ? `${rec.stops} stop(s)` : 'direct') : null;
 
   const handleOptimize = async () => {
     if (!canOptimize) return;
@@ -43,7 +56,7 @@ export default function RouteOptimizer() {
       if (hour) payload.hour = Number(hour);
       if (tripKm) payload.trip_km = Number(tripKm);
       const res = await optimizeRoute(payload);
-      setResult(res.data);
+      if (res.data?.error) setError(res.data.error); else setResult(res.data);
     } catch (err: any) {
       setError(err?.response?.data?.detail || err.message || 'Optimization failed');
     }
@@ -117,47 +130,44 @@ export default function RouteOptimizer() {
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
                 <div className="bg-gray-900/60 rounded-lg p-4 border border-gray-800 text-center">
                   <MapPin className="w-5 h-5 text-amber-400 mx-auto mb-1" />
-                  <p className="text-lg font-bold text-white animate-count-up">{result.recommended_distance_km ? formatDistance(result.recommended_distance_km) : '-'}</p>
+                  <p className="text-lg font-bold text-white animate-count-up">{distanceKm ? formatDistance(distanceKm) : '-'}</p>
                   <p className="text-[10px] text-gray-500">Distance</p>
                 </div>
                 <div className="bg-gray-900/60 rounded-lg p-4 border border-gray-800 text-center">
                   <Timer className="w-5 h-5 text-purple-400 mx-auto mb-1" />
-                  <p className="text-lg font-bold text-white animate-count-up">{result.time_to_travel_minutes ? formatDuration(result.time_to_travel_minutes) : '-'}</p>
+                  <p className="text-lg font-bold text-white animate-count-up">{timeMin ? formatDuration(timeMin) : '-'}</p>
                   <p className="text-[10px] text-gray-500">Est. Time</p>
                 </div>
                 <div className="bg-gray-900/60 rounded-lg p-4 border border-gray-800 text-center">
                   <Star className="w-5 h-5 text-yellow-400 mx-auto mb-1" />
-                  <p className={`text-lg font-bold animate-count-up ${(result.efficiency_score || 0) >= 0.7 ? 'text-emerald-400' : 'text-amber-400'}`}>
-                    {result.efficiency_score != null ? `${(result.efficiency_score * 100).toFixed(0)}%` : '-'}
+                  <p className={`text-lg font-bold animate-count-up ${(efficiency || 0) >= 0.7 ? 'text-emerald-400' : 'text-amber-400'}`}>
+                    {efficiency != null ? `${(efficiency * 100).toFixed(0)}%` : '-'}
                   </p>
                   <p className="text-[10px] text-gray-500">Efficiency</p>
                 </div>
                 <div className="bg-gray-900/60 rounded-lg p-4 border border-gray-800 text-center">
                   <Gauge className="w-5 h-5 text-cyan-400 mx-auto mb-1" />
-                  <p className="text-sm font-bold text-white capitalize animate-count-up">{result.conditions || '-'}</p>
+                  <p className="text-sm font-bold text-white capitalize animate-count-up">{conditions || '-'}</p>
                   <p className="text-[10px] text-gray-500">Conditions</p>
                 </div>
               </div>
-              {result.notes && (
-                <div className="bg-gray-900/60 rounded-lg p-3 border border-gray-800 text-sm text-gray-400">{result.notes}</div>
-              )}
             </ResultCard>
           )}
 
           {/* Hub Locations */}
-          {hubs && hubs.hub_analysis && hubs.hub_analysis.length > 0 && (
+          {hubs && hubs.length > 0 && (
             <div className="bg-gray-900 rounded-xl border border-gray-800 p-5 animate-fade-in-up stagger-4">
               <h2 className="text-base font-semibold text-white mb-4 flex items-center gap-2">
                 <MapPin className="w-4 h-4 text-amber-400" /> Network Hub Locations
               </h2>
               <p className="text-xs text-gray-500 mb-3">Key locations with highest connectivity in the route network.</p>
               <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
-                {hubs.hub_analysis.slice(0, 12).map((h: any, i: number) => (
+                {hubs.slice(0, 12).map((h: any, i: number) => (
                   <div key={i} className={`bg-gray-800/50 rounded-lg px-3 py-2 border border-gray-700/50 animate-fade-in stagger-${Math.min(i + 1, 9)}`}>
                     <p className="text-sm text-white font-medium truncate">{h.hub_name}</p>
                     <div className="flex items-center gap-2 mt-1 text-[10px] text-gray-500">
                       <span>Score: <span className="text-amber-400 font-medium">{(h.importance_score * 100).toFixed(0)}%</span></span>
-                      <span>Degree: {h.avg_degree?.toFixed(1)}</span>
+                      <span>Trips: {h.avg_degree}</span>
                     </div>
                   </div>
                 ))}

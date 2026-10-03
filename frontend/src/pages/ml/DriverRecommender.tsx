@@ -168,7 +168,7 @@ export default function DriverRecommender() {
                           <span className="text-xs text-gray-500 w-6">{i + 1}</span>
                           <div>
                             <p className="text-sm text-white">{d.driver_name}</p>
-                            <p className="text-xs text-gray-500">{d.reason || `${d.route_trips} similar trips`}</p>
+                            <p className="text-xs text-gray-500">{d.reason || `${d.similar_route_trips ?? d.route_trips} similar trips`}</p>
                           </div>
                         </div>
                         {d.composite_score != null && <span className="text-sm font-bold text-indigo-400">{d.composite_score.toFixed(1)}</span>}

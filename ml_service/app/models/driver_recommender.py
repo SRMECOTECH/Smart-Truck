@@ -66,7 +66,7 @@ def fetch_driver_overall_stats(conn) -> pd.DataFrame:
                 avg_eta_delay_min,
                 vehicles_used
             FROM driver_summary
-            WHERE total_trips >= 2
+            WHERE total_trips >= 2 AND cnr_id = 0
         """)
         rows = cur.fetchall()
     return pd.DataFrame(rows) if rows else pd.DataFrame()

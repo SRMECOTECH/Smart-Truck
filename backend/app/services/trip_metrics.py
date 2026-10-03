@@ -37,7 +37,7 @@ def journey_metrics(trip_start, ata_in, trip_km):
     return duration, avg_speed
 
 
-def eta_outcome(ata_in, trip_eta):
+def eta_outcome(ata_in, trip_eta, trip_start=None):
     """ETA compliance for one trip -> (eta_met, eta_delay_minutes).
 
     Judged against the ACTUAL ARRIVAL (`ata_in`) and nothing else.
@@ -54,6 +54,10 @@ def eta_outcome(ata_in, trip_eta):
     counting against the carrier.
     """
     if not ata_in or not trip_eta:
+        return None, None
+    # An ETA at or before dispatch is a placeholder (the feed copies the start
+    # stamp), not a plan — judging against it scores every such trip late.
+    if trip_start and trip_eta <= trip_start:
         return None, None
     eta_met = 1 if ata_in <= trip_eta else 0
     eta_delay = round(max(0.0, (ata_in - trip_eta).total_seconds() / 60), 2)

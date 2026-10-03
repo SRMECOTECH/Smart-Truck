@@ -72,9 +72,9 @@ def fetch_sla_training_data(conn, limit: int = 500000) -> pd.DataFrame:
             FROM trips t
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
-            LEFT JOIN route_summary rs ON lo.name = rs.origin AND ld.name = rs.destination
-            LEFT JOIN driver_summary ds ON t.driver_id = ds.driver_id
-            LEFT JOIN vehicle_summary vs ON t.vehicle_id = vs.vehicle_id
+            LEFT JOIN route_summary rs ON lo.name = rs.origin AND ld.name = rs.destination AND rs.cnr_id = 0
+            LEFT JOIN driver_summary ds ON t.driver_id = ds.driver_id AND ds.cnr_id = 0
+            LEFT JOIN vehicle_summary vs ON t.vehicle_id = vs.vehicle_id AND vs.cnr_id = 0
             WHERE t.eta_met IS NOT NULL
               AND t.trip_duration_minutes IS NOT NULL
               AND t.trip_duration_minutes > 0

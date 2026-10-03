@@ -52,7 +52,7 @@ def fetch_anomaly_data(conn, limit: int = 500000) -> pd.DataFrame:
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN drivers d ON t.driver_id = d.id
-            LEFT JOIN route_summary rs ON lo.name = rs.origin AND ld.name = rs.destination
+            LEFT JOIN route_summary rs ON lo.name = rs.origin AND ld.name = rs.destination AND rs.cnr_id = 0
             WHERE t.trip_duration_minutes IS NOT NULL
               AND t.trip_duration_minutes > 0
               AND t.trip_start IS NOT NULL
@@ -87,7 +87,7 @@ def fetch_recent_unscanned_trips(conn, days: int = 7, limit: int = 50000) -> pd.
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN drivers d ON t.driver_id = d.id
-            LEFT JOIN route_summary rs ON lo.name = rs.origin AND ld.name = rs.destination
+            LEFT JOIN route_summary rs ON lo.name = rs.origin AND ld.name = rs.destination AND rs.cnr_id = 0
             WHERE t.trip_duration_minutes IS NOT NULL
               AND t.trip_duration_minutes > 0
               AND t.trip_start IS NOT NULL
@@ -307,6 +307,7 @@ def scan_recent_trips(conn, days: int = 7) -> dict:
     # Generate alerts for anomalous trips
     alerts_created = 0
     anomaly_details = []
+    severity_counts = {"high": 0, "medium": 0, "low": 0}
 
     if anomaly_count > 0:
         anomaly_indices = np.where(anomaly_mask)[0]
@@ -321,6 +322,7 @@ def scan_recent_trips(conn, days: int = 7) -> dict:
                 vehicle_id = int(row["vehicle_id"]) if pd.notna(row.get("vehicle_id")) else None
 
                 severity = "low" if score < 0.7 else ("medium" if score < 0.85 else "high")
+                severity_counts[severity] += 1
 
                 duration = float(row.get("trip_duration_minutes", 0) or 0)
                 route_avg = float(row.get("route_avg_duration", 0) or 0)
@@ -366,10 +368,6 @@ def scan_recent_trips(conn, days: int = 7) -> dict:
                     })
 
         conn.commit()
-
-    severity_counts = {"high": 0, "medium": 0, "low": 0}
-    for d in anomaly_details:
-        severity_counts[d["severity"]] = severity_counts.get(d["severity"], 0) + 1
 
     return {
         "status": "ok",

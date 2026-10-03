@@ -501,7 +501,7 @@ def _insert_trip_chunk(conn, chunk_df, driver_map, vehicle_map, location_map, ro
             # trip that never arrived carries no invented journey. See
             # trip_metrics for why these are NULL rather than 0.
             duration, avg_speed = journey_metrics(trip_start, ata_in, trip_km)
-            eta_met, eta_delay = eta_outcome(ata_in, trip_eta)
+            eta_met, eta_delay = eta_outcome(ata_in, trip_eta, trip_start)
 
             rows.append((
                 dispatch_no, driver_id, vehicle_id, origin_id, dest_id,
@@ -662,6 +662,129 @@ def migrate_waypoint_excel(conn, excel_path: str) -> dict:
 # SUMMARY REFRESH SERVICE
 # ============================================
 
+# Each entry: (table, insert_cols, select_exprs, from_join, base_where, group_dims)
+# {cnr} in select_exprs is the consignor expression; group dims get cnr appended
+# on the per-consignor pass.
+SUMMARY_BASE_WHERE = ("t.eta_data_status = 'available' "
+                      "AND t.trip_duration_minutes IS NOT NULL AND t.trip_duration_minutes > 0")
+SUMMARIES = [
+    (
+        "driver_summary",
+        "driver_id, driver_name, driver_mobile, total_trips, eta_met_count, "
+        "eta_known_count, eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
+        "avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min, cnr_id",
+        "d.id, d.name, d.mobile1, COUNT(*), "
+        "SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END), "
+        # Denominator of the rate below: trips with a KNOWN outcome.
+        "COUNT(t.eta_met), "
+        "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
+        "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(MAX(t.trip_duration_minutes), 2), "
+        "ROUND(MIN(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
+        "COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km), 2), "
+        "ROUND(AVG(t.trip_km), 2), ROUND(AVG(t.eta_delay_minutes), 2)",
+        "FROM trips t JOIN drivers d ON t.driver_id = d.id",
+        SUMMARY_BASE_WHERE,
+        "d.id, d.name, d.mobile1",
+    ),
+    (
+        "route_summary",
+        "origin, destination, route_name, trip_count, "
+        "avg_duration_min, avg_speed_kmph, eta_success_rate, avg_distance_km, cnr_id",
+        "lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(*), "
+        "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
+        "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
+        "ROUND(AVG(t.trip_km), 2)",
+        "FROM trips t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id",
+        SUMMARY_BASE_WHERE,
+        "lo.name, ld.name",
+    ),
+    (
+        "vehicle_summary",
+        "vehicle_id, asset_id, asset_type, total_trips, drivers_used, "
+        "avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate, cnr_id",
+        "v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id), "
+        "ROUND(AVG(t.avg_speed_kmph), 2), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.trip_km), 2), "
+        "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)",
+        "FROM trips t JOIN vehicles v ON t.vehicle_id = v.id",
+        SUMMARY_BASE_WHERE,
+        "v.id, v.asset_id, v.asset_type",
+    ),
+    (
+        "daily_fleet_stats",
+        "stat_date, total_trips, total_distance_km, avg_speed, "
+        "eta_success_rate, active_drivers, active_vehicles, cnr_id",
+        "DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
+        "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
+        "COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)",
+        "FROM trips t",
+        "t.trip_start IS NOT NULL AND t.eta_data_status = 'available' "
+        "AND t.trip_duration_minutes IS NOT NULL",
+        "DATE(t.trip_start)",
+    ),
+]
+
+
+def live_summary(table: str, cnr_value: int, trip_where: str = "", params=None) -> tuple[str, list]:
+    """One summary table computed live, as a derived table with the stored
+    table's name and columns, so a query written for the stored table runs on it
+    unchanged: ``FROM {sql}``. Same rules as refresh_all_summaries (one source),
+    plus `trip_where` (extra AND conditions on trips t, e.g. a date window).
+    `cnr_value` fills cnr_id (0 = rollup) — the caller filters the trips."""
+    cols, exprs, from_join, base_where, dims = next(
+        (c, e, f, b, d) for t, c, e, f, b, d in SUMMARIES if t == table)
+    if table == "route_summary":
+        # stored rows carry an id and a refresh stamp; keep the lane's id stable
+        exprs = ("(SELECT rs.id FROM route_summary rs WHERE rs.origin = lo.name "
+                 "AND rs.destination = ld.name AND rs.cnr_id = 0), " + exprs)
+        cols = "id, " + cols
+    where = f"{base_where} AND {trip_where}" if trip_where else base_where
+    sql = (f"(SELECT {exprs}, NULL, %s {from_join} WHERE {where} GROUP BY {dims}) "
+           f"AS {table} ({cols.replace(', cnr_id', ', last_refreshed, cnr_id')})")
+    return sql, [cnr_value] + list(params or [])
+
+
+def summary_source(table: str, scope, date_from: str = "", date_to: str = "") -> tuple[str, list]:
+    """What a summary endpoint reads FROM: the stored table when no window is
+    asked for (unchanged behaviour), else the same summary built live over the
+    trips that departed in [date_from, date_to] within the consignor scope."""
+    if not (date_from or date_to):
+        return table, []
+    from backend.app.core.consignor import base_clause
+    from backend.app.core.sql import date_frags
+    frags = [base_clause(scope, "cnr_id", "t"), *date_frags("t.trip_start", date_from, date_to)]
+    where = " AND ".join(c for c, _ in frags if c)
+    return live_summary(table, scope.summary_id, where, [x for c, p in frags if c for x in p])
+
+
+def all_trip_counts(conn, scope, key: str, values: list, date_from: str = "",
+                    date_to: str = "") -> dict:
+    """Every trip per driver_id / vehicle_id / (origin, destination) lane, same
+    scope and window — the summaries' trip counts keep only trips with ETA data
+    (SUMMARY_BASE_WHERE), so this is the plain "how many trips" next to them."""
+    if not values:
+        return {}
+    from backend.app.core.consignor import base_clause
+    from backend.app.core.sql import and_where, date_frags
+    if key == "route":
+        ph = ",".join(["(%s,%s)"] * len(values))
+        sel, grp = "lo.name AS o, ld.name AS d", "lo.name, ld.name"
+        join = ("JOIN locations lo ON t.origin_id = lo.id "
+                "JOIN locations ld ON t.destination_id = ld.id")
+        frag = (f"(lo.name, ld.name) IN ({ph})", [x for pair in values for x in pair])
+    else:
+        ph = ",".join(["%s"] * len(values))
+        sel, grp, join = f"t.{key} AS k", f"t.{key}", ""
+        frag = (f"t.{key} IN ({ph})", list(values))
+    where, params = and_where(frag, base_clause(scope, "cnr_id", "t"),
+                              *date_frags("t.trip_start", date_from, date_to))
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT {sel}, COUNT(*) AS n FROM trips t {join} {where} GROUP BY {grp}", params)
+        rows = cur.fetchall()
+    if key == "route":
+        return {(r["o"], r["d"]): r["n"] for r in rows}
+    return {r["k"]: r["n"] for r in rows}
+
+
 def refresh_all_summaries(conn) -> dict:
     """Refresh all summary tables from trips data.
     IMPORTANT: Only uses trips with eta_data_status = 'available' for analytics.
@@ -671,67 +794,6 @@ def refresh_all_summaries(conn) -> dict:
     (cnr_id = trips.cnr_id) so consignor-scoped requests filter cheaply.
     """
     results = {}
-
-    # Each entry: (table, insert_cols, select_exprs, from_join, base_where, group_dims)
-    # {cnr} in select_exprs is the consignor expression; group dims get cnr appended
-    # on the per-consignor pass.
-    BASE_WHERE = ("t.eta_data_status = 'available' "
-                  "AND t.trip_duration_minutes IS NOT NULL AND t.trip_duration_minutes > 0")
-    SUMMARIES = [
-        (
-            "driver_summary",
-            "driver_id, driver_name, driver_mobile, total_trips, eta_met_count, "
-            "eta_known_count, eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
-            "avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min, cnr_id",
-            "d.id, d.name, d.mobile1, COUNT(*), "
-            "SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END), "
-            # Denominator of the rate below: trips with a KNOWN outcome.
-            "COUNT(t.eta_met), "
-            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
-            "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(MAX(t.trip_duration_minutes), 2), "
-            "ROUND(MIN(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
-            "COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km), 2), "
-            "ROUND(AVG(t.trip_km), 2), ROUND(AVG(t.eta_delay_minutes), 2)",
-            "FROM trips t JOIN drivers d ON t.driver_id = d.id",
-            BASE_WHERE,
-            "d.id, d.name, d.mobile1",
-        ),
-        (
-            "route_summary",
-            "origin, destination, route_name, trip_count, "
-            "avg_duration_min, avg_speed_kmph, eta_success_rate, avg_distance_km, cnr_id",
-            "lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(*), "
-            "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
-            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
-            "ROUND(AVG(t.trip_km), 2)",
-            "FROM trips t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id",
-            BASE_WHERE,
-            "lo.name, ld.name",
-        ),
-        (
-            "vehicle_summary",
-            "vehicle_id, asset_id, asset_type, total_trips, drivers_used, "
-            "avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate, cnr_id",
-            "v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id), "
-            "ROUND(AVG(t.avg_speed_kmph), 2), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.trip_km), 2), "
-            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)",
-            "FROM trips t JOIN vehicles v ON t.vehicle_id = v.id",
-            BASE_WHERE,
-            "v.id, v.asset_id, v.asset_type",
-        ),
-        (
-            "daily_fleet_stats",
-            "stat_date, total_trips, total_distance_km, avg_speed, "
-            "eta_success_rate, active_drivers, active_vehicles, cnr_id",
-            "DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
-            "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
-            "COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)",
-            "FROM trips t",
-            "t.trip_start IS NOT NULL AND t.eta_data_status = 'available' "
-            "AND t.trip_duration_minutes IS NOT NULL",
-            "DATE(t.trip_start)",
-        ),
-    ]
 
     for table, cols, exprs, from_join, base_where, dims in SUMMARIES:
         with conn.cursor() as cur:

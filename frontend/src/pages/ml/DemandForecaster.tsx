@@ -22,21 +22,27 @@ const TREND_ICONS: Record<string, any> = {
   decreasing: { icon: ArrowDownRight, color: 'text-red-400', bg: 'bg-red-500/20' },
 };
 
+// API sends recent_trend as 'up' / 'down' / 'stable'
+const trendKey = (t?: string) => (t === 'up' ? 'increasing' : t === 'down' ? 'decreasing' : 'stable');
+
 export default function DemandForecaster() {
   const [loading, setLoading] = useState(true);
   const [fleetData, setFleetData] = useState<any>(null);
   const [demandData, setDemandData] = useState<any>(null);
-  const [error] = useState('');
+  const [error, setError] = useState('');
 
   useEffect(() => {
     Promise.all([
-      forecastTrips().then(r => setFleetData(r.data)).catch(() => {}),
+      forecastTrips().then(r => setFleetData(r.data))
+        .catch(err => setError(err?.response?.data?.detail || 'Demand forecast not available')),
       getDemandForecast().then(r => setDemandData(r.data)).catch(() => {}),
     ]).finally(() => setLoading(false));
   }, []);
 
   const fleet = fleetData?.fleet_forecast;
-  const daily = fleet?.daily_breakdown || [];
+  const daily: number[] = (fleet?.next_7_days || []).map((d: any) => d.predicted_trips);
+  const growth = fleet?.recent_avg_daily_7d != null && fleet?.historical_avg_daily
+    ? fleet.recent_avg_daily_7d / fleet.historical_avg_daily - 1 : null;
   const topRoutes = Object.entries(fleetData?.top_routes || demandData?.forecasts || {}).slice(0, 10);
 
   const dayLabels = ['Day 1', 'Day 2', 'Day 3', 'Day 4', 'Day 5', 'Day 6', 'Day 7'];
@@ -86,24 +92,25 @@ export default function DemandForecaster() {
                   </h2>
                   <div className="grid grid-cols-3 gap-4 mb-4">
                     <div className="bg-gray-800/50 rounded-lg p-4 text-center">
-                      <p className="text-3xl font-bold text-indigo-400 animate-count-up">{fleet.total_expected_trips_next_7d}</p>
+                      <p className="text-3xl font-bold text-indigo-400 animate-count-up">{fleet.total_predicted_week}</p>
                       <p className="text-xs text-gray-500 mt-1">Expected Trips</p>
                     </div>
                     <div className="bg-gray-800/50 rounded-lg p-4 text-center">
                       {(() => {
-                        const t = TREND_ICONS[fleet.trend] || TREND_ICONS.stable;
+                        const trend = trendKey(fleet.recent_trend);
+                        const t = TREND_ICONS[trend];
                         const TIcon = t.icon;
                         return (<>
                           <div className={`w-10 h-10 rounded-full ${t.bg} flex items-center justify-center mx-auto`}>
                             <TIcon className={`w-5 h-5 ${t.color}`} />
                           </div>
-                          <p className={`text-xs font-medium capitalize mt-2 ${t.color}`}>{fleet.trend}</p>
+                          <p className={`text-xs font-medium capitalize mt-2 ${t.color}`}>{trend}</p>
                         </>);
                       })()}
                     </div>
                     <div className="bg-gray-800/50 rounded-lg p-4 text-center">
-                      <p className={`text-3xl font-bold ${(fleet.growth_rate || 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                        {fleet.growth_rate != null ? `${(fleet.growth_rate * 100).toFixed(1)}%` : '-'}
+                      <p className={`text-3xl font-bold ${(growth || 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                        {growth != null ? `${(growth * 100).toFixed(1)}%` : '-'}
                       </p>
                       <p className="text-xs text-gray-500 mt-1">Growth Rate</p>
                     </div>
@@ -134,7 +141,7 @@ export default function DemandForecaster() {
                   </div>
                   <div className="divide-y divide-gray-800/50 max-h-[400px] overflow-y-auto">
                     {topRoutes.map(([route, data]: [string, any], i) => {
-                      const t = TREND_ICONS[data.trend] || TREND_ICONS.stable;
+                      const t = TREND_ICONS[trendKey(data.recent_trend)];
                       const TIcon = t.icon;
                       const rawForecast = data.daily_breakdown || data.next_7_days || [];
                       // Normalise: items may be plain numbers or {predicted_trips} objects

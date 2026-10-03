@@ -7,19 +7,26 @@ from fastapi import APIRouter, Depends
 
 from backend.app.core.database import get_db
 from backend.app.core.consignor import ConsignorScope, consignor_scope
+from backend.app.core.sql import ZONAL_ONLY_NOTE, zonal_trip_scope
 from backend.app.services import partner_insights as svc
 
 router = APIRouter(prefix="/consignees", tags=["Consignees"])
 
 
-@router.get("")
-def list_consignees(search: str = "", scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
-    """All consignees with headline KPIs (trips, distance, OTD%, speed)."""
-    return svc.list_consignees(conn, scope, search)
+@router.get("", description=(
+    "All consignees with headline KPIs (trips, distance, OTD%, speed). All-time by default; "
+    "with date_from/date_to (YYYY-MM-DD) only trips departing in that window. " + ZONAL_ONLY_NOTE))
+def list_consignees(search: str = "", date_from: str = "", date_to: str = "",
+                    _zonal=Depends(zonal_trip_scope),
+                    scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    return svc.list_consignees(conn, scope, search, date_from, date_to)
 
 
-@router.get("/{name:path}")
-def consignee_detail(name: str, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
-    """One consignee's full profile: KPIs, top routes/vehicles/drivers,
-    delivery split, monthly trend and recent trips."""
-    return svc.consignee_detail(conn, name, scope)
+@router.get("/{name:path}", description=(
+    "One consignee's full profile: KPIs, top routes/vehicles/drivers, delivery split, monthly "
+    "trend and recent trips. All-time by default; with date_from/date_to (YYYY-MM-DD) only "
+    "trips departing in that window. " + ZONAL_ONLY_NOTE))
+def consignee_detail(name: str, date_from: str = "", date_to: str = "",
+                     _zonal=Depends(zonal_trip_scope),
+                     scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    return svc.consignee_detail(conn, name, scope, date_from, date_to)

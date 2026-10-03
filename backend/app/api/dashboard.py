@@ -3,7 +3,7 @@ from typing import List
 from backend.app.core.database import get_db
 from backend.app.core.consignor import (ConsignorScope, consignor_scope, base_clause,
                                         summary_clause)
-from backend.app.core.sql import and_where, date_frags
+from backend.app.core.sql import ZONAL_ONLY_NOTE, and_where, date_frags, zonal_trip_scope
 from backend.app.core.cache import cache_get_or_set, make_key
 from backend.app.schemas.dashboard import FleetSummary, DailyTrend, AlertOut
 
@@ -50,37 +50,31 @@ def get_fleet_summary(date_from: str = "", date_to: str = "",
 def get_daily_trend(days: int = 30, date_from: str = "", date_to: str = "",
                     scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """Daily fleet stats. With `date_from`/`date_to` → that span in ascending order;
-    otherwise the most recent `days` days."""
-    clause, cparams = summary_clause(scope)
-    conds = [clause]
-    params = list(cparams)
-    if date_from:
-        conds.append("stat_date >= %s")
-        params.append(date_from)
-    if date_to:
-        conds.append("stat_date <= %s")
-        params.append(date_to)
-    where_sql = " AND ".join(conds)
+    otherwise the most recent `days` days.
+
+    Computed live from `trips` (same rows as /summary) rather than
+    `daily_fleet_stats`, which counts arrived trips only — the chart must add
+    up to the Total Trips tile. ETA rate uses trips with a known outcome."""
+    where, params = and_where(base_clause(scope, "cnr_id"),
+                              ("trip_start IS NOT NULL", []),
+                              *date_frags("trip_start", date_from, date_to))
+    sql = f"""
+        SELECT DATE(trip_start) AS stat_date, COUNT(*) AS total_trips,
+               ROUND(SUM(trip_km), 2) AS total_distance_km,
+               ROUND(AVG(avg_speed_kmph), 2) AS avg_speed,
+               ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(eta_met), 0) * 100, 2) AS eta_success_rate,
+               COUNT(DISTINCT driver_id) AS active_drivers,
+               COUNT(DISTINCT vehicle_id) AS active_vehicles
+        FROM trips
+        {where}
+        GROUP BY DATE(trip_start)"""
 
     def produce():
         with conn.cursor() as cur:
             if date_from or date_to:
-                cur.execute(f"""
-                    SELECT stat_date, total_trips, total_distance_km, avg_speed,
-                           eta_success_rate, active_drivers, active_vehicles
-                    FROM daily_fleet_stats
-                    WHERE {where_sql}
-                    ORDER BY stat_date
-                """, params)
+                cur.execute(sql + " ORDER BY stat_date", params)
                 return cur.fetchall()
-            cur.execute(f"""
-                SELECT stat_date, total_trips, total_distance_km, avg_speed,
-                       eta_success_rate, active_drivers, active_vehicles
-                FROM daily_fleet_stats
-                WHERE {where_sql}
-                ORDER BY stat_date DESC
-                LIMIT %s
-            """, params + [days])
+            cur.execute(sql + " ORDER BY stat_date DESC LIMIT %s", params + [days])
             return list(reversed(cur.fetchall()))
 
     rows = cache_get_or_set(
@@ -88,42 +82,39 @@ def get_daily_trend(days: int = 30, date_from: str = "", date_to: str = "",
     return [DailyTrend(**r) for r in rows]
 
 
-@router.get("/top-drivers")
+@router.get("/top-drivers", description=(
+    "Top drivers by trip count, live from trips (optionally in a date window); the "
+    "placeholder driver 'Unknown' is excluded. " + ZONAL_ONLY_NOTE))
 def get_top_drivers(limit: int = 10, date_from: str = "", date_to: str = "",
+                    _zonal=Depends(zonal_trip_scope),
                     scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
-    """Top drivers by trip count. With a date range → recomputed live from `trips`
-    in that window; otherwise the all-time `driver_summary` fast path."""
+    """Top drivers by trip count, live from `trips` (optionally in a date window).
+
+    Always live: the old all-time `driver_summary` path counted arrived trips
+    only, so "Trips" meant something different on the All preset. The
+    placeholder driver 'Unknown' (every nameless trip) is not a driver and is
+    excluded from the ranking."""
     def produce():
         with conn.cursor() as cur:
-            if date_from or date_to:
-                where, params = and_where(
-                    base_clause(scope, "cnr_id", "t"),
-                    ("t.driver_id IS NOT NULL", []),
-                    *date_frags("t.trip_start", date_from, date_to),
-                )
-                cur.execute(f"""
-                    SELECT t.driver_id, d.name AS driver_name, d.mobile1 AS driver_mobile,
-                           COUNT(*) AS total_trips,
-                           ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate,
-                           ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed_kmph,
-                           ROUND(SUM(t.trip_km), 2) AS total_distance_km
-                    FROM trips t
-                    JOIN drivers d ON d.id = t.driver_id
-                    {where}
-                    GROUP BY t.driver_id, d.name, d.mobile1
-                    ORDER BY total_trips DESC
-                    LIMIT %s
-                """, params + [limit])
-                return cur.fetchall()
-            clause, cparams = summary_clause(scope)
+            where, params = and_where(
+                base_clause(scope, "cnr_id", "t"),
+                ("t.driver_id IS NOT NULL", []),
+                ("d.name <> %s", ["Unknown"]),
+                *date_frags("t.trip_start", date_from, date_to),
+            )
             cur.execute(f"""
-                SELECT driver_id, driver_name, driver_mobile, total_trips,
-                       eta_success_rate, avg_speed_kmph, total_distance_km
-                FROM driver_summary
-                WHERE {clause} AND total_trips >= 5
-                ORDER BY total_trips DESC
+                SELECT t.driver_id, d.name AS driver_name, d.mobile1 AS driver_mobile,
+                       COUNT(*) AS total_trips,
+                       ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate,
+                       ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed_kmph,
+                       ROUND(SUM(t.trip_km), 2) AS total_distance_km
+                FROM trips t
+                JOIN drivers d ON d.id = t.driver_id
+                {where}
+                GROUP BY t.driver_id, d.name, d.mobile1
+                ORDER BY total_trips DESC, t.driver_id
                 LIMIT %s
-            """, cparams + [limit])
+            """, params + [limit])
             return cur.fetchall()
 
     return cache_get_or_set(

@@ -15,6 +15,7 @@ consignor scope (see backend/app/core/consignor.py).
 from fastapi import HTTPException
 
 from backend.app.core.consignor import base_clause
+from backend.app.core.sql import date_frags
 
 
 def _stringify_dates(rows, *keys):
@@ -136,13 +137,16 @@ def _detail(cur, where: str, params: list) -> dict:
 # Consignees (receivers) — trips.customer_id -> customers.cne_name
 # ----------------------------------------------------------------------
 
-def list_consignees(conn, scope, search: str = "") -> dict:
+def list_consignees(conn, scope, search: str = "", date_from: str = "", date_to: str = "") -> dict:
     cnr_clause, cnr_params = base_clause(scope, "cnr_id", alias="t")
     conds = ["c.cne_name IS NOT NULL AND c.cne_name <> ''"]
     params: list = []
     if cnr_clause:
         conds.append(cnr_clause)
         params += cnr_params
+    for c, p in date_frags("t.trip_start", date_from, date_to):
+        conds.append(c)
+        params += p
     if search:
         conds.append("c.cne_name LIKE %s")
         params.append(f"%{search}%")
@@ -169,7 +173,7 @@ def list_consignees(conn, scope, search: str = "") -> dict:
     return {"data": rows, "total": len(rows)}
 
 
-def consignee_detail(conn, name: str, scope) -> dict:
+def consignee_detail(conn, name: str, scope, date_from: str = "", date_to: str = "") -> dict:
     with conn.cursor() as cur:
         cur.execute("SELECT id FROM customers WHERE cne_name = %s", (name,))
         ids = [r["id"] for r in cur.fetchall()]
@@ -182,6 +186,9 @@ def consignee_detail(conn, name: str, scope) -> dict:
         if cnr_clause:
             where += f" AND {cnr_clause}"
             params += cnr_params
+        for c, p in date_frags("t.trip_start", date_from, date_to):
+            where += f" AND {c}"
+            params += p
         detail = _detail(cur, where, params)
     return {"consignee": name, **detail}
 

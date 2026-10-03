@@ -32,6 +32,11 @@ def dashboard_filters(
     drivers: str = "",          # specific driver names (s_driver_name)
     device_types: str = "",     # GPS/device type (m.s_tag)
     asset_makes: str = "",      # vehicle make (m.s_asset_make)
+    # Lifecycle filters — let a caller ask for "Delayed" or "Closed" trips
+    # directly rather than pulling every row and filtering client-side.
+    delivery_status: str = "",  # provider delivery status (m.s_delivery_status)
+    trip_status: str = "",      # trip lifecycle status (t.c_trip_status)
+    trip_scopes: str = "",      # which feed the trip came from: ZONAL || LOCAL
     scope: ConsignorScope = Depends(consignor_scope),
 ) -> dict:
     def multi(v: str):
@@ -54,6 +59,9 @@ def dashboard_filters(
         "drivers": multi(drivers),
         "device_types": multi(device_types),
         "asset_makes": multi(asset_makes),
+        "delivery_status": multi(delivery_status),
+        "trip_status": multi(trip_status),
+        "trip_scopes": multi(trip_scopes),
     }
 
 

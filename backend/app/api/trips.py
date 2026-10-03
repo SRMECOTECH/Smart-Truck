@@ -3,13 +3,13 @@ from typing import Optional
 from backend.app.core.database import get_db
 from backend.app.core.consignor import (ConsignorScope, consignor_scope, base_clause,
                                         summary_clause)
-from backend.app.core.sql import date_frags
+from backend.app.core.sql import ZONAL_ONLY_NOTE, date_frags, zonal_trip_scope
 import math
 
 router = APIRouter(prefix="/trips", tags=["Trips"])
 
 
-@router.get("")
+@router.get("", description="Paged trip list with filters. " + ZONAL_ONLY_NOTE)
 def list_trips(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
@@ -21,6 +21,7 @@ def list_trips(
     eta_met: Optional[bool] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    _zonal=Depends(zonal_trip_scope),
     scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
@@ -131,8 +132,8 @@ def get_trip_stats(scope: ConsignorScope = Depends(consignor_scope), conn=Depend
         cur.execute(f"""
             SELECT
                 COUNT(*) AS total_trips,
-                SUM(CASE WHEN trip_status = 'C' THEN 1 ELSE 0 END) AS completed_trips,
-                SUM(CASE WHEN trip_status != 'C' OR trip_status IS NULL THEN 1 ELSE 0 END) AS active_trips,
+                SUM(CASE WHEN trip_status IN ('C', 'Close') THEN 1 ELSE 0 END) AS completed_trips,
+                SUM(CASE WHEN trip_status NOT IN ('C', 'Close') OR trip_status IS NULL THEN 1 ELSE 0 END) AS active_trips,
                 ROUND(AVG(TIMESTAMPDIFF(MINUTE, trip_start, ata_in)), 2) AS avg_duration_minutes,
                 ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
                 ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(eta_met), 0) * 100, 2) AS eta_success_rate

@@ -41,6 +41,9 @@ MCP tools: `tta_dashboard_kpis`, `tta_dashboard_timeseries`, `tta_dashboard_grou
 | `drivers` | list | Specific driver names. |
 | `device_types` | list | GPS / device type. |
 | `asset_makes` | list | Vehicle make. |
+| `delivery_status` | list | Provider delivery status. |
+| `trip_status` | list | Trip lifecycle status. |
+| `trip_scopes` | list | Which eTrans feed the trip came from: `ZONAL` or `LOCAL`. |
 
 - **List params are `||`-joined**, e.g. `drivers=Ravi Kumar||Suresh`.
 - `consignors` (free-text) still exists but is **ignored while `consignor_id` is set** — use
@@ -80,6 +83,9 @@ The same `consignor_id` rule applies across the platform — pass it on every ca
 - **Fleet dashboard:** `/dashboard/*` — summary, daily-trend, top-drivers, route-heatmap,
   active-drivers, active-vehicles, recent-trips, alerts/recent.
 - **Drivers / Vehicles / Trips / Routes:** `/drivers`, `/vehicles`, `/trips`, `/routes` (+ detail).
+- **Route Analysis lanes (TTA, both feeds):** `/routes/lanes` and `/routes/lane`. Scoped by
+  `cnr_id` before anything else, through the same `apply_filters` as `/tta/dashboard/*`. A lane
+  with no trips for the consignor returns **404**, like a per-record endpoint.
 - **TTA trips & GPS:** `/tta/trips`, `/tta/trips/{no}` and its analysis/plant-delay/weather/gps,
   `/tta/compare`, `/tta/status`, `/tta/analytics/*`.
 - **Consignees:** `/consignees`.

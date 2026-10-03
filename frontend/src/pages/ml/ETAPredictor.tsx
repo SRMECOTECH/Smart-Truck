@@ -27,7 +27,7 @@ const ETA_FEATURES = [
   { name: 'vehicle_avg_speed', description: "Vehicle's average speed", importance: 'medium' as const },
   { name: 'vehicle_total_trips', description: "Vehicle's total trips", importance: 'low' as const },
   { name: 'vehicle_eta_success', description: "Vehicle's ETA success rate", importance: 'low' as const },
-  { name: 'time_pattern_avg_duration', description: 'Avg duration at this hour+day on this route (top feature ~43%)', importance: 'high' as const },
+  { name: 'time_pattern_avg_duration', description: 'Avg duration at this hour+day on this route', importance: 'high' as const },
   { name: 'time_pattern_trip_count', description: 'Trips at this specific hour+day', importance: 'medium' as const },
   { name: 'time_pattern_eta_success', description: 'ETA success at this specific time', importance: 'low' as const },
   { name: 'trip_km', description: 'Planned trip distance in km', importance: 'medium' as const },
@@ -71,6 +71,7 @@ export default function ETAPredictor() {
       if (tripKm) payload.trip_km = Number(tripKm);
       const res = await predictEta(payload);
       setResult(res.data);
+      if (res.data?.predicted_duration_minutes == null) setError('ETA model is not trained - no prediction available.');
     } catch (err: any) {
       setError(err?.response?.data?.detail || err.message || 'Prediction failed');
     }
@@ -91,7 +92,6 @@ export default function ETAPredictor() {
         subtitle="Predict trip duration using XGBoost regression with 22 engineered features. Combines route history, driver behavior, vehicle stats, and temporal patterns for accurate arrival estimates."
         icon={Clock} iconColor="text-blue-400"
         gradientFrom="from-blue-600/20" gradientTo="to-indigo-600/20" accentBorder="border-blue-500/30"
-        accuracy="R2: 0.92 | MAE: 446m"
       />
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -106,7 +106,7 @@ export default function ETAPredictor() {
                 <li><strong className="text-gray-300">Get Prediction</strong> — Our XGBoost model analyzes 22 features to predict trip duration.</li>
                 <li><strong className="text-gray-300">Compare</strong> — See how the prediction compares to route and driver averages.</li>
               </ol>
-              <p className="mt-3 text-[13px] text-gray-500">The model was trained on {'>'}500K completed trips. Top features: time-pattern average duration (43%), route average duration (41%).</p>
+              <p className="mt-3 text-[13px] text-gray-500">Training size, error and top features are shown in Model Registry once the model is trained.</p>
             </InfoCard>
             <InfoCard title="Tips for Best Results" icon={HelpCircle} iconColor="text-emerald-400">
               <ul className="space-y-2 mt-2">
@@ -275,9 +275,6 @@ export default function ETAPredictor() {
             <div className="space-y-2 text-[13px] text-gray-500">
               <div className="flex justify-between"><span>Algorithm</span><span className="text-gray-300">XGBoost Regressor</span></div>
               <div className="flex justify-between"><span>Target</span><span className="text-gray-300">trip_duration_minutes</span></div>
-              <div className="flex justify-between"><span>Training Data</span><span className="text-gray-300">&gt;500K trips</span></div>
-              <div className="flex justify-between"><span>Top Feature</span><span className="text-gray-300">time_pattern_avg (43%)</span></div>
-              <div className="flex justify-between"><span>2nd Feature</span><span className="text-gray-300">route_avg_duration (41%)</span></div>
               <div className="flex justify-between"><span>Endpoint</span><span className="text-gray-300 font-mono">POST /ml/predict/eta</span></div>
               <div className="flex justify-between"><span>Fallbacks</span><span className="text-gray-300">Route avg for missing features</span></div>
             </div>

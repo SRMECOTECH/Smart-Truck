@@ -34,7 +34,6 @@ def fetch_demand_data(conn) -> pd.DataFrame:
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
             WHERE t.trip_start IS NOT NULL
-              AND t.eta_data_status = 'available'
             GROUP BY DATE(t.trip_start), lo.name, ld.name
             HAVING COUNT(*) >= 1
             ORDER BY trip_date

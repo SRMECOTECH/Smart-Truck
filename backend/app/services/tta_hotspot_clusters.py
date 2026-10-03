@@ -453,7 +453,11 @@ def _build_scope(conn, cnr_id: int, stops: list, node_grid, baseline_night: floa
             radius = max(_haversine_m(lat, lng, points[i][0], points[i][1]) for i in idxs)
 
             vehicles = {m["s_asset_id"] for m in members if m["s_asset_id"]}
-            carriers = {m["s_trans_name"] for m in members if m["s_trans_name"]}
+            # Case-folded: the feed spells one carrier both ways ("Utility
+            # Transport Company" / "UTILITY TRANSPORT COMPANY"); exact-case
+            # counted it twice in 10 clusters, and the evidence pack's carrier
+            # mix (a case-insensitive SQL GROUP BY) showed one fewer.
+            carriers = {m["s_trans_name"].strip().casefold() for m in members if m["s_trans_name"]}
             trips = {m["i_trip_no"] for m in members}
             dwells = [_f(m["d_duration_min"]) for m in members]
             nights = sum(1 for m in members if m["i_hour"] < 5 or m["i_hour"] >= 22)

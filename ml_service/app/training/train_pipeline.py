@@ -386,8 +386,12 @@ def check_readiness() -> dict:
             for table in ["trips", "drivers", "vehicles", "locations",
                           "driver_summary", "route_summary", "vehicle_summary",
                           "daily_fleet_stats", "route_time_patterns"]:
+                # Summary tables hold a cnr_id = 0 rollup plus per-consignor
+                # copies; count the rollup so "N drivers" means N drivers.
+                rollup = " WHERE cnr_id = 0" if table in (
+                    "driver_summary", "route_summary", "vehicle_summary", "daily_fleet_stats") else ""
                 try:
-                    cur.execute(f"SELECT COUNT(*) AS cnt FROM {table}")
+                    cur.execute(f"SELECT COUNT(*) AS cnt FROM {table}{rollup}")
                     checks[table] = cur.fetchone()["cnt"]
                 except Exception:
                     checks[table] = -1  # table doesn't exist

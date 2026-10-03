@@ -114,3 +114,10 @@ def test_tta_records_expose_the_close_reason(client):
     if not r["rows"]:
         pytest.skip("no TTA records in the local analytics DB")
     assert "trip_closed_reason" in r["rows"][0]
+
+
+def test_eta_at_or_before_dispatch_is_unknown():
+    # the feed sometimes copies dt_trip_start into dt_trip_eta
+    assert eta_outcome(ETA + timedelta(seconds=10), ETA, ETA) == (None, None)
+    assert eta_outcome(ETA, ETA, ETA + timedelta(hours=1)) == (None, None)
+    assert eta_outcome(ETA, ETA, ETA - timedelta(hours=1)) == (1, 0.0)

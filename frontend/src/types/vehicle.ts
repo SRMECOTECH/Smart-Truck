@@ -53,7 +53,7 @@ export interface VehicleDetail {
     destination_name: string;
     trip_start: string;
     trip_duration_minutes: number;
-    eta_met: boolean;
+    eta_met: boolean | null;
     avg_speed_kmph: number;
   }>;
   vehicle_routes: VehicleRoutePerf[];

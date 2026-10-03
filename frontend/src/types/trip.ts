@@ -8,7 +8,7 @@ export interface TripRow {
   trip_start: string;
   trip_end: string;
   trip_duration_minutes: number;
-  eta_met: boolean;
+  eta_met: boolean | null;
   eta_delay_minutes: number;
   avg_speed_kmph: number;
   trip_km: number;
@@ -89,7 +89,7 @@ export interface RouteRecentTrip {
   trip_start: string;
   trip_duration_minutes: number;
   avg_speed_kmph: number;
-  eta_met: boolean;
+  eta_met: boolean | null;
   trip_km: number;
 }
 

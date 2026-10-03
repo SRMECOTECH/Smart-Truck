@@ -214,7 +214,8 @@ def train(conn, models_dir: Path) -> dict:
     # arrival, which means "outcome unknown", not "late". Coercing it to 0 would
     # score every administratively closed trip as a delay against its driver.
     driver_df["eta_met"] = pd.to_numeric(driver_df["eta_met"], errors="coerce")
-    driver_df["eta_delay_minutes"] = driver_df["eta_delay_minutes"].astype(float).fillna(0)
+    # Unknown delay stays NaN; build_fatigue_features drops it (see avg_delay there).
+    driver_df["eta_delay_minutes"] = driver_df["eta_delay_minutes"].astype(float)
 
     logger.info(f"Processing {driver_df['driver_id'].nunique()} drivers...")
 

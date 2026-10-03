@@ -89,6 +89,13 @@ def build_driving_pattern(conn, driver_id: int, window: str, cnr_id: int | None 
             return empty
         ins = _in_clause(trip_nos)
 
+        # GPS is retained for recent trips only. Count (and chart) the trips that
+        # actually have pings; with none, the pattern is unknown, not all-zero.
+        cur.execute(f"SELECT COUNT(DISTINCT i_trip_no) AS n FROM tta_trip_gps WHERE i_trip_no IN ({ins})")
+        gps_trips = int(cur.fetchone()["n"] or 0)
+        if not gps_trips:
+            return empty
+
         # --- Hour-of-day: distance share + speed profile ---
         cur.execute(f"""
             SELECT HOUR(dt_message) AS hour_of_day,
@@ -170,7 +177,7 @@ def build_driving_pattern(conn, driver_id: int, window: str, cnr_id: int | None 
         "speed_distribution": speed_distribution,
         "daily_pattern": daily_pattern,
         "stats": stats,
-        "trip_count": len(trip_nos),
+        "trip_count": gps_trips,
         "window": window,
     }
 
@@ -320,6 +327,7 @@ def build_driver_alerts(conn, driver_id: int, window: str, limit: int = 80, cnr_
         "summary": {"total": len(alerts), "by_type": by_type, "by_severity": by_sev,
                     "safety_score": safety_score},
         "timeline": timeline,
-        "trip_count": len(trip_nos),
+        # Trips that have GPS: 0 means "no data", not "clean driving".
+        "trip_count": len(trips),
         "window": window,
     }

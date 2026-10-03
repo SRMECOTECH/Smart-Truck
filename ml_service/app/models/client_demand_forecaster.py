@@ -50,23 +50,21 @@ def fetch_client_trip_data_from_csv() -> pd.DataFrame:
 
 
 def fetch_client_trip_data_from_db(conn) -> pd.DataFrame:
-    """Fallback: load from DB if CSV not available."""
+    """Fallback: load from DB if CSV not available. One row per trip, same
+    columns as the CSV path, so profiles and daily counts count trips."""
     with conn.cursor() as cur:
         cur.execute("""
             SELECT
                 c.cne_name AS client,
-                DATE(t.trip_start) AS trip_date,
-                lo.name AS origin,
-                ld.name AS destination,
-                COUNT(*) AS trip_count
+                t.trip_start AS trip_date,
+                lo.name AS s_org_node_name,
+                ld.name AS s_dest_node_name
             FROM trips t
             JOIN customers c ON t.customer_id = c.id
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
             WHERE t.trip_start IS NOT NULL
               AND t.customer_id IS NOT NULL
-              AND t.eta_data_status = 'available'
-            GROUP BY c.cne_name, DATE(t.trip_start), lo.name, ld.name
             ORDER BY trip_date
         """)
         rows = cur.fetchall()
@@ -142,17 +140,14 @@ def train(conn, models_dir: Path) -> dict:
 
     df["trip_date"] = pd.to_datetime(df["trip_date"])
 
-    # Build daily trip counts per client
-    if data_source == "csv":
-        daily_client = (
-            df.groupby(["client", df["trip_date"].dt.date])
-            .size()
-            .reset_index(name="trip_count")
-        )
-        daily_client.columns = ["client", "trip_date", "trip_count"]
-        daily_client["trip_date"] = pd.to_datetime(daily_client["trip_date"])
-    else:
-        daily_client = df.copy()
+    # Build daily trip counts per client (both sources are one row per trip)
+    daily_client = (
+        df.groupby(["client", df["trip_date"].dt.date])
+        .size()
+        .reset_index(name="trip_count")
+    )
+    daily_client.columns = ["client", "trip_date", "trip_count"]
+    daily_client["trip_date"] = pd.to_datetime(daily_client["trip_date"])
 
     logger.info(f"Daily client data: {len(daily_client):,} rows")
     logger.info(f"Unique clients: {daily_client['client'].nunique()}")
