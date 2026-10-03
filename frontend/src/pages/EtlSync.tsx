@@ -210,7 +210,7 @@ export default function EtlSync() {
         <div className="flex items-center gap-2 mb-4">
           <History className="w-5 h-5 text-blue-400" />
           <h2 className="text-lg font-semibold text-white">Last 10 Runs</h2>
-          <span className="text-xs text-gray-500">records processed into each table</span>
+          <span className="text-xs text-gray-500">rows upserted per table (a trip re-synced in two runs counts in both); backfills not listed</span>
         </div>
         {runs.length === 0 ? (
           <p className="text-gray-500 text-sm">No runs yet — trigger one with “Run sync now”, or wait for the next scheduled run.</p>

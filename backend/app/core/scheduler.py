@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 _scheduler: BackgroundScheduler | None = None
 JOB_ID = "tms_api_sync"
 WP_JOB_ID = "tms_waypoint_refresh"
+LOCAL_JOB_ID = "tms_local_sync"
 
 
 def _job() -> None:
@@ -37,6 +38,44 @@ def _job() -> None:
 def _waypoint_job() -> None:
     from backend.app.services.tta_api_sync import run_waypoint_refresh
     run_waypoint_refresh()
+
+
+def _local_job() -> None:
+    from backend.app.services.tta_local_sync import run_local_sync
+    run_local_sync(trigger="scheduled")
+
+
+def apply_local_config() -> None:
+    """(Re)schedule the LOCAL feed job from settings. Idempotent.
+
+    Deliberately independent of the zonal `enabled` flag. The two feeds have
+    separate watermarks precisely so one cannot hold the other, and folding
+    them into a single switch would undo that: turning the zonal sync off for
+    an afternoon would silently stop the local feed too, and the local backlog
+    grows at ~529 trips a day.
+
+    Ships off (TMS_LOCAL_SYNC_ENABLED defaults to 0). Enable it only after a
+    supervised backfill has shown the memory profile is sane — local is roughly
+    two orders of magnitude more ingestion work than zonal.
+    """
+    sched = _ensure_scheduler()
+    if settings.TMS_LOCAL_SYNC_ENABLED and settings.TMS_LOCAL_SYNC_READY:
+        minutes = max(1, int(settings.TMS_LOCAL_SYNC_INTERVAL_MINUTES))
+        sched.add_job(
+            _local_job,
+            trigger=IntervalTrigger(minutes=minutes),
+            id=LOCAL_JOB_ID,
+            name="TMS LOCAL trip+GPS API sync",
+            max_instances=1,      # never run two ticks concurrently
+            coalesce=True,        # collapse missed ticks into one
+            replace_existing=True,
+        )
+        logger.info("LOCAL trip sync scheduled every %d min", minutes)
+    else:
+        if sched.get_job(LOCAL_JOB_ID):
+            sched.remove_job(LOCAL_JOB_ID)
+        logger.info("LOCAL trip sync not scheduled (enabled=%s ready=%s)",
+                    settings.TMS_LOCAL_SYNC_ENABLED, settings.TMS_LOCAL_SYNC_READY)
 
 
 def _ensure_scheduler() -> BackgroundScheduler:
@@ -86,6 +125,10 @@ def apply_config(enabled: bool, interval_minutes: int) -> None:
                 sched.remove_job(jid)
         logger.info("TMS sync + waypoint schedule removed (disabled)")
 
+    # The local feed is scheduled on its own terms, inside this call so there
+    # is a single entry point, but NOT gated on the zonal `enabled` above.
+    apply_local_config()
+
 
 def stop_scheduler() -> None:
     global _scheduler
@@ -95,8 +138,12 @@ def stop_scheduler() -> None:
         logger.info("BackgroundScheduler stopped")
 
 
-def get_next_run_time() -> str | None:
+def get_next_run_time(job_id: str = JOB_ID) -> str | None:
     if _scheduler is None:
         return None
-    job = _scheduler.get_job(JOB_ID)
+    job = _scheduler.get_job(job_id)
     return job.next_run_time.isoformat() if job and job.next_run_time else None
+
+
+def get_local_next_run_time() -> str | None:
+    return get_next_run_time(LOCAL_JOB_ID)

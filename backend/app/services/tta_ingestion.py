@@ -563,7 +563,7 @@ def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> dict:
     # Both derived from the actual arrival only — see trip_metrics. The same
     # no-arrival condition already sets eta_data_status='eta_data_unavailable'.
     duration, avg_speed = journey_metrics(trip_start, ata_in, trip_km)
-    eta_met, eta_delay = eta_outcome(ata_in, trip_eta)
+    eta_met, eta_delay = eta_outcome(ata_in, trip_eta, trip_start)
 
     row = {
         "dispatch_entry_no": str(trip_row["i_trip_no"]),
@@ -720,10 +720,18 @@ def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = Tr
                 # 4. Legacy sync — the trip shows up in Trips/Routes/Drivers
                 #    exactly like the Excel/CSV migration path
                 try:
-                    touched = _sync_legacy_trip(cur, trip_row, metrics_row)
-                    for k, vals in touched.items():
-                        affected[k].update(v for v in vals if v)
-                    summary["legacy_trips_synced"] += 1
+                    # ZONAL only. The legacy Family-A schema (trips /
+                    # locations / customers / *_summary) has no scope column,
+                    # so a mirrored LOCAL trip is unfilterable there: 529
+                    # intra-plant hops a day would blend into every legacy KPI
+                    # -- the main Dashboard, /trips, the partner pages -- with
+                    # no way to separate them. The design spec puts that whole
+                    # stack out of scope for exactly this reason.
+                    if trip_row.get("s_trip_scope") == "ZONAL":
+                        touched = _sync_legacy_trip(cur, trip_row, metrics_row)
+                        for k, vals in touched.items():
+                            affected[k].update(v for v in vals if v)
+                        summary["legacy_trips_synced"] += 1
                 except Exception as e:
                     summary["errors"].append(f"Legacy sync failed for trip {trip_no}: {e}")
                     logger.exception("Legacy sync failed for trip %s", trip_no)

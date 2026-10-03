@@ -5,8 +5,10 @@ kind of record as the zonal ttaReport feed but names seven fields differently
 and glues codes into four dimension strings. Rather than a second mapper that
 could drift from map_trip_row, this module ADDS aliases from the local's own
 key names onto the names map_trip_row and map_metrics_row already understand,
-and lets them do the work. All original feed keys are preserved alongside their
-canonical aliases, so raw_json stays a faithful record of what the feed sent.
+and lets them do the work. Renamed keys are preserved alongside their canonical aliases. The four CODED
+fields cannot be -- the split writes back to the feed's own key name -- so the
+untouched record is stashed under `_feed_original`, and that is what keeps
+raw_json a faithful copy of what the feed sent.
 
 Two things are decided here and nowhere else:
 
@@ -65,11 +67,20 @@ def normalize_local_trip(raw: dict, status: str = "C",
         if local_key in raw:
             out[canonical] = raw[local_key]
 
+    # The split OVERWRITES the feed's own key for all four of these
+    # (name_key == local_key: "transporter" -> "transporter"), because that is
+    # the name map_trip_row reads. So the original "SIDHU TRAILOR SERVICE
+    # ( 0000015806 )" was destroyed before map_metrics_row built raw_json from
+    # this dict -- raw_json was not the faithful record the docstring claims.
+    # Stash the untouched record so it survives serialisation.
+    original = dict(raw or {})
     for local_key, (name_key, code_key) in _CODED.items():
         if local_key in raw:
             name, code = split_code(raw.get(local_key))
             out[name_key] = name
             out[code_key] = code
+    if original:
+        out["_feed_original"] = original
 
     # ata_time is the arrival and the close stamp. Local has no equivalent of
     # zonal's trip_closing_dt, and delivery_date must never stand in for it.

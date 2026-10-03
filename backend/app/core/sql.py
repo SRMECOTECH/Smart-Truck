@@ -42,3 +42,20 @@ def and_where(*fragments: tuple[str, list]) -> tuple[str, list]:
     if not clauses:
         return "", []
     return "WHERE " + " AND ".join(clauses), params
+
+
+# The `trips` table — and every summary built from it — holds ZONAL (long-haul)
+# trips only; the local feed lives in tta_trips alone (tta_ingestion.py). The
+# endpoints reading it take `trip_scope` so a caller can ask for the same
+# population everywhere: ZONAL (the default) is served, anything else gets a
+# 400 naming the endpoints that do cover local trips.
+ZONAL_ONLY_NOTE = ("Covers ZONAL (long-haul) trips only; local-feed trips are not in this "
+                   "store. For local or all trips use /tta/dashboard/group?by=...&trip_scopes=... "
+                   "or /tta/dashboard/records.")
+
+
+def zonal_trip_scope(trip_scope: str = "") -> None:
+    """FastAPI dependency: accept trip_scope=ZONAL (or none), refuse the rest."""
+    from fastapi import HTTPException
+    if trip_scope and trip_scope.strip().upper() != "ZONAL":
+        raise HTTPException(400, f"trip_scope={trip_scope!r} is not available here. {ZONAL_ONLY_NOTE}")

@@ -9,11 +9,13 @@ export interface TTAFilters {
   vehicleCategories: string[];
   ownMarket: string[];
   consignors: string[];
+  /** Which feed a trip came from: 'ZONAL' | 'LOCAL'. */
+  tripScopes: string[];
 }
 
 export const EMPTY_FILTERS: TTAFilters = {
   dateFrom: '', dateTo: '', transporters: [], destinations: [],
-  vehicleCategories: [], ownMarket: [], consignors: [],
+  vehicleCategories: [], ownMarket: [], consignors: [], tripScopes: [],
 };
 
 /** Multi-values travel as ||-separated strings (names may contain commas). */
@@ -26,6 +28,7 @@ export function filtersToParams(f: TTAFilters): Record<string, string> {
   if (f.vehicleCategories.length) p.vehicle_categories = f.vehicleCategories.join('||');
   if (f.ownMarket.length) p.own_market = f.ownMarket.join('||');
   if (f.consignors.length) p.consignors = f.consignors.join('||');
+  if (f.tripScopes.length) p.trip_scopes = f.tripScopes.join('||');
   return p;
 }
 
@@ -38,6 +41,7 @@ export interface DashboardMeta {
   vehicle_categories: string[];
   consignors: string[];
   own_market: string[];
+  trip_scopes: string[];
 }
 
 export interface KPIBlock {

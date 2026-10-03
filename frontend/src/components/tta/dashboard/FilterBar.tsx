@@ -9,7 +9,8 @@ export default function FilterBar() {
   const active =
     filters.transporters.length + filters.destinations.length +
     filters.vehicleCategories.length + filters.ownMarket.length +
-    filters.consignors.length + (filters.dateFrom ? 1 : 0) + (filters.dateTo ? 1 : 0);
+    filters.consignors.length + filters.tripScopes.length +
+    (filters.dateFrom ? 1 : 0) + (filters.dateTo ? 1 : 0);
 
   return (
     <div className="bg-gray-900 border border-gray-800 rounded-xl px-4 py-3 mb-6 relative z-[1100]">
@@ -38,6 +39,14 @@ export default function FilterBar() {
         <MultiSelect label="Consignor" options={meta?.consignors ?? []}
           selected={filters.consignors}
           onChange={v => setFilters({ ...filters, consignors: v })} />
+        {/* Rendered only once both feeds are present. On an account with a
+            single feed the control would be a dropdown with one option that
+            can only ever narrow to everything. */}
+        {(meta?.trip_scopes?.length ?? 0) > 1 && (
+          <MultiSelect label="Trip scope" options={meta?.trip_scopes ?? []}
+            selected={filters.tripScopes}
+            onChange={v => setFilters({ ...filters, tripScopes: v })} />
+        )}
         {active > 0 && (
           <button onClick={reset}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-gray-400 hover:text-red-400 border border-gray-700 bg-gray-800">
