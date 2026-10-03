@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from backend.app.services import route_insights
-from backend.app.services.route_insights import lane_analysis, lane_baseline, lane_trips
+from backend.app.services.route_insights import classify_halts, lane_analysis, lane_baseline, lane_trips
 from backend.app.services.trip_route import line_haul, summarize_route
 
 
@@ -109,6 +109,8 @@ def _trips(carrier, scope, n, transit_h, start, **extra):
 
 def test_lane_ranks_carriers_and_grades_each_feed_against_its_own_baseline(monkeypatch):
     monkeypatch.setattr(route_insights, "_fence_origin_minutes", lambda conn, ids: {})
+    monkeypatch.setattr(route_insights, "_load_halts",
+                        lambda conn, win: (pd.DataFrame(), set(), pd.DataFrame()))
     hist, win = datetime(2026, 8, 1), datetime(2026, 9, 2)
     rows = (_trips("HIST", "ZONAL", 40, [10.0], hist)          # ZONAL baseline: 10 h
             + _trips("HIST", "LOCAL", 40, [2.0], hist)         # LOCAL baseline: 2 h
@@ -126,3 +128,34 @@ def test_lane_ranks_carriers_and_grades_each_feed_against_its_own_baseline(monke
     assert by["SLOW"]["dest_detention_breach_pct"] == 100.0
     assert res["best"] == "FAST" and res["worst"] == "SLOW"
     assert res["overview"]["graded_trips"] == 30
+
+
+def test_unusual_halts_skip_known_places_short_stops_and_ordinary_night_rests():
+    dept = datetime(2026, 9, 10, 6)
+    win = pd.DataFrame({"trip_id": [1, 2, 3, 4], "transporter": ["A", "B", "C", "D"],
+                        "dept_dt": [dept] * 4, "ata_dt": [dept + timedelta(hours=40)] * 4})
+    dest = (23.30, 85.30)
+
+    def halt(trip, h, minutes, lat, lng, wpnt_mt):
+        return {"i_trip_no": trip, "s_asset_id": "V", "dt_start": dept + timedelta(hours=h),
+                "dt_end": dept + timedelta(hours=h, minutes=minutes), "d_duration_min": minutes,
+                "i_hour": (6 + h) % 24, "d_lat": lat, "d_long": lng, "s_wpnt": "X", "i_wpnt_mt": wpnt_mt}
+
+    stops = pd.DataFrame([
+        halt(1, 2, 240, 22.90, 86.00, 150),      # long, but at a named node -> known place
+        halt(1, 5, 240, 23.301, 85.301, 9000),   # long, isolated, but 150 m from the destination
+        halt(1, 8, 20, 22.95, 86.05, 9000),      # isolated but short
+        halt(1, 10, 240, 23.05, 85.80, 9000),    # long + isolated, daytime -> UNUSUAL
+        # 7 h night rest at 23:00 in a lay-by three trips use -> ordinary
+        halt(2, 17, 420, 23.10, 85.70, 9000), halt(3, 17, 420, 23.1001, 85.7001, 9000),
+        halt(4, 17, 420, 23.1002, 85.7002, 9000),
+        halt(1, 17, 420, 23.20, 85.50, 9000),    # same night rest, alone on an empty road -> UNUSUAL
+        halt(1, 18, 2300, 23.1003, 85.7003, 9000),  # 38 h from 00:00 at the busy lay-by: no 'sleep' excuse
+        halt(1, 50, 300, 23.00, 85.90, 9000),    # after arrival: not a route halt at all
+    ])
+    s = classify_halts(stops, win, origin_pt=(22.80, 86.10), dest_pt=dest)
+
+    assert len(s) == 9                                   # the post-arrival halt is dropped
+    unusual = s[s["unusual"]]
+    assert sorted(zip(unusual["i_trip_no"], unusual["d_duration_min"])) == [(1, 240), (1, 420), (1, 2300)]
+    assert set(s.loc[s["d_duration_min"] == 420, "halt_type"]) == {"Night rest"}

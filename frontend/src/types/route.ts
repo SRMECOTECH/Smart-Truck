@@ -89,6 +89,14 @@ export interface LaneStats {
   running_speed_kmph: number | null;
   driving_trips: number;
   driving_excluded: number;
+  halt_trips: number;
+  stops_per_trip: number | null;
+  stops_per_100km: number | null;
+  avg_halt_minutes: number | null;
+  halt_hours_per_trip: number | null;
+  unusual_halts: number;
+  unusual_per_100_trips: number | null;
+  unusual_hours_per_trip: number | null;
   avg_km: number | null;
   gps_uptime: number | null;
 }
@@ -100,6 +108,37 @@ export interface LaneTransporter extends LaneStats {
   rank: number | null;
   qualified: boolean;
   share_pct: number;
+  unusual_index: number | null;
+}
+
+export interface UnusualHalt {
+  trip_id: number;
+  vehicle: string | null;
+  transporter: string | null;
+  start: string;
+  end: string;
+  minutes: number;
+  halt_type: string;
+  near: string | null;
+  near_km: number | null;
+  lat: number;
+  lng: number;
+  progress_pct: number | null;
+  other_trips_here: number;
+  recurring: boolean;
+}
+
+export interface LaneHalts {
+  origin_point: [number, number] | null;
+  destination_point: [number, number] | null;
+  unusual_threshold_min: number | null;
+  facility_radius_m: number | null;
+  mix: { type: string; halts: number; minutes: number; share_pct: number | null }[];
+  by_hour: { hour: number; minutes_per_trip: number }[];
+  by_hour_carrier: Record<string, number[]>;
+  unusual: UnusualHalt[];
+  unusual_total: number;
+  unusual_recurring: number;
 }
 
 export interface LaneAnalysis {
@@ -107,6 +146,7 @@ export interface LaneAnalysis {
   window: { date_from: string; date_to: string };
   baselines: Record<string, LaneBaseline>;
   overview: LaneStats & { transporters: number };
+  halts: LaneHalts;
   transporters: LaneTransporter[];
   best: string | null;
   worst: string | null;

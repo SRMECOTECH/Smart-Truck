@@ -6,22 +6,27 @@ import PageContainer from '../components/layout/PageContainer';
 import KPICard from '../components/ui/KPICard';
 import ChartCard from '../components/ui/ChartCard';
 import Spinner from '../components/ui/Spinner';
+import HaltMap from '../components/routes/HaltMap';
 import { useApi } from '../hooks/useApi';
 import { getLane } from '../services/routes';
 import { formatNumber, formatPercent, formatDuration, formatDistance, formatSpeed, rateKpiColor, rateTextClass } from '../lib/formatters';
 import type { LaneAnalysis, LaneStats } from '../types/route';
 
-type Tab = 'overview' | 'transporters' | 'delay';
+type Tab = 'overview' | 'transporters' | 'delay' | 'stops' | 'halts';
 const TABS: { key: Tab; label: string }[] = [
   { key: 'overview', label: 'Overview' },
   { key: 'transporters', label: 'Transporters' },
   { key: 'delay', label: 'Delay & Detention' },
+  { key: 'stops', label: 'Stops & Driving' },
+  { key: 'halts', label: 'Unusual Halts' },
 ];
 
 const METRIC_LABEL: Record<string, string> = {
   transit_index: 'transit index', on_time_pct: 'on time', transit_index_spread: 'consistency',
   median_dest_detention_hours: 'destination detention', gps_uptime: 'GPS uptime',
+  unusual_per_100_trips: 'unusual halts',
 };
+const HALT_COLORS = ['#ef4444', '#f59e0b', '#8b5cf6', '#3b82f6', '#06b6d4', '#10b981', '#6b7280'];
 const hrs = (h: number | null | undefined) => formatDuration(h == null ? null : h * 60);
 const idx = (v: number | null | undefined) => (v == null ? '—' : `${v.toFixed(2)}×`);
 const input = 'px-2 py-1 bg-gray-800 border border-gray-700 rounded-lg text-xs text-white focus:outline-none focus:border-blue-500/50';
@@ -42,6 +47,8 @@ const COMPARE: { label: string; get: (s: LaneStats) => string; n?: (s: LaneStats
   { label: 'Stopped per trip', get: s => hrs(s.stoppage_hours_per_trip), n: s => s.driving_trips },
   { label: 'Stop ratio', get: s => formatPercent(s.stop_ratio_pct), n: s => s.driving_trips },
   { label: 'Running speed', get: s => formatSpeed(s.running_speed_kmph), n: s => s.driving_trips },
+  { label: 'Route halts per trip', get: s => s.stops_per_trip?.toFixed(1) ?? '—', n: s => s.halt_trips },
+  { label: 'Unusual halts per 100 trips', get: s => s.unusual_per_100_trips?.toFixed(1) ?? '—', n: s => s.halt_trips },
   { label: 'Avg distance', get: s => formatDistance(s.avg_km) },
 ];
 
@@ -59,6 +66,7 @@ export default function RouteDetail() {
   const [to, setTo] = useState('');
   const [scope, setScope] = useState('');
   const [carrier, setCarrier] = useState('');
+  const [haltSel, setHaltSel] = useState<number | null>(null);
 
   const { data, loading, error } = useApi<LaneAnalysis>(
     () => getLane({ origin: o, destination: d, date_from: from, date_to: to, trip_scope: scope }),
@@ -176,7 +184,7 @@ export default function RouteDetail() {
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
-                  {['#', 'Grade', 'Transporter', 'Trips', 'Share', 'Median transit', 'Transit index', 'On time', 'Spread (P90−P50)', 'Dest. detention', 'GPS uptime', 'Score'].map(h =>
+                  {['#', 'Grade', 'Transporter', 'Trips', 'Share', 'Median transit', 'Transit index', 'On time', 'Spread (P90−P50)', 'Dest. detention', 'Unusual / 100', 'GPS uptime', 'Score'].map(h =>
                     <th key={h} className={`px-3 py-2 ${h === 'Transporter' ? 'text-left' : 'text-right'}`}>{h}</th>)}
                 </tr></thead>
                 <tbody>
@@ -193,6 +201,7 @@ export default function RouteDetail() {
                       <td className="px-3 py-2 text-right"><span className={rateTextClass(t.on_time_pct)}>{formatPercent(t.on_time_pct)}</span></td>
                       <td className="px-3 py-2 text-right text-gray-300">{hrs(t.transit_spread_hours)}</td>
                       <td className="px-3 py-2 text-right text-gray-300">{hrs(t.median_dest_detention_hours)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{t.unusual_per_100_trips?.toFixed(1) ?? '—'}</td>
                       <td className="px-3 py-2 text-right text-gray-300">{formatPercent(t.gps_uptime)}</td>
                       <td className="px-3 py-2 text-right text-white font-medium">{t.score ?? '—'}</td>
                     </tr>
@@ -268,6 +277,154 @@ export default function RouteDetail() {
           </ChartCard>
         </div>
       )}
+
+      {tab === 'stops' && (() => {
+        const s = sel ?? ov;
+        const carrierHours = sel ? data.halts.by_hour_carrier[sel.name] : null;
+        const hourData = data.halts.by_hour.map(h => ({
+          hour: h.hour, lane: h.minutes_per_trip, ...(carrierHours ? { carrier: carrierHours[h.hour] } : {}) }));
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="lg:col-span-2 grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <KPICard label={`Halts per trip${sel ? ` · ${sel.name}` : ''}`} value={s.stops_per_trip?.toFixed(1) ?? '—'} icon={Hash} color="blue"
+                info={{ what: 'Standstills of 10 min or more between dispatch and arrival, per arrived trip that has GPS.', formula: 'route halts / trips with stop data' }} />
+              <KPICard label="Halts per 100 km" value={s.stops_per_100km?.toFixed(1) ?? '—'} icon={Gauge} color="purple"
+                info={{ what: 'Route halts per 100 km of the trip\'s own GPS line-haul distance.' }} />
+              <KPICard label="Average halt" value={formatDuration(s.avg_halt_minutes)} icon={Clock} color="amber" />
+              <KPICard label="Halted per trip" value={hrs(s.halt_hours_per_trip)} icon={AlertTriangle} color="cyan"
+                info={{ what: 'Total route-halt time per trip, from GPS stop events (not the provider\'s stoppage minutes).' }} />
+            </div>
+
+            <ChartCard title="Halt mix" explain="Share of route-halt minutes by type — the same taxonomy as the trip page (night rest = 6 h+ starting 20:00–05:59).">
+              <ResponsiveContainer width="100%" height={260}>
+                <BarChart layout="vertical" data={data.halts.mix} margin={{ left: 20 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
+                  <XAxis type="number" stroke="#6b7280" fontSize={11} unit="%" />
+                  <YAxis type="category" dataKey="type" stroke="#6b7280" fontSize={11} width={120} />
+                  <Tooltip contentStyle={{ background: '#111827', border: '1px solid #374151' }}
+                    formatter={(v?: number, _n?: unknown, p?: any) => [`${v ?? 0}% · ${p?.payload?.halts} halts`, 'Share of minutes']} />
+                  <Bar isAnimationActive={false} dataKey="share_pct" fill="#8b5cf6" />
+                </BarChart>
+              </ResponsiveContainer>
+            </ChartCard>
+
+            <ChartCard title="When trucks halt" explain={`Halt minutes per trip by hour the halt began${sel ? ` — lane vs ${sel.name}` : ' (pick a transporter above to compare)'}.`}>
+              <ResponsiveContainer width="100%" height={260}>
+                <BarChart data={hourData}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
+                  <XAxis dataKey="hour" stroke="#6b7280" fontSize={11} />
+                  <YAxis stroke="#6b7280" fontSize={11} unit=" m" />
+                  <Tooltip contentStyle={{ background: '#111827', border: '1px solid #374151' }} />
+                  <Legend />
+                  <Bar isAnimationActive={false} dataKey="lane" name="Lane" fill="#3b82f6" />
+                  {carrierHours && <Bar isAnimationActive={false} dataKey="carrier" name={sel!.name} fill="#f59e0b" />}
+                </BarChart>
+              </ResponsiveContainer>
+            </ChartCard>
+
+            <ChartCard title="Driving pattern by transporter" className="lg:col-span-2"
+              explain={localOnly ? 'The LOCAL feed does not report moving/stopped time; halts above come from GPS stop events instead.'
+                : `Provider moving/stopped minutes, only on trips where they add up to the transit time (±30 min); ${ov.driving_excluded} trips excluded.`}>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                    {['Transporter', 'Driving / trip', 'Stopped / trip', 'Stop ratio', 'Running speed', 'Halts / trip', 'Halts / 100 km', 'Avg halt'].map(h =>
+                      <th key={h} className={`px-3 py-2 ${h === 'Transporter' ? 'text-left' : 'text-right'}`}>{h}</th>)}
+                  </tr></thead>
+                  <tbody>
+                    {[{ ...ov, name: 'Lane' }, ...data.transporters].map(t => (
+                      <tr key={t.name} className={`border-b border-gray-800/50 ${t.name === 'Lane' ? 'font-medium' : ''} ${t.name === carrier ? 'bg-blue-900/30' : ''}`}>
+                        <td className="px-3 py-2 text-gray-200">{t.name}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{hrs(t.driving_hours_per_trip)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{hrs(t.stoppage_hours_per_trip)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatPercent(t.stop_ratio_pct)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatSpeed(t.running_speed_kmph)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{t.stops_per_trip?.toFixed(1) ?? '—'}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{t.stops_per_100km?.toFixed(1) ?? '—'}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatDuration(t.avg_halt_minutes)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </ChartCard>
+          </div>
+        );
+      })()}
+
+      {tab === 'halts' && (() => {
+        const h = data.halts;
+        const list = carrier ? h.unusual.filter(u => u.transporter === carrier) : h.unusual;
+        return (
+          <div className="grid grid-cols-1 gap-6">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <KPICard label="Unusual halts" value={formatNumber(h.unusual_total)} icon={AlertTriangle} color="red" />
+              <KPICard label="Per 100 trips" value={ov.unusual_per_100_trips?.toFixed(1) ?? '—'} icon={Hash} color="amber" />
+              <KPICard label="Hours per trip" value={hrs(ov.unusual_hours_per_trip)} icon={Clock} color="purple" />
+              <KPICard label="At recurring spots" value={h.unusual_total ? `${Math.round(100 * h.unusual_recurring / h.unusual_total)}%` : '—'} icon={Truck} color="cyan"
+                info={{ what: 'Unusual halts at a place three or more lane trips also stop (a staging point or yard) — long there, but a different story from a lone stop on an empty road.' }} />
+            </div>
+
+            <ChartCard title={`Where${carrier ? ` · ${carrier}` : ''}`}
+              explain={`Unusual = between dispatch and arrival, not within 400 m of a named place or ${h.facility_radius_m ?? 3000} m of the origin/destination, at least ${formatDuration(h.unusual_threshold_min)} (P90 of this lane's non-night halts, minimum 1 h), and not a night rest at a spot other lane trips use. Red = lone spot, amber = recurring spot. Click a pin or row.`}>
+              {h.unusual_total === 0
+                ? <p className="text-sm text-gray-500 py-8 text-center">No unusual halts in this window. On short city lanes most halts fall inside the plants themselves.</p>
+                : <HaltMap halts={list} origin={h.origin_point} destination={h.destination_point} selected={haltSel} onSelect={setHaltSel} />}
+            </ChartCard>
+
+            {h.unusual_total > 0 && (
+              <ChartCard title="Unusual halts — facts" explain={`Longest first${h.unusual.length < h.unusual_total ? `; showing ${h.unusual.length} of ${h.unusual_total}` : ''}.`}>
+                <div className="overflow-x-auto max-h-[480px] overflow-y-auto">
+                  <table className="w-full text-sm">
+                    <thead className="sticky top-0 bg-gray-900"><tr className="border-b border-gray-800 text-xs text-gray-400">
+                      {['Transporter', 'Vehicle', 'Trip', 'Start', 'Duration', 'Type', 'Nearest place', 'Into trip', 'Other trips here'].map(c =>
+                        <th key={c} className={`px-3 py-2 ${['Duration', 'Into trip', 'Other trips here'].includes(c) ? 'text-right' : 'text-left'}`}>{c}</th>)}
+                    </tr></thead>
+                    <tbody>
+                      {list.map((u, i) => (
+                        <tr key={`${u.trip_id}-${u.start}`} onClick={() => setHaltSel(i)}
+                          className={`border-b border-gray-800/50 cursor-pointer ${i === haltSel ? 'bg-blue-900/30' : 'hover:bg-gray-800/50'}`}>
+                          <td className="px-3 py-2 text-gray-200">{u.transporter}</td>
+                          <td className="px-3 py-2 text-gray-300">{u.vehicle}</td>
+                          <td className="px-3 py-2 text-gray-400">{u.trip_id}</td>
+                          <td className="px-3 py-2 text-gray-400">{u.start}</td>
+                          <td className="px-3 py-2 text-right text-gray-200">{formatDuration(u.minutes)}</td>
+                          <td className="px-3 py-2 text-gray-300">{u.halt_type}</td>
+                          <td className="px-3 py-2 text-gray-300">{u.near_km != null ? `${u.near_km} km from ` : ''}{u.near ?? '—'}</td>
+                          <td className="px-3 py-2 text-right text-gray-300">{u.progress_pct != null ? `${u.progress_pct}%` : '—'}</td>
+                          <td className="px-3 py-2 text-right"><span style={{ color: u.recurring ? HALT_COLORS[1] : HALT_COLORS[0] }}>{u.other_trips_here}</span></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </ChartCard>
+            )}
+
+            <ChartCard title="Unusual halts by transporter" explain="Index = the carrier's rate ÷ the lane rate; above 1.5 is flagged.">
+              <table className="w-full text-sm">
+                <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                  {['Transporter', 'Trips with GPS', 'Unusual halts', 'Per 100 trips', 'Hours per trip', 'Index'].map(c =>
+                    <th key={c} className={`px-3 py-2 ${c === 'Transporter' ? 'text-left' : 'text-right'}`}>{c}</th>)}
+                </tr></thead>
+                <tbody>
+                  {[...data.transporters].sort((a, b) => (b.unusual_per_100_trips ?? -1) - (a.unusual_per_100_trips ?? -1)).map(t => (
+                    <tr key={t.name} onClick={() => setCarrier(t.name === carrier ? '' : t.name)}
+                      className={`border-b border-gray-800/50 cursor-pointer ${t.name === carrier ? 'bg-blue-900/30' : 'hover:bg-gray-800/50'}`}>
+                      <td className="px-3 py-2 text-gray-200">{t.name}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{formatNumber(t.halt_trips)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{formatNumber(t.unusual_halts)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{t.unusual_per_100_trips?.toFixed(1) ?? '—'}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{hrs(t.unusual_hours_per_trip)}</td>
+                      <td className={`px-3 py-2 text-right ${(t.unusual_index ?? 0) > 1.5 ? 'text-red-400 font-medium' : 'text-gray-300'}`}>{idx(t.unusual_index)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </ChartCard>
+          </div>
+        );
+      })()}
     </PageContainer>
   );
 }

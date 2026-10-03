@@ -2414,6 +2414,37 @@ polyline(trip)    = Douglas-Peucker (shapely) at 100 m in a local metric plane
 - First real finding, JAMSHEDPUR → GAMHARIA (16–30 Sep): trucks arriving at 20:00–22:00 wait a
   median **14–19 h** to unload, against 1–7 h for daytime arrivals.
 
+#### Phase 2 — halts and unusual halts *(2026-10-03)*
+
+Route halts = `gps_stop_events` that start between `dt_trip_start` and `dt_trip_ata`, typed
+with the trip page's `_classify_stop`. **Unusual** = all of:
+
+1. **not at a known place**: > 400 m from the nearest named node (`i_wpnt_mt`) and outside the
+   facility radius of the lane's origin/destination point (median first/last point of the
+   line-haul route traces). Radius = min(3 km, ¼ of the origin–destination distance);
+2. **long**: ≥ max(60 min, P90 of the lane's halts *other than* night rests);
+3. **not an ordinary night rest**: a night rest ≤ 10 h is excused only where 3+ lane trips stop.
+
+Why the rule reads this way *(measured 2026-10-03)*:
+
+- **`s_place_class` is unusable for this today:** 167,938 of 178,234 stop events (94%) are
+  `unclassified` — the classifier has not run since the archive replay, and its facility anchors
+  carry KPI 7 / B1's truncated-trail error. Known-place is decided per lane at query time.
+- **Most halts are not route halts.** On CRM BARA 5,853 of 12,040 halts start before dispatch
+  and 1,578 after arrival; only the in-haul ones count.
+- **Night rests inflate a plain P90.** On long hauls the 6–7 h night rests set the bar so high
+  that a 4 h daytime stop on an empty road never registers — hence P90 over non-night halts.
+- **The taxonomy's "Night rest" has no ceiling** (any 6 h+ night start), so a 38 h halt was
+  being excused as sleep; capped at 10 h.
+- **Short city lanes legitimately have ~no unusual halts:** on CRM BARA 1,898 of 2,212 route
+  halts sit within 500 m of an endpoint — the waiting happens inside the plants.
+- **Long hauls are dominated by multi-day waits at staging points.** JAMSHEDPUR → RUDRAPUR,
+  Aug–Sep: 190 unusual halts on 96 trips, 124 of them at spots 3+ lane trips use (median 9 h),
+  52 over 12 h. These are labelled *recurring* rather than hidden.
+
+Ranking gains its 10% unusual-halts axis (`unusual_per_100_trips`, lower is better); per-carrier
+`unusual_index` = carrier rate ÷ lane rate, flagged above 1.5.
+
 ---
 
 ## Maintaining this file
