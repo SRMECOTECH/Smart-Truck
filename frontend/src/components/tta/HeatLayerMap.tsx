@@ -2,9 +2,10 @@ import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet.heat';
 import 'leaflet/dist/leaflet.css';
+import { addBaseTiles } from '../../lib/mapTiles';
 
 /**
- * India-wide GPS density heatmap (leaflet.heat over dark CARTO tiles).
+ * India-wide GPS density heatmap (leaflet.heat over the shared basemap, lib/mapTiles).
  * cells: [lat, lng, intensity 0..1]. sqrt-boosted intensity + glow markers
  * on the hottest cells so sparse data still reads clearly.
  * Ctrl+scroll (or +/- buttons) to zoom.
@@ -27,10 +28,7 @@ export default function HeatLayerMap({ cells, height = 520 }: {
       fadeAnimation: false,
       markerZoomAnimation: false,
     }).setView([22.8, 80.5], 5); // India
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap &copy; CARTO',
-    }).addTo(map);
+    addBaseTiles(map);
 
     if (cells.length > 0) {
       // sqrt boost: low-weight cells stay visible instead of vanishing

@@ -35,6 +35,9 @@ export default defineConfig(({ mode }) => {
     define: {
       'import.meta.env.VITE_API_URL': JSON.stringify(apiUrl),
       'import.meta.env.VITE_ML_URL': JSON.stringify(mlUrl),
+      // Map basemap (src/lib/mapTiles.ts). Empty = the built-in default.
+      'import.meta.env.VITE_MAP_TILE_URL': JSON.stringify(pick('VITE_MAP_TILE_URL', '')),
+      'import.meta.env.VITE_MAP_TILE_ATTRIBUTION': JSON.stringify(pick('VITE_MAP_TILE_ATTRIBUTION', '')),
     },
   }
 })

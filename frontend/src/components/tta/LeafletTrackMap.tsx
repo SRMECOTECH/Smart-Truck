@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import { addBaseTiles } from '../../lib/mapTiles';
 
 export interface TrackPoint { lat: number; lng: number; moving: boolean }
 export interface HotZone {
@@ -21,7 +22,7 @@ const ZONE_COLORS: Record<string, string> = {
 };
 
 /**
- * Real map (dark CARTO tiles over OpenStreetMap) with the trip trace and
+ * Real map (the shared basemap, lib/mapTiles over OpenStreetMap) with the trip trace and
  * glowing stop hot-zones. Scroll-wheel zoom is OFF by default so casual
  * scrolling never hijacks the page — hold Ctrl (or use the +/- buttons).
  */
@@ -45,10 +46,7 @@ export default function LeafletTrackMap({ points, hotZones = [], height = 480 }:
       fadeAnimation: false,
       markerZoomAnimation: false,
     });
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap &copy; CARTO',
-    }).addTo(map);
+    addBaseTiles(map);
 
     // trace: split into runs of same motion state so stopped crawl shows amber
     let run: L.LatLngExpression[] = [];

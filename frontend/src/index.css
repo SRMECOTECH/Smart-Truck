@@ -79,3 +79,9 @@ body {
 .stagger-7 { animation-delay: 0.35s; }
 .stagger-8 { animation-delay: 0.4s; }
 .stagger-9 { animation-delay: 0.45s; }
+
+/* Darkened OpenStreetMap basemap (src/lib/mapTiles.ts default). Inverting then
+   rotating hue back keeps water blue-ish and roads readable on the dark UI. */
+.map-tiles-dark {
+  filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9) saturate(0.6);
+}

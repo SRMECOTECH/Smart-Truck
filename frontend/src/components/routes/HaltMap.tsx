@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import { addBaseTiles } from '../../lib/mapTiles';
 import type { UnusualHalt } from '../../types/route';
 
 /**
@@ -33,8 +34,7 @@ export default function HaltMap({ halts, origin, destination, selected, onSelect
     if (!ref.current) return;
     const map = L.map(ref.current, { scrollWheelZoom: false, preferCanvas: true,
       zoomAnimation: false, fadeAnimation: false, markerZoomAnimation: false }).setView([22.8, 82.5], 5);
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      maxZoom: 19, attribution: '&copy; OpenStreetMap &copy; CARTO' }).addTo(map);
+    addBaseTiles(map);
     mapRef.current = map;
     layerRef.current = L.layerGroup().addTo(map);
     fittedFor.current = null;   // a new map (remount, StrictMode re-run) has not been fitted yet

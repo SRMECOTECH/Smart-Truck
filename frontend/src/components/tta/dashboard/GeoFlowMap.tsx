@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet.heat';
 import 'leaflet/dist/leaflet.css';
+import { addBaseTiles } from '../../../lib/mapTiles';
 import { metricColor } from '../../../lib/colorScales';
 
 export interface GeoPoint {
@@ -37,9 +38,7 @@ export default function GeoFlowMap({ origin, points, colorMetric, showArcs, show
       scrollWheelZoom: false, zoomControl: true, preferCanvas: true,
       zoomAnimation: false, fadeAnimation: false, markerZoomAnimation: false,
     }).setView([22.8, 82.5], 5);
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      maxZoom: 19, attribution: '&copy; OpenStreetMap &copy; CARTO',
-    }).addTo(map);
+    addBaseTiles(map);
 
     // colour scale bounds for the chosen metric
     const vals = points.map(p => p[colorMetric]).filter((v): v is number => v != null && isFinite(v));

@@ -1,10 +1,11 @@
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import { addBaseTiles } from '../../lib/mapTiles';
 import type { Hotspot } from '../../services/hotspots';
 
 /**
- * Hotspot cluster map (dark CARTO tiles, same basemap as HeatLayerMap).
+ * Hotspot cluster map (the shared basemap, lib/mapTiles, same basemap as HeatLayerMap).
  *
  * One circle per cluster: radius grows with stop count, colour with score.
  * The selected cluster gets a halo so the map and the table stay in sync.
@@ -49,10 +50,7 @@ export default function HotspotMap({
       markerZoomAnimation: false,
     }).setView([22.8, 82.5], 5);
 
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap &copy; CARTO',
-    }).addTo(map);
+    addBaseTiles(map);
 
     mapRef.current = map;
     layerRef.current = L.layerGroup().addTo(map);
