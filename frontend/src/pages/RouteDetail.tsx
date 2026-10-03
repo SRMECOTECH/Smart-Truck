@@ -1,119 +1,273 @@
-import { useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, MapPin, Clock, Target, Hash } from 'lucide-react';
+import { useState } from 'react';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
+import { ArrowLeft, Clock, Target, Hash, AlertTriangle, Truck, Gauge, Trophy, ThumbsDown } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import PageContainer from '../components/layout/PageContainer';
 import KPICard from '../components/ui/KPICard';
-import HeatmapGrid from '../components/charts/HeatmapGrid';
-import Badge from '../components/ui/Badge';
+import ChartCard from '../components/ui/ChartCard';
 import Spinner from '../components/ui/Spinner';
 import { useApi } from '../hooks/useApi';
-import { getRouteDetail } from '../services/routes';
-import { formatNumber, formatPercent, formatDuration, formatDistance, formatDateTime, formatSpeed, rateKpiColor, rateTextClass } from '../lib/formatters';
-import type { RouteDetail as RouteDetailType } from '../types/route';
+import { getLane } from '../services/routes';
+import { formatNumber, formatPercent, formatDuration, formatDistance, formatSpeed, rateKpiColor, rateTextClass } from '../lib/formatters';
+import type { LaneAnalysis, LaneStats } from '../types/route';
+
+type Tab = 'overview' | 'transporters' | 'delay';
+const TABS: { key: Tab; label: string }[] = [
+  { key: 'overview', label: 'Overview' },
+  { key: 'transporters', label: 'Transporters' },
+  { key: 'delay', label: 'Delay & Detention' },
+];
+
+const METRIC_LABEL: Record<string, string> = {
+  transit_index: 'transit index', on_time_pct: 'on time', transit_index_spread: 'consistency',
+  median_dest_detention_hours: 'destination detention', gps_uptime: 'GPS uptime',
+};
+const hrs = (h: number | null | undefined) => formatDuration(h == null ? null : h * 60);
+const idx = (v: number | null | undefined) => (v == null ? '—' : `${v.toFixed(2)}×`);
+const input = 'px-2 py-1 bg-gray-800 border border-gray-700 rounded-lg text-xs text-white focus:outline-none focus:border-blue-500/50';
+
+// Lane-vs-transporter comparison rows. `n` names the coverage count shown beside
+// a metric whose source is partial (plant time ~51%, fence detention ~1%).
+const COMPARE: { label: string; get: (s: LaneStats) => string; n?: (s: LaneStats) => number }[] = [
+  { label: 'Arrived trips', get: s => formatNumber(s.valid_trips) },
+  { label: 'Median transit', get: s => hrs(s.median_transit_hours) },
+  { label: 'P90 transit', get: s => hrs(s.p90_transit_hours) },
+  { label: 'On time vs baseline', get: s => formatPercent(s.on_time_pct), n: s => s.graded_trips },
+  { label: 'Avg delay when late', get: s => hrs(s.avg_delay_when_late_hours), n: s => s.late_trips },
+  { label: 'Plant time (gate-in → gate-out)', get: s => hrs(s.median_plant_hours), n: s => s.plant_n },
+  { label: 'Origin detention (gate-out → fence exit)', get: s => hrs(s.median_origin_fence_hours), n: s => s.origin_fence_n },
+  { label: 'Destination detention', get: s => hrs(s.median_dest_detention_hours), n: s => s.dest_detention_n },
+  { label: 'Detention breach rate', get: s => formatPercent(s.dest_detention_breach_pct), n: s => s.dest_detention_n },
+  { label: 'Driving per trip', get: s => hrs(s.driving_hours_per_trip), n: s => s.driving_trips },
+  { label: 'Stopped per trip', get: s => hrs(s.stoppage_hours_per_trip), n: s => s.driving_trips },
+  { label: 'Stop ratio', get: s => formatPercent(s.stop_ratio_pct), n: s => s.driving_trips },
+  { label: 'Running speed', get: s => formatSpeed(s.running_speed_kmph), n: s => s.driving_trips },
+  { label: 'Avg distance', get: s => formatDistance(s.avg_km) },
+];
 
 export default function RouteDetail() {
   const { origin, destination } = useParams<{ origin: string; destination: string }>();
   const navigate = useNavigate();
-  const decodedOrigin = decodeURIComponent(origin || '');
-  const decodedDest = decodeURIComponent(destination || '');
+  const o = decodeURIComponent(origin || '');
+  const d = decodeURIComponent(destination || '');
 
-  const { data, loading } = useApi<RouteDetailType>(
-    () => getRouteDetail(decodedOrigin, decodedDest),
-    [decodedOrigin, decodedDest]
+  // ?tab= deep-links a tab (shareable, and lets a headless check open it)
+  const [params, setParams] = useSearchParams();
+  const tab = (TABS.some(t => t.key === params.get('tab')) ? params.get('tab') : 'overview') as Tab;
+  const setTab = (t: Tab) => setParams(p => { p.set('tab', t); return p; }, { replace: true });
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [scope, setScope] = useState('');
+  const [carrier, setCarrier] = useState('');
+
+  const { data, loading, error } = useApi<LaneAnalysis>(
+    () => getLane({ origin: o, destination: d, date_from: from, date_to: to, trip_scope: scope }),
+    [o, d, from, to, scope]
   );
 
-  if (loading) return <Spinner />;
-  if (!data) return <p className="text-gray-500">Route not found</p>;
+  if (loading && !data) return <Spinner />;
+  if (error || !data) return <p className="text-gray-500">{error || 'Route not found'}</p>;
 
-  const s = data.summary;
+  const ov = data.overview;
+  const sel = data.transporters.find(t => t.name === carrier);
+  const localOnly = Object.keys(data.lane.scopes).length === 1 && data.lane.scopes.LOCAL != null;
 
   return (
     <PageContainer title="">
       <button onClick={() => navigate('/routes')} className="flex items-center gap-2 text-gray-400 hover:text-white mb-4 text-sm">
         <ArrowLeft className="w-4 h-4" /> Back to Routes
       </button>
-      <h1 className="text-2xl font-bold text-white mb-6">{decodedOrigin} → {decodedDest}</h1>
+      <h1 className="text-2xl font-bold text-white mb-1">{data.lane.origin} → {data.lane.destination}</h1>
+      <p className="text-xs text-gray-500 mb-4">
+        Data from {data.lane.first_trip} to {data.lane.last_trip} ·{' '}
+        {Object.entries(data.lane.scopes).map(([k, n]) => `${k} ${formatNumber(n)}`).join(' · ') || 'no trips in window'}
+      </p>
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <KPICard label="Trip Count" value={formatNumber(s.trip_count)} icon={Hash} color="blue" />
-        <KPICard label="Avg Duration" value={formatDuration(s.avg_duration_min)} icon={Clock} color="purple" />
-        <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate)} />
-        <KPICard label="Avg Distance" value={formatDistance(s.avg_distance_km)} icon={MapPin} color="cyan" />
+      {/* Filters: window (defaults to the backend's), feed, highlighted carrier */}
+      <div className="bg-gray-900 border border-gray-800 rounded-xl px-4 py-3 mb-4 flex items-center gap-3 flex-wrap text-xs text-gray-400">
+        <span>From</span>
+        <input type="date" className={input} value={from || data.window.date_from} onChange={e => setFrom(e.target.value)} />
+        <span>to</span>
+        <input type="date" className={input} value={to || data.window.date_to} onChange={e => setTo(e.target.value)} />
+        <select className={input} value={scope} onChange={e => setScope(e.target.value)}>
+          <option value="">Both feeds</option>
+          <option value="ZONAL">ZONAL</option>
+          <option value="LOCAL">LOCAL</option>
+        </select>
+        <select className={input} value={carrier} onChange={e => setCarrier(e.target.value)}>
+          <option value="">All transporters</option>
+          {data.transporters.map(t => <option key={t.name} value={t.name}>{t.name}</option>)}
+        </select>
+        {loading && <span className="text-blue-400">updating…</span>}
       </div>
 
-      {data.time_patterns.length > 0 && (
-        <div className="bg-gray-900 rounded-xl border border-gray-800 p-5 mb-6">
-          <h2 className="text-lg font-semibold text-white mb-4">Time Patterns</h2>
-          <HeatmapGrid data={data.time_patterns} valueKey="trip_count" label="Trip Volume by Hour & Day" />
-        </div>
+      <div className="flex gap-1 mb-5">
+        {TABS.map(t => (
+          <button key={t.key} onClick={() => setTab(t.key)}
+            className={`px-4 py-1.5 rounded-lg text-xs font-medium transition-colors ${tab === t.key
+              ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30' : 'text-gray-500 hover:text-gray-300'}`}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'overview' && (
+        <>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+            <KPICard label="Arrived Trips" value={`${formatNumber(ov.valid_trips)} / ${formatNumber(ov.trips)}`} icon={Hash} color="blue"
+              info={{ what: 'Trips that reached the destination, out of all trips that departed in the window.' }} />
+            <KPICard label="Median Transit" value={hrs(ov.median_transit_hours)} icon={Clock} color="purple"
+              info={{ what: 'Typical dispatch-to-arrival time on this lane.', formula: 'median(dt_trip_ata − dt_trip_start), arrived trips' }} />
+            <KPICard label="On Time vs Baseline" value={formatPercent(ov.on_time_pct)} icon={Target} color={rateKpiColor(ov.on_time_pct)}
+              info={{ what: 'Share of arrived trips at or under the lane baseline for their feed. The baseline is the P85 of the 90 days before this window, so this window cannot move its own yardstick. Not a contracted STD.',
+                      formula: 'count(transit ≤ baseline) / graded trips' }} />
+            <KPICard label="Avg Delay When Late" value={hrs(ov.avg_delay_when_late_hours)} icon={AlertTriangle} color="amber"
+              info={{ what: 'How far over the baseline late trips ran, on average.', formula: 'avg(transit − baseline | transit > baseline)' }} />
+          </div>
+
+          <ChartCard title="Baseline TAT per feed" explain="P85 of arrived-trip transit over the 90 days before the window. Each feed is graded against its own baseline.">
+            <div className="flex gap-4 flex-wrap">
+              {Object.entries(data.baselines).map(([k, b]) => (
+                <div key={k} className="bg-gray-800/60 rounded-lg px-4 py-3 min-w-56">
+                  <p className="text-xs text-gray-400">{k}</p>
+                  <p className="text-xl font-semibold text-white">{b.baseline_hours == null ? 'No baseline' : hrs(b.baseline_hours)}</p>
+                  <p className="text-xs text-gray-500">
+                    {b.confidence === 'none' ? `only ${b.trips} trips before ${b.grade_from}; needs 10`
+                      : `${b.confidence} confidence · ${formatNumber(b.trips)} trips · ${b.baseline_from} → ${b.grade_from}`}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </ChartCard>
+
+          <div className="mt-6">
+            <ChartCard title={sel ? `Lane vs ${sel.name}` : 'Lane summary'}
+              explain={localOnly ? 'The LOCAL feed does not report detention, moving/stopped time, distance or GPS uptime, so those rows stay empty on LOCAL-only lanes.'
+                : 'Pick a transporter above to compare it with the lane. n = trips the metric is measured on.'}>
+              <table className="w-full text-sm">
+                <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                  <th className="px-3 py-2 text-left">Metric</th>
+                  <th className="px-3 py-2 text-right">Lane</th>
+                  {sel && <th className="px-3 py-2 text-right">{sel.name}</th>}
+                </tr></thead>
+                <tbody>
+                  {COMPARE.map(row => (
+                    <tr key={row.label} className="border-b border-gray-800/50">
+                      <td className="px-3 py-2 text-gray-300">{row.label}</td>
+                      <td className="px-3 py-2 text-right text-gray-200">{row.get(ov)}{row.n && <span className="text-gray-600 text-xs"> n={row.n(ov)}</span>}</td>
+                      {sel && <td className="px-3 py-2 text-right text-gray-200">{row.get(sel)}{row.n && <span className="text-gray-600 text-xs"> n={row.n(sel)}</span>}</td>}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </ChartCard>
+          </div>
+        </>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-gray-900 rounded-xl border border-gray-800 p-5">
-          <h2 className="text-lg font-semibold text-white mb-4">Top Drivers on this Route</h2>
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-gray-800">
-                <th className="px-3 py-2 text-left text-xs text-gray-400">#</th>
-                <th className="px-3 py-2 text-left text-xs text-gray-400">Driver</th>
-                <th className="px-3 py-2 text-right text-xs text-gray-400">Trips</th>
-                <th className="px-3 py-2 text-right text-xs text-gray-400">Avg Duration</th>
-                <th className="px-3 py-2 text-right text-xs text-gray-400">ETA Rate</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.top_drivers.map((d, i) => (
-                <tr key={d.driver_id} onClick={() => navigate(`/drivers/${d.driver_id}`)}
-                  className="border-b border-gray-800/50 hover:bg-gray-800/50 cursor-pointer transition-colors">
-                  <td className="px-3 py-2 text-gray-500">{i + 1}</td>
-                  <td className="px-3 py-2 text-gray-200">{d.driver_name}</td>
-                  <td className="px-3 py-2 text-right text-gray-300">{formatNumber(d.trip_count)}</td>
-                  <td className="px-3 py-2 text-right text-gray-300">{formatDuration(d.avg_duration)}</td>
-                  <td className="px-3 py-2 text-right">
-                    <span className={rateTextClass(d.eta_rate)}>
-                      {formatPercent(d.eta_rate)}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-              {data.top_drivers.length === 0 && (
-                <tr><td colSpan={5} className="px-3 py-6 text-center text-gray-500">No driver data</td></tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+      {tab === 'transporters' && (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+            <KPICard label="Best on this lane" value={data.best || '—'} icon={Trophy} color="green" />
+            <KPICard label="Worst on this lane" value={data.worst || '—'} icon={ThumbsDown} color="red" />
+          </div>
+          <ChartCard title="Transporter ranking" icon={Truck}
+            explain={`Score 0–100 from percentile ranks among this lane's carriers: ${data.rank_weights.map(w => `${METRIC_LABEL[w.metric] ?? w.metric} ${Math.round(w.weight * 100)}%`).join(', ')}. Transit index = transit ÷ the trip's own feed baseline, so LOCAL and ZONAL carriers compare fairly. Ranked from ${data.rank_min_trips} arrived trips.`}>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                  {['#', 'Grade', 'Transporter', 'Trips', 'Share', 'Median transit', 'Transit index', 'On time', 'Spread (P90−P50)', 'Dest. detention', 'GPS uptime', 'Score'].map(h =>
+                    <th key={h} className={`px-3 py-2 ${h === 'Transporter' ? 'text-left' : 'text-right'}`}>{h}</th>)}
+                </tr></thead>
+                <tbody>
+                  {data.transporters.map(t => (
+                    <tr key={t.name} onClick={() => setCarrier(t.name === carrier ? '' : t.name)}
+                      className={`border-b border-gray-800/50 cursor-pointer transition-colors ${t.name === carrier ? 'bg-blue-900/30' : 'hover:bg-gray-800/50'}`}>
+                      <td className="px-3 py-2 text-right text-gray-500">{t.rank ?? '—'}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{t.grade}</td>
+                      <td className="px-3 py-2 text-gray-200">{t.name}{!t.qualified && <span className="text-gray-600 text-xs"> (too few trips)</span>}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{formatNumber(t.trips)}</td>
+                      <td className="px-3 py-2 text-right text-gray-400">{formatPercent(t.share_pct)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{hrs(t.median_transit_hours)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{idx(t.transit_index)}</td>
+                      <td className="px-3 py-2 text-right"><span className={rateTextClass(t.on_time_pct)}>{formatPercent(t.on_time_pct)}</span></td>
+                      <td className="px-3 py-2 text-right text-gray-300">{hrs(t.transit_spread_hours)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{hrs(t.median_dest_detention_hours)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{formatPercent(t.gps_uptime)}</td>
+                      <td className="px-3 py-2 text-right text-white font-medium">{t.score ?? '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </ChartCard>
+        </>
+      )}
 
-        <div className="bg-gray-900 rounded-xl border border-gray-800 p-5">
-          <h2 className="text-lg font-semibold text-white mb-4">Recent Trips</h2>
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-gray-800">
-                <th className="px-3 py-2 text-left text-xs text-gray-400">Dispatch#</th>
-                <th className="px-3 py-2 text-left text-xs text-gray-400">Driver</th>
-                <th className="px-3 py-2 text-left text-xs text-gray-400">Start</th>
-                <th className="px-3 py-2 text-right text-xs text-gray-400">Duration</th>
-                <th className="px-3 py-2 text-center text-xs text-gray-400">ETA</th>
-                <th className="px-3 py-2 text-right text-xs text-gray-400">Speed</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.recent_trips.map(t => (
-                <tr key={t.id} onClick={() => navigate(`/trips/${t.id}`)}
-                  className="border-b border-gray-800/50 hover:bg-gray-800/50 cursor-pointer transition-colors">
-                  <td className="px-3 py-2 text-gray-300">{t.dispatch_entry_no}</td>
-                  <td className="px-3 py-2 text-gray-300">{t.driver_name}</td>
-                  <td className="px-3 py-2 text-gray-400">{formatDateTime(t.trip_start)}</td>
-                  <td className="px-3 py-2 text-right text-gray-300">{formatDuration(t.trip_duration_minutes)}</td>
-                  <td className="px-3 py-2 text-center"><Badge label={t.eta_met ? 'Yes' : 'No'} variant={t.eta_met ? 'success' : 'danger'} /></td>
-                  <td className="px-3 py-2 text-right text-gray-300">{formatSpeed(t.avg_speed_kmph)}</td>
-                </tr>
-              ))}
-              {data.recent_trips.length === 0 && (
-                <tr><td colSpan={6} className="px-3 py-6 text-center text-gray-500">No recent trips</td></tr>
-              )}
-            </tbody>
-          </table>
+      {tab === 'delay' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <ChartCard title="Turnaround split by transporter" icon={Gauge}
+            explain="Median hours at each stage: plant (gate-in → gate-out), transit (dispatch → arrival), destination detention (arrival → release). Ranked carriers only.">
+            <ResponsiveContainer width="100%" height={Math.max(220, 28 * data.transporters.filter(t => t.qualified).length)}>
+              <BarChart layout="vertical" margin={{ left: 20 }}
+                data={data.transporters.filter(t => t.qualified).map(t => ({
+                  name: t.name, plant: t.median_plant_hours ?? 0, transit: t.median_transit_hours ?? 0,
+                  detention: t.median_dest_detention_hours ?? 0 }))}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
+                <XAxis type="number" stroke="#6b7280" fontSize={11} unit=" h" />
+                <YAxis type="category" dataKey="name" stroke="#6b7280" fontSize={10} width={150} />
+                <Tooltip contentStyle={{ background: '#111827', border: '1px solid #374151' }} formatter={(v?: number) => `${(v ?? 0).toFixed(1)} h`} />
+                <Legend />
+                <Bar isAnimationActive={false} dataKey="plant" stackId="a" name="Plant" fill="#8b5cf6" />
+                <Bar isAnimationActive={false} dataKey="transit" stackId="a" name="Transit" fill="#3b82f6" />
+                <Bar isAnimationActive={false} dataKey="detention" stackId="a" name="Dest. detention" fill="#f59e0b" />
+              </BarChart>
+            </ResponsiveContainer>
+          </ChartCard>
+
+          <ChartCard title="Destination detention by arrival hour" icon={Clock}
+            explain={data.detention_by_arrival_hour.length ? 'Median detention for trucks arriving in each hour — shows when the unloading queue builds.'
+              : 'No detention reported for this lane in the window (the LOCAL feed does not report it).'}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={data.detention_by_arrival_hour}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
+                <XAxis dataKey="hour" stroke="#6b7280" fontSize={11} />
+                <YAxis stroke="#6b7280" fontSize={11} unit=" h" />
+                <Tooltip contentStyle={{ background: '#111827', border: '1px solid #374151' }}
+                  formatter={(v?: number, _n?: unknown, p?: any) => [`${(v ?? 0).toFixed(1)} h (${p?.payload?.trips} trips)`, 'Median']} />
+                <Bar isAnimationActive={false} dataKey="median_hours" fill="#f59e0b" />
+              </BarChart>
+            </ResponsiveContainer>
+          </ChartCard>
+
+          <ChartCard title="Delay & detention by transporter" className="lg:col-span-2"
+            explain={`Late = transit over the trip's feed baseline. Breach = destination detention over ${data.detention_breach_hours} h.`}>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                  {['Transporter', 'Arrived', 'On time', 'Late trips', 'Avg delay when late', 'Plant time', 'Origin detention', 'Dest. detention', 'Breach rate'].map(h =>
+                    <th key={h} className={`px-3 py-2 ${h === 'Transporter' ? 'text-left' : 'text-right'}`}>{h}</th>)}
+                </tr></thead>
+                <tbody>
+                  {data.transporters.map(t => (
+                    <tr key={t.name} className={`border-b border-gray-800/50 ${t.name === carrier ? 'bg-blue-900/30' : ''}`}>
+                      <td className="px-3 py-2 text-gray-200">{t.name}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{formatNumber(t.valid_trips)}</td>
+                      <td className="px-3 py-2 text-right"><span className={rateTextClass(t.on_time_pct)}>{formatPercent(t.on_time_pct)}</span></td>
+                      <td className="px-3 py-2 text-right text-gray-300">{formatNumber(t.late_trips)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{hrs(t.avg_delay_when_late_hours)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{hrs(t.median_plant_hours)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{hrs(t.median_origin_fence_hours)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{hrs(t.median_dest_detention_hours)}</td>
+                      <td className="px-3 py-2 text-right text-gray-300">{formatPercent(t.dest_detention_breach_pct)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </ChartCard>
         </div>
-      </div>
+      )}
     </PageContainer>
   );
 }
