@@ -8,21 +8,23 @@ import Badge from '../components/ui/Badge';
 import HeatmapGrid from '../components/charts/HeatmapGrid';
 import ChartCard from '../components/ui/ChartCard';
 import Spinner from '../components/ui/Spinner';
-import HaltMap from '../components/routes/HaltMap';
+import HaltMap, { esc } from '../components/routes/HaltMap';
 import RouteMap, { VARIANT_COLORS } from '../components/routes/RouteMap';
+import LaneLedger, { type LedgerView } from '../components/routes/LaneLedger';
 import { useApi } from '../hooks/useApi';
 import { useKpiDrill } from '../hooks/useKpiDrill';
 import { getLane } from '../services/routes';
 import { formatNumber, formatPercent, formatDuration, formatDistance, formatSpeed, rateKpiColor, rateTextClass } from '../lib/formatters';
-import type { LaneAnalysis, LaneStats } from '../types/route';
+import type { LaneAnalysis, LaneStats, SuspiciousStop } from '../types/route';
 
-type Tab = 'overview' | 'transporters' | 'delay' | 'stops' | 'halts' | 'planning' | 'trends';
+type Tab = 'overview' | 'transporters' | 'delay' | 'stops' | 'halts' | 'suspicious' | 'planning' | 'trends';
 const TABS: { key: Tab; label: string }[] = [
   { key: 'overview', label: 'Overview' },
   { key: 'transporters', label: 'Transporters' },
   { key: 'delay', label: 'Delay & Detention' },
   { key: 'stops', label: 'Stops & Driving' },
-  { key: 'halts', label: 'Unusual Halts' },
+  { key: 'halts', label: 'Long halts' },
+  { key: 'suspicious', label: 'Suspicious stops' },
   { key: 'planning', label: 'Planning' },
   { key: 'trends', label: 'Trends' },
 ];
@@ -32,7 +34,31 @@ const METRIC_LABEL: Record<string, string> = {
   median_dest_detention_hours: 'destination detention', gps_uptime: 'GPS uptime',
   unusual_per_100_trips: 'unusual halts',
 };
-const HALT_COLORS = ['#ef4444', '#f59e0b', '#8b5cf6', '#3b82f6', '#06b6d4', '#10b981', '#6b7280'];
+// "Check the numbers" views over the trip record (/routes/lane/trips). Each lists
+// the exact rows and upstream fields a KPI is built from.
+const BASE_COLS = ['trip_id', 'transporter', 'vehicle', 'feed'];
+const LEDGER_VIEWS: Record<string, LedgerView> = {
+  trips: { title: 'Trips that reached', explain: 'Every trip dispatched in the period. "Trips that reached" counts the rows with an arrival time.',
+           columns: [...BASE_COLS, 'dispatched', 'arrived', 'close_reason'] },
+  transit: { title: 'Journey time', explain: 'Trips that reached. Journey time is the TMS transit minutes; the next column recomputes arrival − dispatch so you can see they match.',
+             columns: [...BASE_COLS, 'dispatched', 'arrived', 'transit_hours', 'clock_hours', 'route', 'gps_km'],
+             filter: r => r.transit_hours !== null },
+  ontime: { title: 'Trips on time', explain: 'Trips that reached, with the lane baseline for their feed and whether they beat it.',
+            columns: [...BASE_COLS, 'dispatched', 'arrived', 'transit_hours', 'baseline_hours', 'on_time', 'late_by_hours'],
+            filter: r => r.on_time !== null },
+  late: { title: 'How late, when late', explain: 'Only the trips that missed the baseline, and by how much.',
+          columns: [...BASE_COLS, 'dispatched', 'arrived', 'transit_hours', 'baseline_hours', 'late_by_hours', 'route_halt_hours', 'unusual_halts'],
+          filter: r => r.on_time === false },
+  carriers: { title: 'Top transporters', explain: 'Trips that reached and have GPS stop data. Journey time = route halt time + time moving, trip by trip; carrier averages are taken over these rows.',
+              columns: [...BASE_COLS, 'dispatched', 'transit_hours', 'route_halts', 'route_halt_hours', 'unusual_halts', 'route', 'gps_km', 'on_time'],
+              filter: r => r.transit_hours !== null && r.route_halts !== null },
+  detention: { title: 'Detention', explain: 'Plant time (gate-in → dispatch), time held after dispatch near the plant, and time waiting at the destination (arrival → release).',
+               columns: [...BASE_COLS, 'booked', 'dispatched', 'plant_hours', 'origin_detention_hours', 'arrived', 'released', 'dest_detention_hours'] },
+  halts: { title: 'Halts', explain: 'Route halts are GPS standstills of 10 min or more between dispatch and arrival.',
+           columns: [...BASE_COLS, 'dispatched', 'arrived', 'route_halts', 'route_halt_hours', 'unusual_halts', 'provider_moving_hours', 'provider_stopped_hours'],
+           filter: r => r.route_halts !== null },
+};
+const HALT_COLORS =['#ef4444', '#f59e0b', '#8b5cf6', '#3b82f6', '#06b6d4', '#10b981', '#6b7280'];
 const hrs = (h: number | null | undefined) => formatDuration(h == null ? null : h * 60);
 const idx = (v: number | null | undefined) => (v == null ? '—' : `${v.toFixed(2)}×`);
 const input = 'px-2 py-1 bg-gray-800 border border-gray-700 rounded-lg text-xs text-white focus:outline-none focus:border-blue-500/50';
@@ -73,7 +99,9 @@ export default function RouteDetail() {
   const [scope, setScope] = useState('');
   const [carrier, setCarrier] = useState('');
   const [haltSel, setHaltSel] = useState<number | null>(null);
+  const [susSel, setSusSel] = useState<number | null>(null);
   const [routeSel, setRouteSel] = useState<string | null>(null);
+  const [ledger, setLedger] = useState<LedgerView | null>(null);
   // Detention rate per truck-hour, typed by the user. No rate exists in the
   // data, so nothing is assumed; remembered in this browser only.
   const [rate, setRate] = useState(() => { try { return localStorage.getItem('routeDetentionRate') ?? ''; } catch { return ''; } });
@@ -139,18 +167,97 @@ export default function RouteDetail() {
       {tab === 'overview' && (
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-            <KPICard label="Arrived Trips" value={`${formatNumber(ov.valid_trips)} / ${formatNumber(ov.trips)}`} icon={Hash} color="blue"
-              info={{ what: 'Trips that reached the destination, out of all trips that departed in the window.' }}
-              drillLabel="List the trips on this lane" onDrill={() => drill('analytics.trips')} />
-            <KPICard label="Median Transit" value={hrs(ov.median_transit_hours)} icon={Clock} color="purple"
-              info={{ what: 'Typical dispatch-to-arrival time on this lane.', formula: 'median(dt_trip_ata − dt_trip_start), arrived trips' }}
-              drillLabel="See the slowest trips" onDrill={() => drill('analytics.median_transit_hours')} />
-            <KPICard label="On Time vs Baseline" value={formatPercent(ov.on_time_pct)} icon={Target} color={rateKpiColor(ov.on_time_pct)}
-              info={{ what: 'Share of arrived trips at or under the lane baseline for their feed. The baseline is the P85 of the 90 days before this window, so this window cannot move its own yardstick. Not a contracted STD.',
-                      formula: 'count(transit ≤ baseline) / graded trips' }} />
-            <KPICard label="Avg Delay When Late" value={hrs(ov.avg_delay_when_late_hours)} icon={AlertTriangle} color="amber"
-              info={{ what: 'How far over the baseline late trips ran, on average.', formula: 'avg(transit − baseline | transit > baseline)' }} />
+            <KPICard label="Trips that reached" value={`${formatNumber(ov.valid_trips)} / ${formatNumber(ov.trips)}`} icon={Hash} color="blue"
+              info={{ what: 'How many trucks dispatched in this period actually reached the destination. The gap is trips closed without an arrival (cancelled, re-booked, or closed by GRN).',
+                      formula: 'trips with an arrival time ÷ all trips dispatched in the period',
+                      assumptions: 'A trip counts as reached only when TMS recorded an arrival time.',
+                      source: 'tta_trips.dt_trip_start, dt_trip_ata, s_close_reason' }}
+              drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.trips)} />
+            <KPICard label="Typical journey time" value={hrs(ov.median_transit_hours)} icon={Clock} color="purple"
+              info={{ what: 'How long a normal trip takes from dispatch to arrival on this lane — half the trips are quicker, half slower.',
+                      formula: 'middle value (median) of arrival − dispatch, over trips that reached',
+                      assumptions: 'Uses the TMS transit minutes; these match arrival − dispatch exactly (checked trip by trip).',
+                      source: 'tta_trip_metrics.i_transit_time_min' }}
+              drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.transit)} />
+            <KPICard label="Trips on time" value={formatPercent(ov.on_time_pct)} icon={Target} color={rateKpiColor(ov.on_time_pct)}
+              info={{ what: "Share of trips that arrived within this lane's usual time. A drop means the lane got slower than its own history.",
+                      formula: 'trips with journey time ≤ lane baseline ÷ trips that reached',
+                      assumptions: "Baseline = the time 85% of trips beat in the 90 days before this period, per feed. It is the lane's own history, not a contracted standard — no STD exists in the data. The TMS ETA is not used: it is a padded placeholder.",
+                      source: 'tta_trip_metrics.i_transit_time_min; baseline from the same field' }}
+              drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.ontime)} />
+            <KPICard label="How late, when late" value={hrs(ov.avg_delay_when_late_hours)} icon={AlertTriangle} color="amber"
+              info={{ what: 'When a trip misses the baseline, by how much on average. Many slightly-late trips and a few very-late ones look the same in "Trips on time" — this tells them apart.',
+                      formula: 'average of (journey time − baseline), over late trips only',
+                      assumptions: 'Same baseline as "Trips on time".',
+                      source: 'tta_trip_metrics.i_transit_time_min' }}
+              drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.late)} />
           </div>
+
+          {(() => {
+            const t = data.top_transporters;
+            return (
+              <div className="mb-6">
+                <ChartCard title="Top transporters on this route" icon={Truck}
+                  explain={`The carriers moving most of this lane's trips, and why each is faster or slower than the lane. Every trip's journey time splits into time halted (GPS stops of 10 min or more) and time on the move, so a carrier's gap to the lane splits the same way. Lane average: ${hrs(t.lane_avg_transit_hours)} = ${hrs(t.lane_avg_halt_hours)} halted + ${hrs(t.lane_avg_moving_hours)} moving, over ${formatNumber(t.measured_trips)} trips with GPS stop data. Differences under ${hrs(t.par_hours)} count as on par.`}
+                  actions={<button onClick={() => setLedger(LEDGER_VIEWS.carriers)} className="text-xs text-blue-400 hover:text-blue-300 whitespace-nowrap">Check the numbers</button>}>
+                  {t.top.length === 0
+                    ? <p className="text-sm text-gray-500 py-4">No carrier has 5 or more trips with GPS stop data in this period.</p>
+                    : (
+                      <div className="space-y-2">
+                        {t.top.map(c => {
+                          const slow = (c.gap_hours ?? 0) > 0 && !c.headline.startsWith('On par');
+                          const fast = (c.gap_hours ?? 0) < 0 && !c.headline.startsWith('On par');
+                          return (
+                            <div key={c.name} onClick={() => setCarrier(c.name === carrier ? '' : c.name)}
+                              className={`grid grid-cols-12 gap-3 items-center rounded-lg px-3 py-2.5 cursor-pointer border ${c.name === carrier ? 'border-blue-500/50 bg-blue-900/20' : 'border-gray-800 hover:bg-gray-800/40'}`}>
+                              <div className="col-span-12 md:col-span-3">
+                                <p className="text-sm text-gray-100 font-medium">{c.name}</p>
+                                <p className="text-xs text-gray-500">{formatPercent(c.share_pct)} of trips · {formatNumber(c.trips)} trips{c.grade ? ` · grade ${c.grade}` : ''}</p>
+                              </div>
+                              <div className="col-span-6 md:col-span-2 text-right">
+                                <p className="text-xs text-gray-500">On time</p>
+                                <p className={`text-sm ${rateTextClass(c.on_time_pct)}`}>{formatPercent(c.on_time_pct)}</p>
+                              </div>
+                              <div className="col-span-6 md:col-span-2 text-right">
+                                <p className="text-xs text-gray-500">Avg journey</p>
+                                <p className="text-sm text-gray-200">{hrs(c.avg_transit_hours)}</p>
+                              </div>
+                              <div className="col-span-12 md:col-span-5">
+                                <p className={`text-sm ${slow ? 'text-amber-400' : fast ? 'text-emerald-400' : 'text-gray-300'}`}>{c.headline}</p>
+                                {c.reasons.length > 0 && <p className="text-xs text-gray-400">{c.reasons.join(' · ')}</p>}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                </ChartCard>
+              </div>
+            );
+          })()}
+
+          {data.delay_drivers.length > 0 && (
+            <div className="mb-6">
+              <ChartCard title="What goes with slow trips on this lane"
+                explain="How strongly each trip factor moves with journey time, across this period's trips (rank correlation, −1 to +1). Strong ≥ 0.5, moderate ≥ 0.3, weak ≥ 0.1. This shows what travels together, not proof of cause — use it to decide where to look first.">
+                <div className="space-y-2">
+                  {data.delay_drivers.map(d => (
+                    <div key={d.factor} className="grid grid-cols-12 gap-3 items-center">
+                      <p className="col-span-12 md:col-span-3 text-sm text-gray-200">{d.label}</p>
+                      <div className="col-span-8 md:col-span-4 h-2.5 bg-gray-800 rounded relative">
+                        <div className="absolute top-0 h-2.5 rounded" style={{
+                          left: (d.rho ?? 0) >= 0 ? '50%' : `${50 + 50 * (d.rho ?? 0)}%`, width: `${50 * Math.abs(d.rho ?? 0)}%`,
+                          background: d.strength === 'strong' ? '#ef4444' : d.strength === 'moderate' ? '#f59e0b' : '#6b7280' }} />
+                        <div className="absolute -top-0.5 left-1/2 w-px h-3.5 bg-gray-600" />
+                      </div>
+                      <p className="col-span-4 md:col-span-1 text-right text-xs text-gray-400">{d.rho?.toFixed(2)}</p>
+                      <p className="col-span-12 md:col-span-4 text-xs text-gray-400">{d.reading} · {formatNumber(d.trips)} trips</p>
+                    </div>
+                  ))}
+                </div>
+              </ChartCard>
+            </div>
+          )}
 
           {(() => {
             const r = data.routes;
@@ -307,8 +414,17 @@ export default function RouteDetail() {
       {tab === 'transporters' && (
         <>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-            <KPICard label="Best on this lane" value={data.best || '—'} icon={Trophy} color="green" />
-            <KPICard label="Worst on this lane" value={data.worst || '—'} icon={ThumbsDown} color="red" />
+            <KPICard label="Best transporter on this route" value={data.best || '—'} icon={Trophy} color="green"
+              info={{ what: 'The carrier with the highest overall score on this route in this period — quick, on time, consistent, short unloading waits, few unusual halts, good GPS.',
+                      formula: 'Each measure is ranked among this route\'s carriers (0–100), then weighted: speed 30%, on time 20%, consistency 15%, unloading wait 15%, unusual halts 10%, GPS uptime 10%',
+                      assumptions: `Only carriers with ${data.rank_min_trips}+ trips that reached are ranked. A measure missing for a carrier counts as middle of the pack.`,
+                      source: 'tta_trip_metrics, gps_stop_events' }}
+              drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.carriers)} />
+            <KPICard label="Weakest transporter on this route" value={data.worst || '—'} icon={ThumbsDown} color="red"
+              info={{ what: 'The ranked carrier with the lowest overall score. See its row below for which measures pull it down.',
+                      formula: 'Same score as "Best transporter"; lowest wins this card',
+                      source: 'tta_trip_metrics, gps_stop_events' }}
+              drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.carriers)} />
           </div>
           <ChartCard title="Transporter ranking" icon={Truck}
             explain={`Score 0–100 from percentile ranks among this lane's carriers: ${data.rank_weights.map(w => `${METRIC_LABEL[w.metric] ?? w.metric} ${Math.round(w.weight * 100)}%`).join(', ')}. Transit index = transit ÷ the trip's own feed baseline, so LOCAL and ZONAL carriers compare fairly. Ranked from ${data.rank_min_trips} arrived trips.`}>
@@ -458,13 +574,24 @@ export default function RouteDetail() {
         return (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="lg:col-span-2 grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <KPICard label={`Halts per trip${sel ? ` · ${sel.name}` : ''}`} value={s.stops_per_trip?.toFixed(1) ?? '—'} icon={Hash} color="blue"
-                info={{ what: 'Standstills of 10 min or more between dispatch and arrival, per arrived trip that has GPS.', formula: 'route halts / trips with stop data' }} />
-              <KPICard label="Halts per 100 km" value={s.stops_per_100km?.toFixed(1) ?? '—'} icon={Gauge} color="purple"
-                info={{ what: 'Route halts per 100 km of the trip\'s own GPS line-haul distance.' }} />
-              <KPICard label="Average halt" value={formatDuration(s.avg_halt_minutes)} icon={Clock} color="amber" />
-              <KPICard label="Halted per trip" value={hrs(s.halt_hours_per_trip)} icon={AlertTriangle} color="cyan"
-                info={{ what: 'Total route-halt time per trip, from GPS stop events (not the provider\'s stoppage minutes).' }} />
+              <KPICard label={`Stops per trip${sel ? ` · ${sel.name}` : ''}`} value={s.stops_per_trip?.toFixed(1) ?? '—'} icon={Hash} color="blue"
+                info={{ what: 'How many times a truck stands still for 10 minutes or more on the way — breaks, waits, night rests, everything.',
+                        formula: 'stops between dispatch and arrival ÷ trips that reached and have GPS',
+                        assumptions: 'A stop is 3+ GPS pings within 500 m over 10+ minutes; a GPS silence over 15 min splits a stop rather than extending it.',
+                        source: 'gps_stop_events' }}
+                drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.halts)} />
+              <KPICard label="Stops per 100 km" value={s.stops_per_100km?.toFixed(1) ?? '—'} icon={Gauge} color="purple"
+                info={{ what: 'Stops per 100 km driven — fair across long and short trips.',
+                        formula: 'stops ÷ GPS trail distance × 100',
+                        source: 'gps_stop_events, tta_trip_route.d_km' }} />
+              <KPICard label="Typical stop length" value={formatDuration(s.avg_halt_minutes)} icon={Clock} color="amber"
+                info={{ what: 'How long an average stop lasts.', formula: 'total stop minutes ÷ number of stops', source: 'gps_stop_events.d_duration_min' }} />
+              <KPICard label="Time standing still per trip" value={hrs(s.halt_hours_per_trip)} icon={AlertTriangle} color="cyan"
+                info={{ what: 'Total time a truck spends stopped on the way. On every lane checked this is what separates fast and slow trips.',
+                        formula: 'sum of stop durations ÷ trips that reached and have GPS',
+                        assumptions: 'From GPS stop events, not the TMS stoppage minutes (those reconcile with transit time on only ~75% of trips).',
+                        source: 'gps_stop_events' }}
+                drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.halts)} />
             </div>
 
             <ChartCard title="Halt mix" explain="Share of route-halt minutes by type — the same taxonomy as the trip page (night rest = 6 h+ starting 20:00–05:59).">
@@ -530,9 +657,15 @@ export default function RouteDetail() {
         return (
           <div className="grid grid-cols-1 gap-6">
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <KPICard label="Unusual halts" value={formatNumber(h.unusual_total)} icon={AlertTriangle} color="red" />
-              <KPICard label="Per 100 trips" value={ov.unusual_per_100_trips?.toFixed(1) ?? '—'} icon={Hash} color="amber" />
-              <KPICard label="Hours per trip" value={hrs(ov.unusual_hours_per_trip)} icon={Clock} color="purple" />
+              <KPICard label="Long unplanned halts" value={formatNumber(h.unusual_total)} icon={AlertTriangle} color="red"
+                info={{ what: 'Stops on the way that are long for this route and not at a known place — the waits that eat the schedule. Not a theft signal (see Suspicious stops).',
+                        formula: `stops between dispatch and arrival, at least ${formatDuration(h.unusual_threshold_min)} (longer than 90% of this route's daytime stops, min 1 h), not within 400 m of a named place or ${h.facility_radius_m ?? 3000} m of the route's ends, excluding night rests of up to 10 h at spots other trips also use`,
+                        source: 'gps_stop_events, tta_trip_route' }}
+                drillLabel="Check the numbers" onDrill={() => setLedger(LEDGER_VIEWS.halts)} />
+              <KPICard label="Per 100 trips" value={ov.unusual_per_100_trips?.toFixed(1) ?? '—'} icon={Hash} color="amber"
+                info={{ what: 'How often a trip has a long unplanned halt.', formula: 'long unplanned halts ÷ trips with GPS × 100', source: 'gps_stop_events' }} />
+              <KPICard label="Hours lost per trip" value={hrs(ov.unusual_hours_per_trip)} icon={Clock} color="purple"
+                info={{ what: 'Time a trip loses to long unplanned halts, on average.', formula: 'sum of their durations ÷ trips with GPS', source: 'gps_stop_events' }} />
               <KPICard label="At recurring spots" value={h.unusual_total ? `${Math.round(100 * h.unusual_recurring / h.unusual_total)}%` : '—'} icon={Truck} color="cyan"
                 info={{ what: 'Unusual halts at a place three or more lane trips also stop (a staging point or yard) — long there, but a different story from a lone stop on an empty road.' }} />
             </div>
@@ -594,6 +727,154 @@ export default function RouteDetail() {
                 </tbody>
               </table>
             </ChartCard>
+          </div>
+        );
+      })()}
+
+      {tab === 'suspicious' && (() => {
+        const sp = data.suspicious_stops;
+        const gd = data.gps_dark;
+        const ru = sp.rules;
+        const list = carrier ? sp.stops.filter(x => x.transporter === carrier) : sp.stops;
+        const high = sp.stops.filter(x => x.priority === 'high').length;
+        const popup = (x: SuspiciousStop) => `<b>${esc(x.transporter ?? '—')}</b><br/>${esc(x.vehicle)} · trip ${x.trip_id}<br/>`
+          + `${esc(x.start)} · stopped ${Math.round(x.minutes)} min · ${x.progress_pct ?? '?'}% into the trip<br/>`
+          + `${x.trips_passing} trips drive past; ${x.stop_vehicles} vehicle(s) ever stopped here<br/>`
+          + `Nearest named fuel/food/parking: ${x.nearest_utility_km ?? '?'} km (${esc(x.nearest_utility ?? '—')})<br/>`
+          + (x.gps_dark_nearby ? '<b>GPS also went dark nearby on this trip</b><br/>' : '')
+          + x.met_vehicles.map(m => m.convoy
+              ? `Travelling together with ${esc(m.vehicle)} (${esc(m.transporter)}) — stopped together ${m.together} times on this trip<br/>`
+              : `<b>Met ${esc(m.vehicle)} (${esc(m.transporter)}) here at the same time</b><br/>`).join('');
+        return (
+          <div className="grid grid-cols-1 gap-6">
+            <p className="text-xs text-amber-300/90 bg-amber-950/30 border border-amber-900/40 rounded-lg px-4 py-2">
+              {sp.disclaimer ?? 'A lead to investigate, not evidence of theft.'} Ordinary stops — night rests, meal and tea breaks, long waits at busy staging points — are deliberately left out here; they are in "Stops & Driving" and "Long halts".
+            </p>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <KPICard label="Suspicious stops" value={formatNumber(sp.stops.length)} icon={AlertTriangle} color="red"
+                info={{ what: 'Stops on this route that fit a pilferage pattern: a long stop at a lonely spot on a busy road, away from any fuel, food or parking point.',
+                        formula: `Route halts that pass every check below: ${ru.min_minutes} min to ${ru.max_minutes / 60} h · not a night stay (${ru.night_stay_min / 60} h+ starting 20:00–05:59) · ${ru.route_from * 100}–${ru.route_to * 100}% into the trip and ${ru.end_clear_km} km+ from either end · ${ru.min_trips_passing}+ trips drive past · at most ${ru.max_stop_vehicles} vehicles ever stopped within ~750 m · not the same truck at its own spot · no named fuel/food/parking/toll/weighbridge within ${ru.utility_clear_m / 1000} km`,
+                        assumptions: 'Utilities come from the place names in the GPS feed; a dhaba the feed does not name will be missed (OpenStreetMap was checked and maps almost none on these highways). "Few vehicles stopped here" is judged against all trips in the system, not just this route.',
+                        source: 'gps_stop_events, tta_trip_route, tta_waypoints, gps_place_grid' }} />
+              <KPICard label="Per 100 trips" value={sp.lane_per_100_trips?.toFixed(1) ?? '—'} icon={Hash} color="amber"
+                info={{ what: 'How often a trip on this route makes a suspicious stop. Compare carriers below against this.',
+                        formula: 'suspicious stops ÷ trips that reached and have GPS stop data × 100',
+                        source: 'gps_stop_events, gps_stop_extract_log' }} />
+              <KPICard label="Strongest leads" value={formatNumber(high)} icon={Target} color="purple"
+                info={{ what: 'Suspicious stops backed by a second signal: another truck stood at the same lonely spot at the same time just once (a possible transfer), or the same trip\'s GPS went dark within 30 km. Look at these first.',
+                        formula: `another vehicle's stop within ~500 m overlapping by 15 min+, met only once on the trip; OR a moving blackout (vanished, reappeared ${gd.rules.moving_jump_km} km+ away at ${gd.rules.moving_min_kmph} km/h+); OR a parked outage longer than twice the device's own check-in interval`,
+                        assumptions: 'A silence while parked is normally the device checking in every 60–90 min, so it is not counted unless it runs past twice that device\'s usual interval.',
+                        source: 'gps_silence_events' }} />
+              <KPICard label="Vehicles involved" value={formatNumber(new Set(sp.stops.map(x => x.vehicle)).size)} icon={Truck} color="cyan" />
+            </div>
+
+            <ChartCard title="How the suspicious stops were found"
+              explain="Each check removes ordinary stops. Read top to bottom: what is left at the end is all that is shown on the map.">
+              <div className="space-y-1.5">
+                {sp.funnel.map((f, i) => {
+                  const pct = sp.checked ? 100 * f.remaining / sp.checked : 0;
+                  return (
+                    <div key={i} className="grid grid-cols-12 gap-3 items-center">
+                      <p className="col-span-12 md:col-span-6 text-sm text-gray-300">{f.step}</p>
+                      <div className="col-span-9 md:col-span-5 h-2.5 bg-gray-800 rounded">
+                        <div className="h-2.5 rounded bg-red-500/70" style={{ width: `${Math.max(pct, f.remaining ? 0.5 : 0)}%` }} />
+                      </div>
+                      <p className="col-span-3 md:col-span-1 text-right text-sm text-gray-200">{formatNumber(f.remaining)}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </ChartCard>
+
+            <ChartCard title={`Where${carrier ? ` · ${carrier}` : ''}`}
+              explain="Red = strongest lead (met another truck once at the spot, or GPS went dark nearby). Amber = suspicious stop. Two trucks that stop together again and again are a convoy and stay amber. Click a pin or a row; each pin links to satellite view so you can see what is actually at the spot.">
+              {sp.stops.length === 0
+                ? <p className="text-sm text-gray-500 py-8 text-center">No stop on this route passed every check in this period.</p>
+                : <HaltMap<SuspiciousStop> halts={list} origin={data.halts.origin_point} destination={data.halts.destination_point}
+                    selected={susSel} onSelect={setSusSel}
+                    colorOf={x => (x.priority === 'high' ? '#ef4444' : '#f59e0b')} popupOf={popup} />}
+            </ChartCard>
+
+            {sp.stops.length > 0 && (
+              <ChartCard title="Suspicious stops — facts" explain="Strongest leads first. Every column comes straight from the trip's GPS record.">
+                <div className="overflow-x-auto max-h-120 overflow-y-auto">
+                  <table className="w-full text-sm">
+                    <thead className="sticky top-0 bg-gray-900"><tr className="border-b border-gray-800 text-xs text-gray-400">
+                      {['Transporter', 'Vehicle', 'Trip', 'Started', 'Stopped for', 'Into trip', 'Trips passing', 'Vehicles ever stopped', 'Nearest fuel/food', 'Another truck there', 'GPS dark nearby'].map(c =>
+                        <th key={c} className={`px-3 py-2 ${['Transporter', 'Vehicle', 'Trip', 'Started', 'Nearest fuel/food'].includes(c) ? 'text-left' : 'text-right'}`}>{c}</th>)}
+                    </tr></thead>
+                    <tbody>
+                      {list.map((x, i) => (
+                        <tr key={`${x.trip_id}-${x.start}`} onClick={() => setSusSel(i)}
+                          className={`border-b border-gray-800/50 cursor-pointer ${i === susSel ? 'bg-blue-900/30' : 'hover:bg-gray-800/50'}`}>
+                          <td className="px-3 py-2 text-gray-200">{x.transporter}</td>
+                          <td className="px-3 py-2 text-gray-300">{x.vehicle}</td>
+                          <td className="px-3 py-2 text-gray-400">{x.trip_id}</td>
+                          <td className="px-3 py-2 text-gray-400">{x.start}</td>
+                          <td className="px-3 py-2 text-right text-gray-200">{formatDuration(x.minutes)}</td>
+                          <td className="px-3 py-2 text-right text-gray-300">{x.progress_pct != null ? `${x.progress_pct}%` : '—'}</td>
+                          <td className="px-3 py-2 text-right text-gray-300">{formatNumber(x.trips_passing)}</td>
+                          <td className="px-3 py-2 text-right text-gray-300">{x.stop_vehicles}</td>
+                          <td className="px-3 py-2 text-gray-400 text-xs">{x.nearest_utility_km != null ? `${x.nearest_utility_km} km · ${x.nearest_utility}` : '—'}</td>
+                          <td className="px-3 py-2 text-xs">{x.met_vehicles.length ? x.met_vehicles.map(m => (
+                            <div key={m.vehicle} className={m.convoy ? 'text-gray-400' : 'text-red-300'}>
+                              {m.vehicle}{m.convoy ? ` · convoy (${m.together}× together)` : ' · met once'}
+                            </div>)) : <span className="text-gray-600">—</span>}</td>
+                          <td className="px-3 py-2 text-right">{x.gps_dark_nearby ? <Badge label="Yes" variant="danger" /> : <span className="text-gray-600">—</span>}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </ChartCard>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <ChartCard title="Suspicious stops by transporter"
+                explain={`Index = the carrier's rate ÷ the route's rate. Shown only for carriers with ${ru.min_carrier_trips}+ trips; above 2 with at least 2 stops is called out on the Overview.`}>
+                <table className="w-full text-sm">
+                  <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                    {['Transporter', 'Trips with GPS', 'Suspicious', 'Per 100 trips', 'Vehicles', 'Index'].map(c =>
+                      <th key={c} className={`px-3 py-2 ${c === 'Transporter' ? 'text-left' : 'text-right'}`}>{c}</th>)}
+                  </tr></thead>
+                  <tbody>
+                    {sp.by_carrier.map(c => (
+                      <tr key={c.name} onClick={() => setCarrier(c.name === carrier ? '' : c.name)}
+                        className={`border-b border-gray-800/50 cursor-pointer ${c.name === carrier ? 'bg-blue-900/30' : 'hover:bg-gray-800/50'}`}>
+                        <td className="px-3 py-2 text-gray-200">{c.name}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatNumber(c.trips)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatNumber(c.suspicious)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{c.per_100_trips?.toFixed(1) ?? '—'}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatNumber(c.vehicles)}</td>
+                        <td className={`px-3 py-2 text-right ${c.enough_trips && (c.index ?? 0) >= 2 && c.suspicious >= 2 ? 'text-red-400 font-medium' : 'text-gray-300'}`}>{c.enough_trips ? idx(c.index) : <span className="text-gray-600" title="too few trips for a rate to mean anything">few trips</span>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </ChartCard>
+
+              <ChartCard title="GPS going dark, by transporter"
+                explain={`Share of each carrier's trips where the GPS went dark: the truck vanished and reappeared ${gd.rules.moving_jump_km} km+ away (moving blackout), or a parked silence ran past twice that device's own check-in interval (${gd.rules.fallback_minutes / 60} h when unknown). Normal parked check-ins are not counted. Flagged = ${gd.rules.flag_ratio}× the route's rate. Route: ${gd.lane_dark_pct ?? '—'}% of ${formatNumber(gd.trips)} trips.${gd.no_check_in_devices ? ` ${gd.no_check_in_devices} device(s) never send parked check-ins, so their parked silences are not judged.` : ''}`}>
+                <table className="w-full text-sm">
+                  <thead><tr className="border-b border-gray-800 text-xs text-gray-400">
+                    {['Transporter', 'Trips', 'Dark trips', 'Share', 'Moving blackouts', 'Parked outages'].map(c =>
+                      <th key={c} className={`px-3 py-2 ${c === 'Transporter' ? 'text-left' : 'text-right'}`}>{c}</th>)}
+                  </tr></thead>
+                  <tbody>
+                    {gd.by_carrier.map(c => (
+                      <tr key={c.name} className={`border-b border-gray-800/50 ${c.name === carrier ? 'bg-blue-900/30' : ''}`}>
+                        <td className="px-3 py-2 text-gray-200">{c.name}{c.flag && <span className="ml-2 text-[10px] uppercase text-red-400">flag</span>}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatNumber(c.trips)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatNumber(c.dark_trips)}</td>
+                        <td className={`px-3 py-2 text-right ${c.flag ? 'text-red-400 font-medium' : 'text-gray-300'}`}>{formatPercent(c.dark_pct)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatNumber(c.moving_blackouts)}</td>
+                        <td className="px-3 py-2 text-right text-gray-300">{formatNumber(c.parked_outages)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </ChartCard>
+            </div>
           </div>
         );
       })()}
@@ -732,6 +1013,11 @@ export default function RouteDetail() {
           </div>
         );
       })()}
+      {ledger && (
+        <LaneLedger view={ledger} onClose={() => setLedger(null)}
+          params={{ origin: data.lane.origin, destination: data.lane.destination,
+                    date_from: data.window.date_from, date_to: data.window.date_to, trip_scope: scope }} />
+      )}
     </PageContainer>
   );
 }

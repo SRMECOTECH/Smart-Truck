@@ -24,7 +24,7 @@ export default function KPICard({ label, value, icon: Icon, color, info, onDrill
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 mb-1">
             <p className="text-sm text-gray-400 truncate">{label}</p>
-            {info && <InfoDot title={label} what={info.what} formula={info.formula} />}
+            {info && <InfoDot title={label} what={info.what} formula={info.formula} assumptions={info.assumptions} source={info.source} />}
           </div>
           {onDrill ? (
             <button onClick={onDrill} title={drillLabel || 'View breakdown'}

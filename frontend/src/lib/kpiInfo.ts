@@ -6,6 +6,8 @@
 export interface KpiInfo {
   what: string;
   formula?: string;
+  assumptions?: string;
+  source?: string;
 }
 
 export const KPI_INFO = {

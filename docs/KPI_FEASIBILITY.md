@@ -2501,6 +2501,74 @@ Leaflet maps go through `frontend/src/lib/mapTiles.ts`: `VITE_MAP_TILE_URL` /
 `VITE_MAP_TILE_ATTRIBUTION`, default OpenStreetMap darkened with CSS (light-use only under OSM's
 tile policy — configure a provider for production traffic).
 
+#### Top transporters, delay drivers, checkable numbers *(2026-10-04)*
+
+- **Top transporters on the route** = the 5 carriers with most trips (5+ with GPS stop data), each
+  with a plain-language reason. On arrived trips with GPS stops, transit = time halted (stops ≥ 10
+  min) + time moving, exactly, so a carrier's **average** gap to the lane splits exactly into a
+  halting gap + a moving gap (averages, because medians do not add). Extra reasons: best-route use
+  < 50%, unloading wait ≥ 2 h over the lane, unusual halts > 1.5× the lane, suspicious stops ≥ 2×
+  the lane (2+), GPS dark ≥ 2× the lane.
+- **What goes with slow trips** = Spearman rank correlation of transit with each trip factor (≥ 20
+  trips). Measured *(2026-10-04)*: time halted is the strongest factor on every lane checked —
+  ρ = 0.57 DHENKANAL, 0.49 RUDRAPUR, 0.74 GAMHARIA; distance, route and dispatch hour are weak.
+  On DHENKANAL, Utility Transport is +42.8 h vs the lane, +48.0 h of it halting; on RUDRAPUR,
+  Western Carriers +20.2 h, +41.2 h halting. Labelled correlation, not cause.
+- **Check the numbers** — `GET /routes/lane/trips` returns one row per trip with every input and
+  its upstream column (`tta_trips.*`, `tta_trip_metrics.*`, `gps_stop_events`, `tta_trip_route`),
+  and the page's per-KPI drawers export it as CSV. Cross-check built in: TMS transit minutes vs
+  arrival − dispatch matched on **178 of 178** DHENKANAL trips.
+
+#### Suspicious stops (pilferage leads) and GPS going dark *(2026-10-04)*
+
+Each assumption was measured, then handed to an independent agent told to refute it.
+
+| Assumption | Verdict | What the data showed |
+|---|---|---|
+| "GPS went down" = any ping silence | **Refuted** | 97.8% of 20,475 silences ≥ 30 min are parked; 62% are exactly 55–65 min (device check-in), a 2nd family at exactly 90 min; 11% of devices never check in |
+| A place where GPS keeps going dark is suspicious; 3+ carriers = dead zone | **Refuted** | Moving blackouts: 262 events, only 2 cells with 3+; recurring places are gates and yards; CJ DARCL is half of all events (dark on 18% of trips vs 0–7%) — a fleet/device pattern |
+| Few vehicles stopping at a spot = suspicious | **Partly refuted** | Only meaningful where many pass: candidate spots median 64 passing trips vs 601 for other long stops. Not home bases (1.9% repeat), not night sleep (25% vs 26% base) |
+| "No dhaba/pump" needs OpenStreetMap | **Refuted** | OSM had zero fuel/food within 2 km of two known highway dhabas and nothing at 5 of 8 isolated stops. The feed's 419 amenity-named places, by true distance, work; `i_wpnt_mt` must not be used for it (the 65% "isolated" figure came from it; true figure 18.5%, 34.3% beyond 50 km) |
+
+**Suspicious stop** = a route halt that passes **all** of: 30 min – 4 h · not a night stay (2 h+
+starting 20:00–05:59) · 10–90% into the trip (by time) and > 20 km from either lane end · ≥ 30
+trips drive past (busiest cell of the ~750 m 3×3 neighbourhood) · ≤ 2 vehicles ever stopped there
+(all traffic, `gps_place_grid`) · not the same vehicle on 2+ trips · no feed-named
+fuel/food/parking/toll/weighbridge within 2 km. The page shows the funnel of how many halts each
+check removed. Always labelled a lead, never theft (KPI 2 / B3).
+
+**Strongest lead** = a suspicious stop with a second signal: another vehicle stood within ~500 m
+overlapping by 15 min+ **and only once on the trip**, or the same trip's GPS went dark within 30 km.
+
+Tuned on the first real run *(2026-10-04)*, each change for a measured reason:
+
+- **6 h → 4 h cap, and night stays removed.** With a 6 h cap, RUDRAPUR and SANAND survivors were
+  dominated by 5–6 h stops starting 20:00–01:00 at ~85% of the trip — drivers sleeping (the
+  taxonomy only calls ≥ 6 h a night rest). After the change every survivor is a daytime stop.
+- **Meeting vs convoy.** The first "two trucks at the same lonely spot" hit on DHENKANAL was two
+  SIDHU trucks — which co-stopped **37 times** on that trip; SUPER SONIC with a SAIZAR truck
+  21 times. That is driving in convoy, not a handover, so `together ≥ 2` is labelled convoy and
+  shown, but does not raise priority.
+- **Carrier rates need trips.** SIDHU showed a 18.4× index from 4 trips; carriers under 5 trips are
+  listed, never flagged.
+
+Result on Aug–Sep windows: DHENKANAL 25 suspicious stops (14 per 100 trips), RUDRAPUR 39, SANAND
+25; one strongest lead each (UNION ROADWAYS 44 min with a GPS blackout on RUDRAPUR; TEJAS CARGO
+94 min with a blackout on SANAND). City lanes (GAMHARIA) have none — every halt is within 20 km
+of an end. Silence backfill verified complete (2026-10-04): 135,429 silences on 8,260 trips; 0 of 300 live and 0 of 400 archive trips without rows had a gap of 30 min or more.
+
+**GPS dark** per carrier/vehicle, not per place: moving blackout = reappears > 5 km away at
+≥ 10 km/h implied after ≥ 30 min silence; parked outage = parked silence > 2× that device's own
+check-in interval (180 min if unknown); devices that never check in are labelled and not judged.
+
+New durable tables (`migrations/schema_route_suspicion.sql`): `gps_silence_events` (every ≥ 30 min
+ping gap, recorded during stop extraction and replayed from the archive) and `gps_place_grid`
+(~275 m cells: trips passing, vehicles stopping; full rebuild from `tta_trip_route` +
+`gps_stop_events` in the scheduled catch-up). Council scripts: `scratchpad/council/` (not in repo).
+
+Not done, by evidence: place-level "GPS black spot" flags (not supported at this volume);
+OSM as a utility source (coverage too sparse to prove absence).
+
 ---
 
 ## Maintaining this file

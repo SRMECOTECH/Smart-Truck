@@ -9,6 +9,10 @@ interface Props {
   formula?: string;
   /** optional bold heading inside the popover */
   title?: string;
+  /** what the number takes for granted, in plain words */
+  assumptions?: string;
+  /** where the inputs come from, so the figure can be checked upstream */
+  source?: string;
 }
 
 const POP_W = 248; // popover width (px)
@@ -22,7 +26,7 @@ const MARGIN = 8;  // keep this far from the viewport edge
  * so it floats above every card/section and is never clipped by a parent's
  * overflow — and it's clamped to the viewport so it can't get cut off left/right.
  */
-export default function InfoDot({ what, formula, title }: Props) {
+export default function InfoDot({ what, formula, title, assumptions, source }: Props) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
@@ -85,6 +89,16 @@ export default function InfoDot({ what, formula, title }: Props) {
           {formula && (
             <p className="text-[10px] text-gray-500 mt-1.5 pt-1.5 border-t border-gray-800 font-mono leading-relaxed break-words">
               {formula}
+            </p>
+          )}
+          {assumptions && (
+            <p className="text-[10px] text-amber-300/80 mt-1.5 pt-1.5 border-t border-gray-800 leading-relaxed">
+              <span className="font-semibold">Assumes: </span>{assumptions}
+            </p>
+          )}
+          {source && (
+            <p className="text-[10px] text-gray-500 mt-1 leading-relaxed">
+              <span className="font-semibold">Source: </span>{source}
             </p>
           )}
         </div>,

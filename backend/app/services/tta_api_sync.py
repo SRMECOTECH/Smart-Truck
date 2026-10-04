@@ -797,8 +797,12 @@ def run_waypoint_refresh(conn=None) -> dict:
         # Stop extraction stalled for a month once because nothing scheduled it.
         from backend.app.services.tta_hotspots import run_stop_extraction
         from backend.app.services.trip_route import build_trip_routes, pending_route_trips
+        from backend.app.services.route_suspicion import refresh_place_grid
         catchup = {"stops": run_stop_extraction(conn),
-                   "routes": build_trip_routes(conn, pending_route_trips(conn))}
+                   "routes": build_trip_routes(conn, pending_route_trips(conn)),
+                   # all-traffic grid behind the suspicious-stop rule; full rebuild
+                   # from durable tables, so safe on this cadence
+                   "place_grid": refresh_place_grid(conn)}
         elapsed = round((datetime.now() - started).total_seconds(), 1)
         logger.info("Waypoint + network refresh in %.1fs: registry=%s net=%s catchup=%s",
                     elapsed, res, net, catchup)

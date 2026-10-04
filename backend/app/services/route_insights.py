@@ -483,6 +483,118 @@ def _route_sections(conn, built: dict, win: pd.DataFrame, lane: dict) -> dict:
                   "weights": {"speed": ROUTE_W_SPEED, "km": ROUTE_W_KM, "reliability": ROUTE_W_RELIABILITY}}}
 
 
+TOP_TRANSPORTERS = 5         # "top" = the carriers moving most of the lane's freight
+PAR_HOURS, PAR_SHARE = 1.0, 0.05   # a gap under max(1 h, 5% of the lane average) is "on par"
+
+
+def _fmt_h(h: float) -> str:
+    h = abs(h)
+    return f"{int(h)} h {round(h % 1 * 60)} m" if h >= 1 else f"{round(h * 60)} min"
+
+
+def transporter_diagnosis(win: pd.DataFrame, ranking: list[dict], by_carrier_routes: list[dict]) -> dict:
+    """Top transporters with a plain-language reason for how they differ from the lane.
+
+    On arrived trips that have GPS stop data, every trip's transit splits exactly
+    into time halted (GPS stops of 10 min+) + time moving (the rest), so a
+    carrier's AVERAGE gap to the lane splits exactly too:
+        transit gap = halting gap + moving gap
+    Averages, not medians, for that reason: medians do not add up.
+    """
+    v = win[win["ata_dt"].notna() & win["transit_hours"].notna() & win["has_stop_data"]].copy()
+    v["halt_hours"] = v["stop_min"] / 60.0
+    v["moving_hours"] = v["transit_hours"] - v["halt_hours"]
+    lane = v[["transit_hours", "halt_hours", "moving_hours", "route_km"]].mean()
+    rank = {r["name"]: r for r in ranking}
+    routes = {r["name"]: r for r in by_carrier_routes}
+    total = max(len(win), 1)
+    par = max(PAR_HOURS, PAR_SHARE * (lane["transit_hours"] if pd.notna(lane["transit_hours"]) else 0))
+
+    rows = []
+    for name, g in v.groupby("transporter"):
+        if len(g) < RANK_MIN_TRIPS:
+            continue
+        m = g[["transit_hours", "halt_hours", "moving_hours", "route_km"]].mean()
+        gap, halt_gap, move_gap = (m - lane)[["transit_hours", "halt_hours", "moving_hours"]]
+        r, rt = rank.get(name, {}), routes.get(name, {})
+        reasons = []
+        if abs(gap) < par:
+            headline = "On par with the lane"
+            # on par overall can hide two big opposite differences (e.g. halts far
+            # less but crawls when moving) — worth saying, it is a different carrier
+            if abs(halt_gap) >= par and abs(move_gap) >= par:
+                reasons.append(f"halts {_fmt_h(halt_gap)} {'more' if halt_gap > 0 else 'less'} but spends "
+                               f"{_fmt_h(move_gap)} {'longer' if move_gap > 0 else 'less'} on the move")
+        else:
+            headline = f"{_fmt_h(gap)} {'slower' if gap > 0 else 'faster'} than the lane on average"
+            main = "halting" if abs(halt_gap) >= abs(move_gap) else "moving"
+            reasons.append(f"{'more' if (halt_gap if main == 'halting' else move_gap) > 0 else 'less'} time "
+                           f"{'halted en route' if main == 'halting' else 'on the move'} "
+                           f"({_fmt_h(halt_gap if main == 'halting' else move_gap)})")
+        if rt and rt.get("best_route_pct") is not None and rt["best_route_pct"] < 50:
+            reasons.append(f"uses the best route on only {rt['best_route_pct']:.0f}% of trips")
+        lane_det, c_det = win["detention_hours"].median(), win.loc[win["transporter"] == name, "detention_hours"].median()
+        if pd.notna(lane_det) and pd.notna(c_det) and c_det - lane_det >= 2:
+            reasons.append(f"waits {_fmt_h(c_det - lane_det)} longer to unload")
+        if (r.get("unusual_index") or 0) > 1.5:
+            reasons.append(f"{r['unusual_index']:.1f}× the lane's rate of unusual halts")
+        rows.append({
+            "name": name, "trips": int((win["transporter"] == name).sum()),
+            "share_pct": _rnd(100 * (win["transporter"] == name).sum() / total, 1),
+            "measured_trips": int(len(g)),
+            "avg_transit_hours": _rnd(m["transit_hours"], 2),
+            "gap_hours": _rnd(gap, 2), "halting_gap_hours": _rnd(halt_gap, 2), "moving_gap_hours": _rnd(move_gap, 2),
+            "km_gap": _rnd(m["route_km"] - lane["route_km"], 0) if pd.notna(lane["route_km"]) else None,
+            "on_time_pct": r.get("on_time_pct"), "grade": r.get("grade"), "rank": r.get("rank"),
+            "best_route_pct": rt.get("best_route_pct"),
+            "headline": headline, "reasons": reasons,
+        })
+    rows.sort(key=lambda x: -x["trips"])
+    return {"lane_avg_transit_hours": _rnd(lane["transit_hours"], 2),
+            "lane_avg_halt_hours": _rnd(lane["halt_hours"], 2),
+            "lane_avg_moving_hours": _rnd(lane["moving_hours"], 2),
+            "measured_trips": int(len(v)), "par_hours": _rnd(par, 2),
+            "top": rows[:TOP_TRANSPORTERS], "all": rows}
+
+
+DRIVER_FACTORS = [   # (column, plain name used in "more <name> goes with ...")
+    ("halt_hours", "time halted en route"),
+    ("moving_hours", "time on the move"),
+    ("route_km", "distance driven"),
+    ("night_dispatch", "night dispatch (20:00–05:59)"),
+    ("plant_hours", "time inside the loading plant"),
+    ("unusual_n", "unusual halts on the trip"),
+]
+DRIVER_MIN_TRIPS = 20
+
+
+def delay_drivers(win: pd.DataFrame) -> list[dict]:
+    """Which trip factors move with transit time on this lane (Spearman rank
+    correlation: -1..+1, robust to outliers). Correlation, not proof of cause."""
+    v = win[win["ata_dt"].notna() & win["transit_hours"].notna()].copy()
+    stops_ok = v["has_stop_data"]
+    v["halt_hours"] = (v["stop_min"] / 60.0).where(stops_ok)
+    v["moving_hours"] = (v["transit_hours"] - v["halt_hours"]).where(stops_ok)
+    v["unusual_n"] = v["unusual_n"].where(stops_ok)
+    v["night_dispatch"] = v["dept_dt"].dt.hour.isin([20, 21, 22, 23, 0, 1, 2, 3, 4, 5]).astype(float)
+    v["plant_hours"] = v["plant_vivo_hours"]
+    out = []
+    for col, label in DRIVER_FACTORS:
+        x = v[[col, "transit_hours"]].dropna()
+        if len(x) < DRIVER_MIN_TRIPS or x[col].nunique() < 2:
+            continue
+        rho = float(x[col].corr(x["transit_hours"], method="spearman"))
+        strength = ("strong" if abs(rho) >= 0.5 else "moderate" if abs(rho) >= 0.3
+                    else "weak" if abs(rho) >= 0.1 else "no")
+        direction = "longer" if rho > 0 else "shorter"
+        out.append({"factor": col, "label": label[:1].upper() + label[1:], "rho": _rnd(rho, 2),
+                    "trips": int(len(x)), "strength": strength,
+                    "reading": (f"No real link between {label} and transit time" if strength == "no"
+                                else f"More {label} goes with {direction} transit ({strength} link)")})
+    out.sort(key=lambda d: -abs(d["rho"] or 0))
+    return out
+
+
 PROMISE_PCTLS = (0.50, 0.75, 0.85, 0.90)
 DISPATCH_MIN_TRIPS = 5       # an hour needs this many arrived trips to be compared
 
@@ -689,8 +801,73 @@ def _rank(win: pd.DataFrame) -> list[dict]:
     return g.astype(object).where(pd.notna(g), None).to_dict("records")
 
 
+LEDGER_COLUMNS = [   # (key, label, upstream source) — what a reader checks against TMS
+    ("trip_id", "Trip no.", "tta_trips.i_trip_no"),
+    ("transporter", "Transporter", "tta_trips.s_trans_name (case/spacing variants merged)"),
+    ("vehicle", "Vehicle", "tta_trips.s_asset_id"),
+    ("driver", "Driver", "tta_trips.s_driver_name"),
+    ("feed", "Feed", "tta_trips.s_trip_scope"),
+    ("booked", "Vehicle in (gate-in)", "tta_trips.dt_booking"),
+    ("dispatched", "Dispatched", "tta_trips.dt_trip_start"),
+    ("arrived", "Arrived", "tta_trips.dt_trip_ata"),
+    ("released", "Released at destination", "tta_trip_metrics.dt_ata_out"),
+    ("close_reason", "Close reason", "tta_trips.s_close_reason"),
+    ("transit_hours", "Transit (h)", "tta_trip_metrics.i_transit_time_min / 60"),
+    ("clock_hours", "Arrived − dispatched (h)", "dt_trip_ata − dt_trip_start, recomputed to cross-check Transit"),
+    ("baseline_hours", "Lane baseline (h)", "P85 of this feed's transit in the 90 days before the window"),
+    ("on_time", "On time vs baseline", "Transit ≤ lane baseline"),
+    ("late_by_hours", "Late by (h)", "Transit − lane baseline, when late"),
+    ("plant_hours", "Plant time (h)", "tta_trip_metrics.i_plant_vivo_min / 60"),
+    ("origin_detention_hours", "Held after gate-out (h)", "tta_trip_fence_metrics.i_origin_detention_min / 60"),
+    ("dest_detention_hours", "Destination detention (h)", "tta_trip_metrics.i_detention_min / 60"),
+    ("provider_moving_hours", "Moving, TMS (h)", "tta_trip_metrics.i_moving_time_min / 60"),
+    ("provider_stopped_hours", "Stopped, TMS (h)", "tta_trip_metrics.i_stoppage_time_min / 60"),
+    ("route_halts", "Route halts", "gps_stop_events between dispatch and arrival, 10 min+"),
+    ("route_halt_hours", "Route halt time (h)", "sum of those halts' d_duration_min / 60"),
+    ("unusual_halts", "Unusual halts", "route halts meeting the unusual-halt rule"),
+    ("provider_km", "Distance, TMS (km)", "tta_trip_metrics.d_distance_travelled_km"),
+    ("gps_km", "Distance, GPS trail (km)", "tta_trip_route.d_km (dispatch → arrival)"),
+    ("route", "Route", "route variant id from the GPS trail"),
+    ("gps_uptime", "GPS uptime (%)", "tta_trip_metrics.d_uptime_pct"),
+]
+
+
+def trip_ledger(win: pd.DataFrame, assignment: dict, lane: dict, window: dict) -> dict:
+    """One row per trip in the window with every input the lane KPIs use, named
+    by its upstream column, so any figure on the page can be checked against TMS."""
+    ts = lambda x: x.strftime("%Y-%m-%d %H:%M") if pd.notna(x) else None  # noqa: E731
+    h = lambda x: _rnd(x, 2) if pd.notna(x) else None  # noqa: E731
+    rows = []
+    for r in win.sort_values("dept_dt").itertuples():
+        arrived = pd.notna(r.ata_dt) and pd.notna(r.transit_hours)
+        on_time = (bool(r.transit_hours <= r.baseline_hours)
+                   if arrived and pd.notna(r.baseline_hours) else None)
+        rows.append({
+            "trip_id": int(r.trip_id), "transporter": r.transporter, "vehicle": r.vehicle_no,
+            "driver": r.driver_name, "feed": r.trip_scope, "booked": ts(r.booking_dt),
+            "dispatched": ts(r.dept_dt), "arrived": ts(r.ata_dt), "released": ts(r.ata_out_dt),
+            "close_reason": r.trip_closed_reason, "transit_hours": h(r.transit_hours),
+            "clock_hours": h((r.ata_dt - r.dept_dt).total_seconds() / 3600) if pd.notna(r.ata_dt) and pd.notna(r.dept_dt) else None,
+            "baseline_hours": h(r.baseline_hours), "on_time": on_time,
+            "late_by_hours": h(r.transit_hours - r.baseline_hours) if on_time is False else None,
+            "plant_hours": h(r.plant_vivo_hours), "origin_detention_hours": h(r.fence_origin_hours),
+            "dest_detention_hours": h(r.detention_hours),
+            "provider_moving_hours": h(r.run_hours), "provider_stopped_hours": h(r.stop_hours),
+            "route_halts": int(r.n_stops) if r.has_stop_data else None,
+            "route_halt_hours": h(r.stop_min / 60) if r.has_stop_data else None,
+            "unusual_halts": int(r.unusual_n) if r.has_stop_data else None,
+            "provider_km": h(r.distance_km), "gps_km": h(r.route_km),
+            "route": assignment.get(r.trip_id), "gps_uptime": h(r.gps_uptime),
+        })
+    return {"lane": lane,
+            "window": {"date_from": window["date_from"].strftime("%Y-%m-%d"),
+                       "date_to": (window["date_to"] - pd.Timedelta(seconds=1)).strftime("%Y-%m-%d")},
+            "columns": [{"key": k, "label": lbl, "source": src} for k, lbl, src in LEDGER_COLUMNS],
+            "rows": rows}
+
+
 def lane_analysis(conn, df: pd.DataFrame, origin: str, destination: str,
-                  date_from=None, date_to=None) -> dict | None:
+                  date_from=None, date_to=None, include_ledger: bool = False) -> dict | None:
     """Phase 1 lane payload: baselines, overview, transporter ranking,
     delay & detention, driving pattern.
 
@@ -754,6 +931,28 @@ def lane_analysis(conn, df: pd.DataFrame, origin: str, destination: str,
         u = r.get("unusual_per_100_trips")
         r["unusual_index"] = _rnd(u / lane_rate, 2) if u is not None and lane_rate else None
 
+    built = build_variants(routes, win, origin_pt, dest_pt)
+    lane_names = {"origin": lane["origin"].iloc[0], "destination": lane["destination"].iloc[0]}
+    if include_ledger:
+        return trip_ledger(win, built["assignment"], lane_names, {"date_from": start, "date_to": end})
+    routes_section = _route_sections(conn, built, win, lane_names)
+
+    # Suspicious stops + GPS going dark (route_suspicion has the rule and why)
+    from backend.app.services import route_suspicion as rs
+    outages = rs.classify_silences(rs.load_silences(conn, win["trip_id"].tolist()), win) if len(win) else pd.DataFrame()
+    suspicious = rs.suspicious_stops(conn, halts, win, origin_pt, dest_pt, None, outages)
+    gps_dark = rs.gps_dark_section(outages, win)
+    diagnosis = transporter_diagnosis(win, ranking, routes_section["by_carrier"])
+    sus_by = {r["name"]: r for r in suspicious["by_carrier"]}
+    dark_by = {r["name"]: r for r in gps_dark["by_carrier"]}
+    for row in diagnosis["all"]:
+        s_ = sus_by.get(row["name"])
+        if s_ and s_["enough_trips"] and s_["suspicious"] >= 2 and (s_["index"] or 0) >= 2:
+            row["reasons"].append(f"{s_['suspicious']} suspicious stops ({s_['index']:.1f}× the lane's rate)")
+        d_ = dark_by.get(row["name"])
+        if d_ and d_["flag"]:
+            row["reasons"].append(f"GPS goes dark on {d_['dark_pct']:.0f}% of trips (lane {gps_dark['lane_dark_pct']:.0f}%)")
+
     return {
         "lane": {"origin": lane["origin"].iloc[0], "destination": lane["destination"].iloc[0],
                  "scopes": {k: int(n) for k, n in win["trip_scope"].value_counts().items()},
@@ -766,9 +965,12 @@ def lane_analysis(conn, df: pd.DataFrame, origin: str, destination: str,
         "halts": _halt_sections(halts, win, origin_pt, dest_pt),
         **_detail_sections(win),
         "planning": _planning_sections(lane, win, start),
-        "routes": _route_sections(conn, build_variants(routes, win, origin_pt, dest_pt), win,
-                                  {"origin": lane["origin"].iloc[0], "destination": lane["destination"].iloc[0]}),
+        "routes": routes_section,
         "transporters": ranking,
+        "top_transporters": diagnosis,
+        "suspicious_stops": suspicious,
+        "gps_dark": gps_dark,
+        "delay_drivers": delay_drivers(win),
         "best": ranked[0]["name"] if ranked else None,
         "worst": ranked[-1]["name"] if len(ranked) > 1 else None,
         "rank_min_trips": RANK_MIN_TRIPS,

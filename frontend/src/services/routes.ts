@@ -8,3 +8,5 @@ const clean = (p: Record<string, any>) => Object.fromEntries(Object.entries(p).f
 export const listLanes = (params: Record<string, any>) => backendApi.get('/routes/lanes', { params: clean(params) });
 export const getLane = (params: { origin: string; destination: string; date_from?: string; date_to?: string; trip_scope?: string }) =>
   backendApi.get('/routes/lane', { params: clean(params) });
+export const getLaneTrips = (params: { origin: string; destination: string; date_from?: string; date_to?: string; trip_scope?: string }) =>
+  backendApi.get('/routes/lane/trips', { params: clean(params) });

@@ -120,6 +120,48 @@ def _archive(conn, paths, rebuild_routes=False):
     print(f"archive done: {done} rejected={tally}")
 
 
+def _silences(conn, paths):
+    """Record GPS silences (gps_silence_events) for every trip whose pings we
+    still have — live table first, then the purge archives — then rebuild the
+    place grid the suspicious-stop rule reads."""
+    from backend.app.services.route_suspicion import refresh_place_grid
+    from backend.app.services.tta_hotspots import save_trip_silences
+    trip_cols = "i_trip_no, i_cnr_id, s_asset_id, s_trans_name"
+    # Resumable: trips that already have silence rows are skipped (a trip with
+    # none is simply redone — cheap). Long runs get cut off; just run it again.
+    with conn.cursor() as cur:
+        cur.execute("SELECT DISTINCT i_trip_no FROM gps_silence_events")
+        done_trips = {r["i_trip_no"] for r in cur.fetchall()}
+        cur.execute(f"""SELECT {trip_cols} FROM tta_trips t
+                        WHERE EXISTS (SELECT 1 FROM tta_trip_gps g WHERE g.i_trip_no = t.i_trip_no)""")
+        live = [t for t in cur.fetchall() if t["i_trip_no"] not in done_trips]
+    print(f"live trips with pings still to do: {len(live)} (already done: {len(done_trips)})", flush=True)
+    n = 0
+    for i, t in enumerate(live, 1):
+        with conn.cursor() as cur:
+            cur.execute("""SELECT dt_message, d_lat, d_long, is_moving, i_speed, s_device_id
+                           FROM tta_trip_gps WHERE i_trip_no = %s ORDER BY dt_message""", (t["i_trip_no"],))
+            pings = cur.fetchall()
+        if pings:
+            n += save_trip_silences(conn, t, pings)
+        if i % 1000 == 0:
+            print(f"  live {i}/{len(live)}  silences so far {n}", flush=True)
+    seen = {t["i_trip_no"] for t in live} | done_trips
+    for path in paths:
+        print(f"reading {path.name} ...", flush=True)
+        for trip_no, grp in itertools.groupby(_archive_rows(path), key=lambda r: r["i_trip_no"]):
+            if trip_no in seen:
+                continue
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT {trip_cols} FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
+                t = cur.fetchone()
+            pings = sorted(grp, key=lambda r: r["dt_message"])
+            if t and pings:
+                n += save_trip_silences(conn, t, pings)
+    print(f"silences recorded: {n}", flush=True)
+    print(f"place grid: {refresh_place_grid(conn)}", flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -128,12 +170,17 @@ def main() -> int:
                     help="replay purge archives (default: every gps_*.jsonl.gz)")
     ap.add_argument("--rebuild-routes", action="store_true",
                     help="rewrite existing route rows too (after the route logic changed)")
+    ap.add_argument("--silences", action="store_true",
+                    help="record GPS silences from live pings + archives, then rebuild the place grid")
     args = ap.parse_args()
 
     conn = get_conn(read_timeout=3600, write_timeout=3600)
     try:
         if args.status:
             _status(conn)
+            return 0
+        if args.silences:
+            _silences(conn, sorted((Path(settings.BACKUP_DIR) / "archive").glob("gps_*.jsonl.gz")))
             return 0
         if args.archive is not None:
             paths = ([Path(p) for p in args.archive] or

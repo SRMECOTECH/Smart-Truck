@@ -18,6 +18,7 @@ Every step is idempotent and safe to run on each boot:
   9. migrations/schema_geofence_purposes.sql      (fence purposes + boundary versioning)
  10. migrations/widen_fence_role.sql              (s_role VARCHAR(12) -> VARCHAR(32))
  11. migrations/schema_trip_route.sql             (per-trip route trace, survives GPS purge)
+ 12. migrations/schema_route_suspicion.sql       (GPS silences + place grid for suspicious stops)
 
 Controlled by settings.AUTO_MIGRATE (env AUTO_MIGRATE, default on).
 """
@@ -143,6 +144,8 @@ def bootstrap_database() -> dict:
             # Per-trip route trace for Route Analysis. db_maintenance's purge
             # guard reads it, so like schema_geofence.sql it must exist on boot.
             _apply_sql_file(conn, "schema_trip_route.sql"),
+            # GPS silences + the place grid behind the suspicious-stop rule.
+            _apply_sql_file(conn, "schema_route_suspicion.sql"),
         ]
     finally:
         conn.close()

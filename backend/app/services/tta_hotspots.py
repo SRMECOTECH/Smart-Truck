@@ -239,7 +239,7 @@ def _extract_trip(conn, trip: dict, tally: dict) -> int:
     trip_no = trip["i_trip_no"]
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT dt_message, d_lat, d_long, is_moving, s_wpnt1, i_wpnt1_mt
+            """SELECT dt_message, d_lat, d_long, is_moving, i_speed, s_device_id, s_wpnt1, i_wpnt1_mt
                FROM tta_trip_gps WHERE i_trip_no = %s ORDER BY dt_message""",
             (trip_no,),
         )
@@ -269,6 +269,47 @@ def _extract_trip(conn, trip: dict, tally: dict) -> int:
     return save_trip_stops(conn, trip, pings, tally)
 
 
+# A ping silence this long is recorded in gps_silence_events. Raw, not judged:
+# most are a parked device's check-in interval, classified at read time
+# (route_suspicion.classify_silences).
+SILENCE_MIN = 30.0
+
+
+def _num(v, default=0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def save_trip_silences(conn, trip: dict, pings: list[dict]) -> int:
+    """Record every >= SILENCE_MIN gap between consecutive pings. Rewrites the
+    trip's rows; never call with an empty list (it would erase them)."""
+    rows = []
+    for a, b in zip(pings, pings[1:]):
+        minutes = (b["dt_message"] - a["dt_message"]).total_seconds() / 60.0
+        if minutes < SILENCE_MIN:
+            continue
+        la, lo, lb, lob = (_num(a["d_lat"]), _num(a["d_long"]), _num(b["d_lat"]), _num(b["d_long"]))
+        if not (la or lo) or not (lb or lob):        # (0,0) = no fix
+            continue
+        moving = bool(_num(a.get("is_moving"))) or _num(a.get("i_speed")) > 0
+        rows.append((trip["i_trip_no"], trip.get("i_cnr_id"), trip.get("s_asset_id"),
+                     a.get("s_device_id"), trip.get("s_trans_name"), a["dt_message"], b["dt_message"],
+                     round(minutes, 1), round(la, 8), round(lo, 8), round(lb, 8), round(lob, 8),
+                     round(_haversine_m(la, lo, lb, lob) / 1000, 2), int(moving)))
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM gps_silence_events WHERE i_trip_no = %s", (trip["i_trip_no"],))
+        if rows:
+            cur.executemany(
+                """INSERT INTO gps_silence_events
+                   (i_trip_no, cnr_id, s_asset_id, s_device_id, s_trans_name, dt_from, dt_to,
+                    d_minutes, d_lat_from, d_lng_from, d_lat_to, d_lng_to, d_jump_km, b_moving_before)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", rows)
+    conn.commit()
+    return len(rows)
+
+
 def save_trip_stops(conn, trip: dict, pings: list[dict], tally: dict) -> int:
     """Detect + persist one trip's stops from a NON-EMPTY ordered ping list.
 
@@ -277,6 +318,7 @@ def save_trip_stops(conn, trip: dict, pings: list[dict], tally: dict) -> int:
     empty list: it rewrites the trip's rows, so empty input would erase them.
     """
     trip_no = trip["i_trip_no"]
+    save_trip_silences(conn, trip, pings)   # same pings, one pass: GPS silences too
     stops = [s for s in (_summarize(b, tally) for b in _blocks(pings)) if s]
 
     with conn.cursor() as cur:

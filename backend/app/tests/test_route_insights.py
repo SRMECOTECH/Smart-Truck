@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
-from backend.app.services import route_insights
+from backend.app.services import route_insights, route_suspicion
 from backend.app.services.route_insights import (_promise_hours, build_variants, classify_halts, lane_analysis,
                                                  lane_baseline, lane_trips)
 from backend.app.services.trip_route import line_haul, summarize_route
@@ -113,6 +113,7 @@ def test_lane_ranks_carriers_and_grades_each_feed_against_its_own_baseline(monke
     monkeypatch.setattr(route_insights, "_fence_origin_minutes", lambda conn, ids: {})
     monkeypatch.setattr(route_insights, "_load_halts",
                         lambda conn, win: (pd.DataFrame(), set(), pd.DataFrame()))
+    monkeypatch.setattr(route_suspicion, "load_silences", lambda conn, ids: pd.DataFrame())
     hist, win = datetime(2026, 8, 1), datetime(2026, 9, 2)
     rows = (_trips("HIST", "ZONAL", 40, [10.0], hist)          # ZONAL baseline: 10 h
             + _trips("HIST", "LOCAL", 40, [2.0], hist)         # LOCAL baseline: 2 h
@@ -204,6 +205,7 @@ def test_planning_promise_uses_history_before_the_window(monkeypatch):
     monkeypatch.setattr(route_insights, "_fence_origin_minutes", lambda conn, ids: {})
     monkeypatch.setattr(route_insights, "_load_halts",
                         lambda conn, win: (pd.DataFrame(), set(), pd.DataFrame()))
+    monkeypatch.setattr(route_suspicion, "load_silences", lambda conn, ids: pd.DataFrame())
     hist = _trips("H", "ZONAL", 40, [float(h) for h in range(1, 41)], datetime(2026, 8, 1))
     late = _trips("L", "ZONAL", 10, [100.0], datetime(2026, 9, 2))
     res = lane_analysis(None, pd.DataFrame(hist + late), "JAMSHEDPUR", "RANCHI", "2026-09-01", "2026-09-30")

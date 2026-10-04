@@ -170,6 +170,46 @@ export interface LaneRoutes {
            weights: { speed: number; km: number; reliability: number } };
 }
 
+export interface SuspiciousStop {
+  trip_id: number;
+  vehicle: string | null;
+  transporter: string | null;
+  start: string;
+  minutes: number;
+  hour: number;
+  lat: number;
+  lng: number;
+  progress_pct: number | null;
+  trips_passing: number;
+  stop_vehicles: number;
+  nearest_utility: string | null;
+  nearest_utility_kind: string | null;
+  nearest_utility_km: number | null;
+  gps_dark_nearby: boolean;
+  met_vehicles: { vehicle: string; transporter: string | null; together: number; convoy: boolean }[];
+  met_once: boolean;
+  convoy: boolean;
+  priority: 'high' | 'review';
+}
+
+export interface TopTransporter {
+  name: string;
+  trips: number;
+  share_pct: number;
+  measured_trips: number;
+  avg_transit_hours: number | null;
+  gap_hours: number | null;
+  halting_gap_hours: number | null;
+  moving_gap_hours: number | null;
+  km_gap: number | null;
+  on_time_pct: number | null;
+  grade: string | null;
+  rank: number | null;
+  best_route_pct: number | null;
+  headline: string;
+  reasons: string[];
+}
+
 export interface WeeklyPoint {
   week: string;
   trips: number;
@@ -202,6 +242,33 @@ export interface LaneAnalysis {
   halts: LaneHalts;
   routes: LaneRoutes;
   planning: LanePlanning;
+  top_transporters: {
+    lane_avg_transit_hours: number | null; lane_avg_halt_hours: number | null; lane_avg_moving_hours: number | null;
+    measured_trips: number; par_hours: number | null;
+    top: TopTransporter[]; all: TopTransporter[];
+  };
+  delay_drivers: { factor: string; label: string; rho: number | null; trips: number; strength: string; reading: string }[];
+  suspicious_stops: {
+    rules: { min_minutes: number; max_minutes: number; night_stay_min: number; min_carrier_trips: number;
+             route_from: number; route_to: number; end_clear_km: number;
+             max_stop_vehicles: number; min_trips_passing: number; utility_clear_m: number };
+    checked: number;
+    funnel: { step: string; remaining: number }[];
+    stops: SuspiciousStop[];
+    lane_per_100_trips?: number | null;
+    by_carrier: { name: string; trips: number; suspicious: number; per_100_trips: number | null; vehicles: number;
+                  index: number | null; enough_trips: boolean }[];
+    disclaimer?: string;
+  };
+  gps_dark: {
+    rules: { moving_jump_km: number; moving_min_kmph: number; fallback_minutes: number; flag_ratio: number };
+    trips: number; dark_trips: number; lane_dark_pct: number | null; no_check_in_devices: number;
+    by_carrier: { name: string; trips: number; dark_trips: number; dark_pct: number | null;
+                  moving_blackouts: number; parked_outages: number; flag: boolean }[];
+    by_vehicle: { s_asset_id: string; transporter: string; dark_trips: number }[];
+    events: { trip_id: number; vehicle: string | null; transporter: string | null; kind: string; from: string;
+              minutes: number; jump_km: number; lat: number; lng: number }[];
+  };
   time_patterns: { day_of_week: number; hour_of_day: number; trip_count: number; median_transit_hours: number | null }[];
   top_drivers: { driver_name: string; trips: number; transporter: string | null;
                  median_transit_hours: number | null; on_time_pct: number | null }[];

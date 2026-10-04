@@ -70,6 +70,20 @@ def get_lane(origin: str, destination: str, date_from: str = "", date_to: str = 
     return res
 
 
+@router.get("/lane/trips", description=(
+    "The trip-level record behind every /routes/lane figure: one row per trip in the "
+    "window with each input value and the upstream TMS column it comes from, so any KPI "
+    "can be reconciled against the source. Same parameters and consignor scope as /lane."))
+def get_lane_trips(origin: str, destination: str, date_from: str = "", date_to: str = "",
+                   trip_scope: str = "",
+                   scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    res = route_insights.lane_analysis(conn, _lane_frame(conn, scope, trip_scope), origin, destination,
+                                       date_from or None, date_to or None, include_ledger=True)
+    if res is None:
+        raise HTTPException(404, "No trips on this lane in scope")
+    return res
+
+
 @router.get("", description=(
     "Origin -> destination lanes with trip, duration, ETA and distance KPIs. All-time by "
     "default (stored summary); with date_from/date_to (YYYY-MM-DD) computed live over trips "
