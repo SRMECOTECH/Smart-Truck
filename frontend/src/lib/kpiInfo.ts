@@ -39,12 +39,20 @@ export const KPI_INFO = {
 
   // ── Analytics · Executive Overview ──────────────────────────────
   otd: {
-    what: 'On-time delivery — share of delivered trips the provider marks on time (falls back to arrival vs ETA). Local-feed trips carry no delivery status and are left out.',
-    formula: 'on_time_deliveries ÷ delivered_trips × 100',
+    what: 'On-time delivery — share of deliveries the provider marks on time (falls back to arrival vs ETA). Counted per delivery, as eTrans lists them: a two-drop trip counts twice. Local-feed trips carry no delivery status and are left out.',
+    formula: 'on_time_deliveries ÷ deliveries_with_an_outcome × 100',
   },
   avgTransit: {
-    what: 'Average provider transit time, dispatch to arrival. Force-closed trips reported as 0 are left out. Mixes local and zonal trips unless you filter by trip scope.',
-    formula: 'AVG(transit_hours), 0 excluded',
+    what: 'Average provider transit time per delivery, dispatch to the arrival at that drop. Force-closed deliveries reported as 0 are left out. Mixes local and zonal trips unless you filter by trip scope.',
+    formula: 'AVG(transit_hours) over deliveries, 0 excluded',
+  },
+  deliveries: {
+    what: 'Deliveries — one per eTrans record. A multi-drop trip has one record per drop, so this matches the row count of the eTrans report for the same departure dates. Averages and percentages on this page are taken over deliveries.',
+    formula: 'COUNT(eTrans records)',
+  },
+  totalTripsDistinct: {
+    what: 'Distinct trip numbers. A multi-drop trip counts once here and once per drop under Deliveries.',
+    formula: 'COUNT(DISTINCT trip_no)',
   },
   medianTransit: {
     what: 'Median transit time — half of trips are faster, half slower. Robust to outliers.',
@@ -59,7 +67,7 @@ export const KPI_INFO = {
     formula: 'COUNT(DISTINCT transporter)',
   },
   avgDetention: {
-    what: 'Average time trucks sat detained at plant/destination (loading & unloading waits).',
+    what: 'Average time trucks sat detained at the destination: gate-out minus arrival there.',
     formula: 'AVG(detention_hours)',
   },
   violationsPerTrip: {
@@ -70,13 +78,14 @@ export const KPI_INFO = {
     what: 'Among trips that were late, the average size of the delay.',
     formula: 'AVG(ata_dt − eta_dt) for late trips, in hours',
   },
-  plantVivo: {
-    what: 'Average in-plant dwell time (arrival at plant to dispatch), as reported by the provider.',
-    formula: 'AVG(plant_vivo_hours)',
-  },
   dispatchLead: {
     what: 'Average lead time from booking to actual dispatch.',
     formula: 'AVG(dept_dt − booking_dt) in hours',
+  },
+  gpsCompliance: {
+    what: 'Share of trips whose GPS tracker was working for at least the target share of the journey (default 90%). Only trips the provider reports an uptime for are counted: it does so once a trip has arrived, and never for the Local feed.',
+    formula: 'trips with gps_uptime_pct >= 90 / trips with a gps_uptime_pct x 100',
+    source: 'tta_trip_metrics.d_uptime_pct (provider up_time_per)',
   },
   gpsUptime: {
     what: 'Average share of the journey with live GPS coverage (tracking quality).',

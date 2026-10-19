@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { MapPin, Users, Truck, Gauge, Target, TrendingUp, Clock, ShieldCheck, AlertTriangle, Brain, Sparkles, ArrowRight, Search } from 'lucide-react';
+import { MapPin, Package, Users, Truck, Gauge, Target, TrendingUp, Clock, ShieldCheck, AlertTriangle, Brain, Sparkles, ArrowRight, Search } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import KPICard from '../components/ui/KPICard';
 import DateRangeFilter from '../components/ui/DateRangeFilter';
@@ -170,10 +170,13 @@ export default function Dashboard() {
         note={summary ? `${formatNumber(summary.total_trips)} trips in range` : undefined} />
 
       {sLoad ? <Spinner /> : summary && (
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
+        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4 mb-6">
           <KPICard label="Total Trips" value={formatNumber(summary.total_trips)} icon={MapPin} color="blue"
             info={KPI_INFO.totalTrips} drillLabel="See trips in range"
             onDrill={() => drill('fleet.total_trips', { subtitle: rangeLabel })} />
+          <KPICard label="Deliveries" value={formatNumber(summary.total_deliveries)} icon={Package} color="blue"
+            info={KPI_INFO.deliveries} drillLabel="See every delivery in range"
+            onDrill={() => drill('fleet.total_deliveries', { subtitle: rangeLabel })} />
           <KPICard label="Active Drivers" value={formatNumber(summary.total_drivers)} icon={Users} color="green"
             info={KPI_INFO.activeDrivers} drillLabel="See active drivers"
             onDrill={() => drill('fleet.total_drivers', { subtitle: `Trips in ${rangeLabel}` })} />

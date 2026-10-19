@@ -11,6 +11,7 @@ reference implementation, and it keeps every figure's logic in one place.
 """
 import logging
 import re
+import threading
 import time
 
 import numpy as np
@@ -35,8 +36,7 @@ GROUP_FIELDS = ["transporter", "destination", "vehicle_category", "own_market",
                 # trips vs zonal's 75.8%), so a raw OTD comparison is not
                 # like-for-like.
                 "trip_scope",
-                # driver / vehicle / lane over BOTH feeds (by name): the id-keyed
-                # /drivers, /vehicles, /routes cover zonal trips only
+                # driver / vehicle / lane by name, for the chosen feed
                 "driver_name", "vehicle_no", "lane"]
 
 # UI/chatbot-friendly aliases -> canonical df column. Lets the Trip Analysis
@@ -56,56 +56,102 @@ def resolve_group_field(by: str) -> str:
 
 SPEED_CAP_KMPH = 110
 
+# ONE ROW PER DELIVERY (decided 2026-10-18: KPIs are counted per delivery, the
+# way eTrans lists them). eTrans sends one record per delivery and, over 288
+# multi-drop zonal trips on 4-18 Oct, nearly every measure differs between a
+# trip's deliveries — consignee, destination, ETA/ATA, status, transit,
+# detention, moving/stoppage, distance (cumulative to that drop), violations,
+# even departure, plant vivo and GPS uptime. Each row therefore takes every
+# measure from its own delivery (tta_trip_legs). What is the same on every
+# delivery (vehicle, transporter, origin, driver, own/market, device) comes from
+# the trip. A blank on a delivery is a real blank (eTrans sent NA for that
+# drop): it is NEVER filled from the trip row, which holds the LAST drop's
+# values — that filled trip 30272992's first drop with the second drop's GPS
+# uptime and on-time status. Only a trip with no legs at all uses the trip row.
+#
+# `trip_id` is therefore NOT unique. Count trips with nunique("trip_id"),
+# deliveries with len(); per-trip GPS facts (halts, route trace, fence origin
+# detention) go on one row per trip — see one_per_trip().
 _LOAD_SQL = """
 SELECT t.i_trip_no                 AS trip_id,
+       l.i_trip_seq                AS leg,
        t.i_cnr_id                  AS cnr_id,
        t.s_trans_name              AS transporter,
        t.s_asset_id                AS vehicle_no,
        t.s_asset_type              AS vehicle_type,
        t.s_cnr_name                AS consignor,
-       t.s_cne_name                AS consignee,
+       IF(l.i_trip_no IS NULL, t.s_cne_name, l.s_cne_name)               AS consignee,
        t.s_org_node_name           AS origin,
-       t.s_dest_node_name          AS destination,
+       IF(l.i_trip_no IS NULL, t.s_dest_node_name, l.s_dest_node_name)   AS destination,
        t.s_driver_name             AS driver_name,
        t.c_trip_status             AS trip_status,
        t.s_trip_scope              AS trip_scope,
-       t.s_close_reason            AS trip_closed_reason,
-       t.dt_booking                AS booking_dt,
-       t.dt_trip_start             AS dept_dt,
-       t.dt_trip_eta               AS eta_dt,
-       t.dt_trip_ata               AS ata_dt,
-       t.dt_trip_end               AS closing_dt,
-       m.dt_ata_out                AS ata_out_dt,
-       m.dt_delivery               AS delivery_date,
-       m.s_delivery_status         AS delivery_status,
-       m.i_delivery_delta_min      AS delivery_delta_min,
-       m.i_transit_time_min        AS transit_min,
-       m.i_detention_min           AS detention_min,
-       m.i_moving_time_min         AS moving_min,
-       m.i_stoppage_time_min       AS stoppage_min,
-       m.i_plant_vivo_min          AS plant_vivo_min,
-       m.d_distance_travelled_km   AS distance_km,
-       m.i_speed_violation         AS speed_violations,
-       m.d_uptime_pct              AS gps_uptime,
+       IF(l.i_trip_no IS NULL, t.s_close_reason, l.s_close_reason)       AS trip_closed_reason,
+       IF(l.i_trip_no IS NULL, t.dt_booking, l.dt_booking)               AS booking_dt,
+       IF(l.i_trip_no IS NULL, t.dt_trip_start, l.dt_trip_start)         AS dept_dt,
+       IF(l.i_trip_no IS NULL, t.dt_trip_eta, l.dt_trip_eta)             AS eta_dt,
+       IF(l.i_trip_no IS NULL, t.dt_trip_ata, l.dt_trip_ata)  AS ata_dt,
+       IF(l.i_trip_no IS NULL, t.dt_trip_end, l.dt_trip_end)             AS closing_dt,
+       IF(l.i_trip_no IS NULL, m.dt_ata_out, l.dt_ata_out)    AS ata_out_dt,
+       IF(l.i_trip_no IS NULL, m.dt_delivery, l.dt_delivery)             AS delivery_date,
+       IF(l.i_trip_no IS NULL, m.s_delivery_status, l.s_delivery_status) AS delivery_status,
+       IF(l.i_trip_no IS NULL, m.i_delivery_delta_min, l.i_delivery_delta_min) AS delivery_delta_min,
+       IF(l.i_trip_no IS NULL, m.i_transit_time_min, l.i_transit_time_min)     AS transit_min,
+       IF(l.i_trip_no IS NULL, m.i_detention_min, l.i_detention_min)           AS detention_min,
+       IF(l.i_trip_no IS NULL, m.i_moving_time_min, l.i_moving_time_min)       AS moving_min,
+       IF(l.i_trip_no IS NULL, m.i_stoppage_time_min, l.i_stoppage_time_min)   AS stoppage_min,
+       IF(l.i_trip_no IS NULL, m.i_plant_vivo_min, l.i_plant_vivo_min)   AS plant_vivo_min,
+       IF(l.i_trip_no IS NULL, m.d_distance_travelled_km, l.d_distance_travelled_km) AS distance_km,
+       IF(l.i_trip_no IS NULL, m.i_speed_violation, l.i_speed_violation)       AS speed_violations,
+       IF(l.i_trip_no IS NULL, m.d_uptime_pct, l.d_uptime_pct)           AS gps_uptime,
        m.s_service_provider        AS own_market,
        m.s_tag                     AS device_type,
        m.s_asset_make              AS asset_make,
-       m.i_cne_pin                 AS pin_code
+       IF(l.i_trip_no IS NULL, m.i_cne_pin, l.i_cne_pin)                 AS pin_code
 FROM tta_trips t
 LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
+LEFT JOIN tta_trip_legs l ON l.i_trip_no = t.i_trip_no
 """
 
 # ----------------------------------------------------------------------
 # Load + feature engineering (mirrors the TTA_Analysis ETL derivations)
 # ----------------------------------------------------------------------
 
-_CACHE: dict = {"df": None, "ts": 0.0}
+_CACHE: dict = {"df": None, "ts": 0.0, "gen": 0}
 _CACHE_TTL_S = 60
+# One rebuild at a time: a page that fires several requests at once used to
+# rebuild the whole frame in every request thread when the cache expired.
+_LOAD_LOCK = threading.Lock()
+
+
+def trip_counts(df: pd.DataFrame) -> dict:
+    """{"trips": distinct trip numbers, "deliveries": rows} for a slice of the
+    per-delivery frame. eTrans lists deliveries (191 records = 181 trips on
+    16-17 Oct), so every count carries both and neither is mislabelled.
+    Works on a frame indexed by trip_id too."""
+    ids = df["trip_id"] if "trip_id" in df.columns else df.index.to_series()
+    return {"trips": int(ids.nunique()), "deliveries": int(len(df))}
+
+
+def one_per_trip(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per trip out of the per-delivery frame: its last delivery to
+    arrive (by arrival, then trip_seq), i.e. where the physical journey ended.
+
+    For facts about the JOURNEY, not a delivery — GPS halts, the route trace,
+    fence origin detention, silences. Attaching those to every delivery would
+    count a two-drop trip's halts twice.
+    """
+    if df.empty:
+        return df
+    keys = [c for c in ("trip_id", "ata_dt", "leg") if c in df.columns]
+    return (df.sort_values(keys, na_position="first", kind="stable")
+              .drop_duplicates("trip_id", keep="last"))
 
 
 def invalidate_cache():
     _CACHE["df"] = None
     _CACHE["ts"] = 0.0
+    _CACHE["gen"] += 1  # a background rebuild already running must not store pre-write data
 
 
 def _vehicle_category(vt) -> str:
@@ -135,9 +181,43 @@ def _own_market(v) -> object:
 
 
 def load_df(conn) -> pd.DataFrame:
-    """Joined trips+metrics frame with all derived analytics columns."""
+    """Joined trips+metrics frame with all derived analytics columns.
+
+    Stale-while-refresh: once built, an expired frame is still served while ONE
+    background thread rebuilds it, so no request waits on the ~10-25 s rebuild.
+    Only the first load and a load after invalidate_cache() (an upload) wait.
+    """
+    df = _CACHE["df"]
+    if df is not None:
+        if time.time() - _CACHE["ts"] >= _CACHE_TTL_S and _LOAD_LOCK.acquire(blocking=False):
+            threading.Thread(target=_refresh_in_background, args=(_CACHE["gen"],),
+                             daemon=True, name="load_df-refresh").start()
+        return df
+    with _LOAD_LOCK:  # re-checked inside: the first waiter's rebuild serves the rest
+        return _load_df_locked(conn)
+
+
+def _refresh_in_background(gen: int) -> None:
+    """Rebuild on its own connection (the request's closes when it ends).
+    Runs holding _LOAD_LOCK, acquired by load_df."""
+    try:
+        from backend.app.core.database import get_connection
+        conn = get_connection()
+        try:
+            df = _load_df_locked(conn, store=False)
+        finally:
+            conn.close()
+        if _CACHE["gen"] == gen:
+            _CACHE["df"], _CACHE["ts"] = df, time.time()
+    except Exception:
+        logger.exception("Background rebuild of the analytics frame failed; serving the previous one")
+    finally:
+        _LOAD_LOCK.release()
+
+
+def _load_df_locked(conn, store: bool = True) -> pd.DataFrame:
     now = time.time()
-    if _CACHE["df"] is not None and now - _CACHE["ts"] < _CACHE_TTL_S:
+    if store and _CACHE["df"] is not None and now - _CACHE["ts"] < _CACHE_TTL_S:
         return _CACHE["df"]
 
     # the app's pymysql connection uses DictCursor, which pd.read_sql
@@ -157,6 +237,9 @@ def load_df(conn) -> pd.DataFrame:
     df["transit_hours"] = pd.to_numeric(df["transit_min"], errors="coerce") / 60.0
     df.loc[df["transit_hours"] <= 0, "transit_hours"] = np.nan
     df["detention_hours"] = pd.to_numeric(df["detention_min"], errors="coerce") / 60.0
+    # the feed sends "00:00" until a truck is released: with no gate-out that
+    # 0 means "not yet", not a zero wait (same rule as the Trips list KPIs)
+    df.loc[df["ata_out_dt"].isna() & (df["detention_hours"] == 0), "detention_hours"] = np.nan
     df["run_hours"] = pd.to_numeric(df["moving_min"], errors="coerce") / 60.0
     df["stop_hours"] = pd.to_numeric(df["stoppage_min"], errors="coerce") / 60.0
     df["plant_vivo_hours"] = pd.to_numeric(df["plant_vivo_min"], errors="coerce") / 60.0
@@ -172,11 +255,11 @@ def load_df(conn) -> pd.DataFrame:
 
     # numeric coercion
     df["distance_km"] = pd.to_numeric(df["distance_km"], errors="coerce")
-    # LOCAL trips carry no violation telemetry: keep the int column (0) but
-    # remember which trips reported, so per-trip rates don't divide by them
+    # LOCAL trips carry no violation telemetry: unknown stays NaN (not 0 alerts),
+    # sums use min_count=1 so a slice with no telemetry is null, not 0
     _sv = pd.to_numeric(df["speed_violations"], errors="coerce")
     df["has_violation_data"] = _sv.notna()
-    df["speed_violations"] = _sv.fillna(0).astype(int)
+    df["speed_violations"] = _sv
 
     # the feed spells some carriers in two cases ('Utility Transport Company' /
     # 'UTILITY TRANSPORT COMPANY'); fold case/whitespace variants onto the most
@@ -249,8 +332,9 @@ def load_df(conn) -> pd.DataFrame:
     df = df.drop(columns=["transit_min", "detention_min", "moving_min",
                           "stoppage_min", "plant_vivo_min", "delivery_delta_min"])
 
-    _CACHE["df"] = df
-    _CACHE["ts"] = now
+    if store:
+        _CACHE["df"] = df
+        _CACHE["ts"] = now
     return df
 
 
@@ -307,6 +391,17 @@ def clean_records(df: pd.DataFrame, digits: int = 2) -> list[dict]:
     return df.astype(object).where(pd.notna(df), None).to_dict("records")
 
 
+# GPS compliance: a trip is compliant when the provider's GPS uptime meets the
+# target. Only trips that report uptime count (the provider sends it once a trip
+# has arrived; the LOCAL feed never does), so no data stays null, never 0%.
+GPS_COMPLIANCE_TARGET = 90.0
+
+
+def gps_compliance(s: pd.Series, target: float = GPS_COMPLIANCE_TARGET):
+    s = pd.to_numeric(s, errors="coerce").dropna()
+    return _rnd(100 * float((s >= target).mean())) if len(s) else None
+
+
 def _otd(s: pd.Series):
     s = s.dropna()
     return round(100 * float(s.mean()), 1) if len(s) else None
@@ -325,12 +420,14 @@ def _rnd(v, d=1):
 # KPIs
 # ----------------------------------------------------------------------
 
-def _kpi_block(df: pd.DataFrame) -> dict:
+def _kpi_block(df: pd.DataFrame, gps_target: float = GPS_COMPLIANCE_TARGET) -> dict:
     if df.empty:
         return {}
     delayed = df.loc[df["is_on_time"] == 0, "delivery_delta_hours"].dropna()
     return {
-        "trips": int(len(df)),
+        # per delivery from here down, as eTrans lists them; trips = distinct trip numbers
+        "trips": int(df["trip_id"].nunique()),
+        "deliveries": int(len(df)),
         "transporters": int(df["transporter"].nunique()),
         "vehicles": int(df["vehicle_no"].nunique()),
         "destinations": int(df["destination"].nunique()),
@@ -343,9 +440,11 @@ def _kpi_block(df: pd.DataFrame) -> dict:
         "avg_detention_hours": _rnd(df["detention_hours"].mean(skipna=True)),
         "avg_plant_vivo_hours": _rnd(df["plant_vivo_hours"].mean(skipna=True)),
         "avg_dispatch_lead_hours": _rnd(df["dispatch_lead_hours"].mean(skipna=True)),
-        "speed_violations": int(df["speed_violations"].sum()),
+        "speed_violations": (None if not df["has_violation_data"].any()
+                             else int(df["speed_violations"].sum())),
         "avg_violations_per_trip": _rnd(df.loc[df["has_violation_data"], "speed_violations"].mean()),
         "avg_gps_uptime": _rnd(df["gps_uptime"].mean(skipna=True)),
+        "gps_compliance_pct": gps_compliance(df["gps_uptime"], gps_target),
         "avg_speed_kmph": _rnd(df["avg_speed_kmph"].mean(skipna=True)),
         # share among trips that record own/market (LOCAL trips don't)
         "market_share_pct": _rnd(100 * (df["own_market"].dropna() == "Market").mean()),
@@ -354,7 +453,8 @@ def _kpi_block(df: pd.DataFrame) -> dict:
 
 def kpis(conn, f: dict) -> dict:
     df = apply_filters(load_df(conn), f)
-    cur = _kpi_block(df)
+    target = f.get("gps_target") or GPS_COMPLIANCE_TARGET
+    cur = _kpi_block(df, target)
     prev = {}
     if not df.empty and df["dept_dt"].notna().any():
         if f.get("date_from") and f.get("date_to"):
@@ -367,12 +467,15 @@ def kpis(conn, f: dict) -> dict:
             span = max(end - start, pd.Timedelta(days=1))
         full = apply_filters(load_df(conn), {**f, "date_from": None, "date_to": None})
         prev_df = full[(full["dept_dt"] >= start - span) & (full["dept_dt"] < start)]
-        prev = _kpi_block(prev_df)
+        prev = _kpi_block(prev_df, target)
     deltas = {}
     for k, v in cur.items():
         pv = prev.get(k)
         if isinstance(v, (int, float)) and isinstance(pv, (int, float)) and pv:
             deltas[k] = round(100 * (v - pv) / abs(pv), 1)
+    # context for gps_compliance_pct (not KPIs themselves, so outside the drillable block)
+    cur["gps_trips_measured"] = int(df["gps_uptime"].notna().sum()) if "gps_uptime" in df else 0
+    cur["gps_target_pct"] = target
     return {"current": cur, "previous": prev, "delta_pct": deltas}
 
 
@@ -386,12 +489,12 @@ def timeseries(conn, f: dict, granularity: str = "D") -> list[dict]:
         return []
     key = {"D": "dept_date", "W": "dept_week", "M": "dept_month"}.get(granularity, "dept_date")
     g = df.groupby(key).agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
         avg_transit_hours=("transit_hours", "mean"),
         avg_detention_hours=("detention_hours", "mean"),
         total_km=("distance_km", lambda s: s.sum(min_count=1)),
-        speed_violations=("speed_violations", "sum"),
+        speed_violations=("speed_violations", lambda s: s.sum(min_count=1)),
         avg_dispatch_lead_hours=("dispatch_lead_hours", "mean"),
     ).reset_index().rename(columns={key: "period"}).sort_values("period")
     return clean_records(g)
@@ -409,7 +512,7 @@ def _group_summary_df(df: pd.DataFrame, by: str, min_trips: int = 1) -> list[dic
     if sub.empty:
         return []
     g = sub.groupby(by).agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
         # trips behind otd_pct (count skips unknowns), so callers can pool OTD
         otd_known_trips=("is_on_time", "count"),
@@ -422,7 +525,7 @@ def _group_summary_df(df: pd.DataFrame, by: str, min_trips: int = 1) -> list[dic
         # null, not 0 km, for a group with no distance (LOCAL trips carry none)
         total_km=("distance_km", lambda s: s.sum(min_count=1)),
         avg_speed_kmph=("avg_speed_kmph", "mean"),
-        speed_violations=("speed_violations", "sum"),
+        speed_violations=("speed_violations", lambda s: s.sum(min_count=1)),
         _viol_n=("has_violation_data", "sum"),
         avg_gps_uptime=("gps_uptime", "mean"),
         vehicles=("vehicle_no", "nunique"),
@@ -432,7 +535,7 @@ def _group_summary_df(df: pd.DataFrame, by: str, min_trips: int = 1) -> list[dic
     # per trip that reports violation telemetry (LOCAL trips carry none)
     g["violations_per_trip"] = (g["speed_violations"] / g["_viol_n"].replace(0, np.nan)).round(1)
     g = g.drop(columns="_viol_n")
-    g["share_pct"] = (100 * g["trips"] / len(df)).round(1)
+    g["share_pct"] = (100 * g["deliveries"] / len(df)).round(1)
     # mean of each trip's own (transit - plan): subtracting two averages taken
     # over different trips (plan exists where transit doesn't) is not a variance
     g["schedule_variance_hours"] = g["_sched_var"].round(1)
@@ -453,7 +556,7 @@ def geo_points(conn, f: dict) -> dict:
     pts = []
     if not mapped.empty:
         g = mapped.groupby(["destination", "dest_lat", "dest_lon"]).agg(
-            trips=("trip_id", "count"),
+            trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
             otd_pct=("is_on_time", _otd),
             avg_transit_hours=("transit_hours", "mean"),
             avg_distance_km=("distance_km", "mean"),
@@ -519,9 +622,6 @@ def correlation(conn, f: dict) -> dict:
     cols = [c for c in NUMERIC_METRICS if c in df.columns and df[c].notna().sum() > 10]
     if len(cols) < 2:
         return {"labels": [], "values": []}
-    # speed_violations is 0-filled at load; a trip with no telemetry (LOCAL) is
-    # unknown, not a zero-alert trip, and must not enter the pairs
-    df = df.assign(speed_violations=df["speed_violations"].where(df["has_violation_data"]))
     cols = [c for c in cols if df[c].notna().sum() > 10]
     corr = df[cols].corr().round(2)
     # Cast to object before None-substitution so NaN correlations (a column with
@@ -599,7 +699,7 @@ def outliers(conn, f: dict, z_threshold: float = 3.0, min_lane_trips: int = 8) -
     sub["lane_mean_transit"] = mean.round(1)
     sub["z_score"] = ((sub["transit_hours"] - mean) / std.replace(0, np.nan)).round(2)
     flagged = sub[(counts >= min_lane_trips) & (sub["z_score"].abs() >= z_threshold)]
-    cols = ["trip_id", "dept_dt", "transporter", "vehicle_no", "destination", "distance_km",
+    cols = ["trip_id", "leg", "dept_dt", "transporter", "vehicle_no", "destination", "distance_km",
             "transit_hours", "lane_mean_transit", "z_score", "delivery_status", "driver_name"]
     flagged = flagged[cols].sort_values("z_score", key=lambda s: s.abs(), ascending=False).head(200)
     return clean_records(flagged)
@@ -622,7 +722,7 @@ def fleet(conn, f: dict) -> dict:
     if df.empty:
         return out
     veh = df.dropna(subset=["vehicle_no"]).groupby("vehicle_no").agg(
-        trips=("trip_id", "count"), violations=("speed_violations", "sum"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"), violations=("speed_violations", lambda s: s.sum(min_count=1)),
         avg_gps_uptime=("gps_uptime", "mean"),
         total_km=("distance_km", lambda s: s.sum(min_count=1)),
         transporter=("transporter", "first"),
@@ -673,7 +773,7 @@ def meta(conn, f: dict | None = None) -> dict:
 
 
 RECORD_COLS = [
-    "trip_id", "dept_dt", "transporter", "vehicle_no", "vehicle_category",
+    "trip_id", "leg", "dept_dt", "transporter", "vehicle_no", "vehicle_category",
     "own_market", "consignor", "consignee", "origin", "destination", "driver_name",
     "eta_dt", "ata_dt", "closing_dt", "delivery_status", "transit_hours",
     "planned_transit_hours", "detention_hours", "distance_km", "avg_speed_kmph",
@@ -712,6 +812,10 @@ def _drill_columns(spec, available) -> list[str]:
     the id would be dropped from the payload and every row would be unclickable.
     """
     keys = [c["key"] for c in spec.columns]
+    # Rows are deliveries: show the delivery number next to the trip number so
+    # a multi-drop trip's two rows are told apart, not mistaken for duplicates.
+    if "trip_id" in keys and "leg" not in keys:
+        keys.insert(keys.index("trip_id") + 1, "leg")
     keys += _LINK_KEY_RE.findall(spec.row_link or "")
     seen, out = set(), []
     for k in keys:

@@ -60,7 +60,7 @@ def _key(radius_km: float, benchmark_min: float):
 # Bump when build_plant_delay's output changes, so analyses cached under the
 # old logic are recomputed (the inside/yard split moved from distance to
 # category; trip 30009783 kept serving 781/85 instead of 547/319).
-_SIG_VERSION = "v2"
+_SIG_VERSION = "v3"  # v3: window.method names why the radius was used
 
 
 def _gps_sig(conn, trip_no: int) -> str:

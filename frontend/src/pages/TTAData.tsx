@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Database, UploadCloud, CheckCircle, XCircle, Satellite, MapPin, Activity,
-  Clock, Target, Route as RouteIcon, GitCompareArrows, Download, Timer,
+  Clock, Target, Route as RouteIcon, GitCompareArrows, Download, Timer, Package,
 } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import DataTable from '../components/ui/DataTable';
@@ -11,6 +11,7 @@ import SearchInput from '../components/ui/SearchInput';
 import Spinner from '../components/ui/Spinner';
 import Badge from '../components/ui/Badge';
 import KPICard from '../components/ui/KPICard';
+import { KPI_INFO } from '../lib/kpiInfo';
 import { useApi } from '../hooks/useApi';
 import { useKpiDrill } from '../hooks/useKpiDrill';
 import { backendApi } from '../services/api';
@@ -102,6 +103,8 @@ export default function TTAData() {
         className="accent-blue-600 cursor-pointer" title="Select for comparison" />
     ) },
     { key: 'i_trip_no', label: 'Trip No', render: (r: TTATripRow) => <span className="text-blue-400 font-medium">{r.i_trip_no}</span> },
+    // one row per delivery, as eTrans lists them: a two-drop trip shows drops 1 and 2
+    { key: 'i_trip_seq', label: 'Drop', render: (r: TTATripRow) => r.i_trip_seq ?? 1 },
     { key: 's_asset_id', label: 'Vehicle', render: (r: TTATripRow) => r.s_asset_id ?? '-' },
     { key: 's_driver_name', label: 'Driver', render: (r: TTATripRow) => r.s_driver_name ?? '-' },
     { key: 's_cnr_name', label: 'Consignor', render: (r: TTATripRow) => (
@@ -128,9 +131,13 @@ export default function TTAData() {
     <PageContainer title="Trips">
       {/* KPI strip */}
       {k && (
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-6">
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-9 gap-3 mb-6">
           <KPICard label="Total Trips" value={formatNumber(k.total_trips)} icon={MapPin} color="blue"
+            info={KPI_INFO.totalTripsDistinct}
             drillLabel="List these trips" onDrill={() => drill('trips.total_trips')} />
+          <KPICard label="Deliveries" value={formatNumber(k.total_deliveries)} icon={Package} color="blue"
+            info={KPI_INFO.deliveries}
+            drillLabel="List every delivery" onDrill={() => drill('trips.total_deliveries')} />
           <KPICard label="Closed" value={formatNumber(k.closed_trips)} icon={CheckCircle} color="green"
             drillLabel="List the closed trips" onDrill={() => drill('trips.closed_trips')} />
           <KPICard label="Active" value={formatNumber(k.active_trips)} icon={Activity} color="amber"
@@ -143,7 +150,8 @@ export default function TTAData() {
             drillLabel="See the longest detentions" onDrill={() => drill('trips.avg_detention_min')} />
           <KPICard label="Total Distance" value={formatDistance(k.total_distance_km != null ? Number(k.total_distance_km) : null)} icon={RouteIcon} color="cyan"
             drillLabel="See the longest hauls" onDrill={() => drill('trips.total_distance_km')} />
-          <KPICard label="GPS Tracked (ever)" value={formatPercent(k.gps_coverage_pct)} icon={Satellite} color="blue"
+          <KPICard label="GPS Tracked (last count)" value={formatPercent(k.gps_coverage_pct)} icon={Satellite} color="blue"
+            info={{ what: 'Share of trips that had GPS pings at their last stored count. The count is set when GPS loads and recounted by the scheduled refresh; trips whose pings were purged keep counting until the next refresh.', formula: 'COUNT(gps_ping_count > 0) ÷ COUNT(*) × 100' }}
             drillLabel="See the untracked trips" onDrill={() => drill('trips.gps_coverage_pct')} />
         </div>
       )}

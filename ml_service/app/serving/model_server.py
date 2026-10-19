@@ -249,6 +249,8 @@ def predict_eta_full(conn, trip_data: dict) -> dict:
         "features_used": {k: round(float(v), 4) for k, v in feature_df.iloc[0].to_dict().items()},
         "route_avg_duration": route.get("route_avg_duration"),
         "driver_avg_duration": driver.get("driver_avg_duration"),
+        # "model" = trained model on lane history; the OSRM branch below overwrites it.
+        "estimation_source": "model",
     }
 
     # If OSRM was used and model returned 0 or None, fall back to OSRM estimate

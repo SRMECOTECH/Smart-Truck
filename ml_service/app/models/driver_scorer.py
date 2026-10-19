@@ -54,7 +54,7 @@ def fetch_driver_trip_stats(conn) -> pd.DataFrame:
                 COUNT(CASE WHEN HOUR(trip_start) >= 22 OR HOUR(trip_start) <= 5 THEN 1 END) AS night_trips,
                 COUNT(*) AS total
             FROM trips
-            WHERE trip_duration_minutes IS NOT NULL
+            WHERE trip_scope = 'ZONAL' AND trip_duration_minutes IS NOT NULL
               AND trip_duration_minutes > 0
               AND driver_id IS NOT NULL
               AND eta_data_status = 'available'

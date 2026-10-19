@@ -32,7 +32,7 @@ for wn, (d0, d1) in WINDOWS.items():
         SELECT t.driver_id k, SUM({BASE}) n_eta, COUNT(*) n_all,
                ROUND(SUM(CASE WHEN {BASE} AND t.eta_met = 1 THEN 1 ELSE 0 END) /
                      NULLIF(SUM(CASE WHEN {BASE} THEN t.eta_met IS NOT NULL END), 0) * 100, 2) rate
-        FROM trips t JOIN drivers d ON d.id = t.driver_id WHERE {win()} GROUP BY t.driver_id""", (d0, d1))}
+        FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t JOIN drivers d ON d.id = t.driver_id WHERE {win()} GROUP BY t.driver_id""", (d0, d1))}
     ref_eta = {k: v for k, v in ref.items() if v["n_eta"]}
     for scope in ({}, {"consignor_id": 540}):
         total, rows = walk("/drivers", "driver_id", date_from=d0, date_to=d1, **scope)
@@ -50,7 +50,7 @@ for wn, (d0, d1) in WINDOWS.items():
     # ---- /vehicles
     ref = {r["k"]: r for r in sql(f"""
         SELECT t.vehicle_id k, SUM({BASE}) n_eta, COUNT(*) n_all
-        FROM trips t JOIN vehicles v ON v.id = t.vehicle_id WHERE {win()} GROUP BY t.vehicle_id""", (d0, d1))}
+        FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t JOIN vehicles v ON v.id = t.vehicle_id WHERE {win()} GROUP BY t.vehicle_id""", (d0, d1))}
     ref_eta = {k: v for k, v in ref.items() if v["n_eta"]}
     total, rows = walk("/vehicles", "vehicle_id", date_from=d0, date_to=d1)
     check(f"{wn} /vehicles: total", total, len(ref_eta))
@@ -61,7 +61,7 @@ for wn, (d0, d1) in WINDOWS.items():
 
     # ---- /routes
     ref = {(r["o"], r["d"]): r for r in sql(f"""
-        SELECT lo.name o, ld.name d, SUM({BASE}) n_eta, COUNT(*) n_all FROM trips t
+        SELECT lo.name o, ld.name d, SUM({BASE}) n_eta, COUNT(*) n_all FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
         JOIN locations lo ON lo.id = t.origin_id JOIN locations ld ON ld.id = t.destination_id
         WHERE {win()} GROUP BY lo.name, ld.name""", (d0, d1))}
     ref_eta = {k: v for k, v in ref.items() if v["n_eta"]}
@@ -84,7 +84,7 @@ for wn, (d0, d1) in WINDOWS.items():
 
     # ---- /consignees (+ detail)
     ref = {r["c"]: r["n"] for r in sql(f"""
-        SELECT c.cne_name c, COUNT(*) n FROM trips t JOIN customers c ON c.id = t.customer_id
+        SELECT c.cne_name c, COUNT(*) n FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t JOIN customers c ON c.id = t.customer_id
         WHERE c.cne_name IS NOT NULL AND c.cne_name <> '' AND {win()} GROUP BY c.cne_name""", (d0, d1))}
     cl = {x["consignee"]: x["trips"] for x in api("/consignees", date_from=d0, date_to=d1)["data"]}
     check(f"{wn} /consignees: rows", len(cl), len(ref))
@@ -105,25 +105,26 @@ check("all-time window = stored /drivers (cells differing)",
 # ---- 5b all_trips vs plain counts
 u = api("/drivers", search="Unknown")["data"]
 check("all_trips: driver 'Unknown'", next(x["all_trips"] for x in u if x["driver_name"] == "Unknown"),
-      sql("SELECT COUNT(*) n FROM trips t JOIN drivers d ON d.id = t.driver_id WHERE d.name = 'Unknown'")[0]["n"])
+      sql("SELECT COUNT(*) n FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t JOIN drivers d ON d.id = t.driver_id WHERE d.name = 'Unknown'")[0]["n"])
 v = api("/vehicles", search="JH05DL3274")["data"][0]
 check("all_trips: vehicle JH05DL3274", v["all_trips"],
-      sql("SELECT COUNT(*) n FROM trips t JOIN vehicles v ON v.id = t.vehicle_id WHERE v.asset_id = 'JH05DL3274'")[0]["n"])
+      sql("SELECT COUNT(*) n FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t JOIN vehicles v ON v.id = t.vehicle_id WHERE v.asset_id = 'JH05DL3274'")[0]["n"])
 
-# ---- 2 trip_scope: ZONAL served (= default), anything else refused with 400
+# ---- 2 trip_scope: ZONAL = default; LOCAL / ALL served (since 2026-10-04 local
+#      trips are mirrored into `trips`); an unknown value is a 400
 PATHS = ["/trips", "/dashboard/top-drivers", "/consignees", "/consignees/TATA%20STEEL%20LIMITED",
          "/routes", "/routes/detail?origin=JAMSHEDPUR&destination=GAMHARIA", "/drivers", "/vehicles"]
 for p in PATHS:
     path, _, q = p.partition("?")
     kw = dict(x.split("=") for x in q.split("&")) if q else {}
     check(f"trip_scope=ZONAL {path} = default", api(path, trip_scope="ZONAL", **kw) == api(path, **kw), True)
-    for bad in ("LOCAL", "ALL"):
+    for val, want in (("LOCAL", 200), ("ALL", 200), ("BOGUS", 400)):
         try:
-            api(path, trip_scope=bad, **kw)
+            api(path, trip_scope=val, **kw)
             code = 200
         except urllib.error.HTTPError as e:
             code = e.code
-        check(f"trip_scope={bad} {path} refused", code, 400)
+        check(f"trip_scope={val} {path}", code, want)
 
 # ---- local and all trips by driver / vehicle / lane on /tta/dashboard/group
 S = dict(date_from="2026-09-01", date_to="2026-09-30", consignor_id=540)

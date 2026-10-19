@@ -5,6 +5,7 @@ from datetime import date
 
 class FleetSummary(BaseModel):
     total_trips: int
+    total_deliveries: Optional[int] = None  # eTrans records (one per drop); total_trips = distinct trips
     total_drivers: int
     total_vehicles: int
     total_distance_km: Optional[float] = None
@@ -15,6 +16,7 @@ class FleetSummary(BaseModel):
 class DailyTrend(BaseModel):
     stat_date: date
     total_trips: int
+    total_deliveries: Optional[int] = None  # eTrans records (one per drop); total_trips = distinct trips
     total_distance_km: Optional[float] = None
     avg_speed: Optional[float] = None
     eta_success_rate: Optional[float] = None

@@ -46,7 +46,8 @@ export default function RouteOptimizer() {
   const distanceKm = segs.length ? segs.reduce((a, sg) => a + (sg.avg_distance_km || 0), 0) : null;
   const timeMin = result?.time_aware_estimate_min ?? rec?.total_duration_min;
   const efficiency = result?.direct_stats?.eta_success_rate != null ? result.direct_stats.eta_success_rate / 100 : null;
-  const conditions = rec ? (rec.stops ? `${rec.stops} stop(s)` : 'direct') : null;
+  // rec.stops counts legs (route_optimizer.shortest_path adds 1 per edge), so a direct lane has stops = 1.
+  const conditions = rec ? (rec.stops > 1 ? `${rec.stops - 1} stop(s)` : 'direct') : null;
 
   const handleOptimize = async () => {
     if (!canOptimize) return;

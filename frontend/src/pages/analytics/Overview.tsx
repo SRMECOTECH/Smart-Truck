@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import {
   Factory, Truck, Clock, Route as RouteIcon, Users, Gauge as GaugeIcon,
-  Timer, AlertTriangle, PieChart as PieIcon, MapPin, TrendingUp, Filter,
+  Timer, AlertTriangle, PieChart as PieIcon, MapPin, TrendingUp, Filter, Package,
 } from 'lucide-react';
 import PageContainer from '../../components/layout/PageContainer';
 import Spinner from '../../components/ui/Spinner';
@@ -62,6 +62,9 @@ export default function Overview() {
           <KPICard label="Total Trips" value={formatNumber(cur.trips)} icon={Factory} color="blue"
             info={KPI_INFO.totalTrips} drillLabel="List trips in filter"
             onDrill={() => drill('analytics.trips')} />
+          <KPICard label="Deliveries" value={formatNumber(cur.deliveries)} icon={Package} color="blue"
+            info={KPI_INFO.deliveries} drillLabel="List every delivery"
+            onDrill={() => drill('analytics.deliveries')} />
           <KPICard label="On-time Delivery" value={cur.otd_pct != null ? `${cur.otd_pct}%` : '—'} icon={GaugeIcon}
             color={cur.otd_pct != null && cur.otd_pct >= OTD_TARGET ? 'green' : 'red'} info={KPI_INFO.otd}
             drillLabel="See the trips that missed ETA" onDrill={() => drill('analytics.otd_pct')} />
@@ -86,9 +89,9 @@ export default function Overview() {
           {([
             ['Median transit', cur.median_transit_hours, 'h', KPI_INFO.medianTransit, 'analytics.median_transit_hours', 'See the slowest journeys'],
             ['Avg delay when late', cur.avg_delay_when_late_hours, 'h', KPI_INFO.delayWhenLate, 'analytics.avg_delay_when_late_hours', 'See the worst delays'],
-            ['Plant vivo', cur.avg_plant_vivo_hours, 'h', KPI_INFO.plantVivo, 'analytics.avg_plant_vivo_hours', 'See the longest in-plant dwell'],
             ['Dispatch lead', cur.avg_dispatch_lead_hours, 'h', KPI_INFO.dispatchLead, 'analytics.avg_dispatch_lead_hours', 'See the longest lead times'],
             ['GPS uptime', cur.avg_gps_uptime, '%', KPI_INFO.gpsUptime, 'analytics.avg_gps_uptime', 'See the worst tracking coverage'],
+            [`GPS compliance (≥${cur.gps_target_pct ?? 90}%)`, cur.gps_compliance_pct, '%', KPI_INFO.gpsCompliance, 'analytics.gps_compliance_pct', 'See the trips under target'],
             ['Market share', cur.market_share_pct, '%', KPI_INFO.marketShare, 'analytics.market_share_pct', 'See the market-vehicle trips'],
           ] as const).map(([label, v, unit, info, kpiKey, drillLabel]) => (
             <MiniKPI key={label} label={label} info={info} drillLabel={drillLabel}

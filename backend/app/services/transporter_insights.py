@@ -25,6 +25,7 @@ from backend.app.services.tta_dashboard import (
     _rnd,
     apply_filters,
     clean_records,
+    trip_counts,
     load_df,
 )
 
@@ -98,14 +99,15 @@ def composite_score(g: pd.DataFrame, weights, min_trips: int) -> pd.DataFrame:
     return g
 
 
-def _scorecard(df: pd.DataFrame, min_trips: int = DEFAULT_MIN_TRIPS) -> pd.DataFrame:
+def _scorecard(df: pd.DataFrame, min_trips: int = DEFAULT_MIN_TRIPS,
+               gps_target: float = tta.GPS_COMPLIANCE_TARGET) -> pd.DataFrame:
     """One row per transporter with KPIs, composite score, grade and rank."""
     sub = df.dropna(subset=["transporter"])
     if sub.empty:
         return pd.DataFrame()
 
     g = sub.groupby("transporter").agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
         avg_transit_hours=("transit_hours", "mean"),
         median_transit_hours=("transit_hours", "median"),
@@ -117,8 +119,10 @@ def _scorecard(df: pd.DataFrame, min_trips: int = DEFAULT_MIN_TRIPS) -> pd.DataF
         avg_distance_km=("distance_km", "mean"),
         total_km=("distance_km", lambda s: s.sum(min_count=1)),  # no distance -> null, not 0 km
         avg_speed_kmph=("avg_speed_kmph", "mean"),
-        speed_violations=("speed_violations", "sum"),
+        speed_violations=("speed_violations", lambda s: s.sum(min_count=1)),
         avg_gps_uptime=("gps_uptime", "mean"),
+        gps_compliance_pct=("gps_uptime", lambda s: tta.gps_compliance(s, gps_target)),
+        gps_trips_measured=("gps_uptime", "count"),
         vehicles=("vehicle_no", "nunique"),
         drivers=("driver_name", "nunique"),
         destinations=("destination", "nunique"),
@@ -174,7 +178,7 @@ def _fleet_benchmark(score_df: pd.DataFrame, df: pd.DataFrame) -> dict:
     return {
         "transporters": int(len(score_df)),
         "qualified": int(len(q)),
-        "trips": int(len(df)),
+        **trip_counts(df),
         "otd_pct": _otd(df["is_on_time"]),
         "median_otd_pct": med("otd_pct"),
         "median_transit_hours": med("avg_transit_hours"),
@@ -184,7 +188,7 @@ def _fleet_benchmark(score_df: pd.DataFrame, df: pd.DataFrame) -> dict:
         "median_violations_per_trip": med("violations_per_trip"),
         "median_gps_uptime": med("avg_gps_uptime"),
         "median_speed_kmph": med("avg_speed_kmph"),
-        "total_km": _rnd(df["distance_km"].sum(skipna=True), 0),
+        "total_km": _rnd(df["distance_km"].sum(min_count=1), 0),  # no distance -> null, not 0 km
         # concentration: how much freight the biggest carriers hold
         "top3_share_pct": _rnd(score_df["share_pct"].nlargest(3).sum(), 1),
         "hhi": _rnd(((score_df["share_pct"] / 100) ** 2).sum() * 10000, 0),
@@ -196,7 +200,7 @@ def list_transporters(conn, f: dict, search: str = "",
                       sort_by: str | None = None, sort_order: str = "desc") -> dict:
     """Scored league table of every carrier in the filtered window."""
     df = apply_filters(load_df(conn), f)
-    score_df = _scorecard(df, min_trips)
+    score_df = _scorecard(df, min_trips, f.get("gps_target") or tta.GPS_COMPLIANCE_TARGET)
     if score_df.empty:
         return {"data": [], "total": 0, "fleet": {}, "min_trips": min_trips}
 
@@ -256,7 +260,7 @@ def _movers(df: pd.DataFrame, prev_df: pd.DataFrame, min_trips: int) -> list[dic
         if s.empty:
             return pd.DataFrame(columns=["trips", "otd_pct"])
         return s.groupby("transporter").agg(
-            trips=("trip_id", "count"), otd_pct=("is_on_time", _otd))
+            trips=("trip_id", "nunique"), deliveries=("trip_id", "size"), otd_pct=("is_on_time", _otd))
 
     cur, prev = agg(df), agg(prev_df)
     if cur.empty:
@@ -282,7 +286,7 @@ def _lane_dependency(df: pd.DataFrame, limit: int = 15) -> tuple[list[dict], int
         return [], 0, 0
     sub["lane"] = sub["origin"].fillna("?") + " → " + sub["destination"].fillna("?")
     g = sub.groupby("lane").agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         carriers=("transporter", "nunique"),
         otd_pct=("is_on_time", _otd),
         avg_transit_hours=("transit_hours", "mean"),
@@ -371,7 +375,7 @@ def _mix(sub: pd.DataFrame, col: str) -> list[dict]:
     if s.empty:
         return []
     g = s.groupby(col).agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
     ).reset_index().rename(columns={col: "name"})
     return clean_records(g.sort_values("trips", ascending=False))
@@ -382,12 +386,12 @@ def _monthly(sub: pd.DataFrame) -> list[dict]:
     if s.empty:
         return []
     g = s.groupby("dept_month").agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
         avg_transit_hours=("transit_hours", "mean"),
         avg_detention_hours=("detention_hours", "mean"),
         total_km=("distance_km", lambda s: s.sum(min_count=1)),  # no distance -> null, not 0 km
-        speed_violations=("speed_violations", "sum"),
+        speed_violations=("speed_violations", lambda s: s.sum(min_count=1)),
     ).reset_index().rename(columns={"dept_month": "month"}).sort_values("month")
     return clean_records(g)
 
@@ -397,7 +401,7 @@ def _lanes(sub: pd.DataFrame, limit: int = 12) -> list[dict]:
     if s.empty:
         return []
     g = s.groupby(["origin", "destination"]).agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
         avg_transit_hours=("transit_hours", "mean"),
         avg_planned_transit_hours=("planned_transit_hours", "mean"),
@@ -421,11 +425,11 @@ def _vehicles(sub: pd.DataFrame, limit: int = 12) -> list[dict]:
     if s.empty:
         return []
     g = s.groupby("vehicle_no").agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
         total_km=("distance_km", lambda s: s.sum(min_count=1)),  # no distance -> null, not 0 km
         avg_speed_kmph=("avg_speed_kmph", "mean"),
-        speed_violations=("speed_violations", "sum"),
+        speed_violations=("speed_violations", lambda s: s.sum(min_count=1)),
         _viol_n=("has_violation_data", "sum"),
         avg_gps_uptime=("gps_uptime", "mean"),
         vehicle_type=("vehicle_type", "first"),
@@ -444,10 +448,10 @@ def _drivers(sub: pd.DataFrame, limit: int = 12) -> list[dict]:
     if s.empty:
         return []
     g = s.groupby("driver_name").agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
         avg_speed_kmph=("avg_speed_kmph", "mean"),
-        speed_violations=("speed_violations", "sum"),
+        speed_violations=("speed_violations", lambda s: s.sum(min_count=1)),
         _viol_n=("has_violation_data", "sum"),
         total_km=("distance_km", lambda s: s.sum(min_count=1)),  # no distance -> null, not 0 km
     ).reset_index().rename(columns={"driver_name": "name"})
@@ -494,11 +498,11 @@ def _rhythm(sub: pd.DataFrame) -> dict:
             "values": pivot.fillna(0).astype(int).values.tolist()}
 
 
-RISK_COLS = ["trip_id", "dept_dt", "vehicle_no", "driver_name", "origin", "destination",
+RISK_COLS = ["trip_id", "leg", "dept_dt", "vehicle_no", "driver_name", "origin", "destination",
              "transit_hours", "planned_transit_hours", "delivery_delta_hours",
              "detention_hours", "distance_km", "delivery_status", "speed_violations"]
 
-RECENT_COLS = ["trip_id", "dept_dt", "eta_dt", "ata_dt", "vehicle_no", "vehicle_category",
+RECENT_COLS = ["trip_id", "leg", "dept_dt", "eta_dt", "ata_dt", "vehicle_no", "vehicle_category",
                "driver_name", "origin", "destination", "consignor", "own_market",
                "transit_hours", "detention_hours", "distance_km", "avg_speed_kmph",
                "speed_violations", "gps_uptime", "delivery_status", "trip_status",
@@ -591,7 +595,7 @@ def transporter_detail(conn, name: str, f: dict,
         raise HTTPException(404, f"Transporter '{name}' has no trips in the selected window")
     name = sub["transporter"].iloc[0]
 
-    score_df = _scorecard(df, min_trips)
+    score_df = _scorecard(df, min_trips, f.get("gps_target") or tta.GPS_COMPLIANCE_TARGET)
     fleet = _fleet_benchmark(score_df, df)
     me = score_df[score_df["name"] == name]
     row = clean_records(me.drop(columns=["qualified"]))[0] if not me.empty else {}
@@ -606,7 +610,7 @@ def transporter_detail(conn, name: str, f: dict,
         "peers": clean_records(
             score_df[score_df["qualified"]][
                 ["name", "trips", "otd_pct", "avg_transit_hours", "avg_detention_hours",
-                 "violations_per_trip", "avg_gps_uptime", "score", "grade"]
+                 "violations_per_trip", "avg_gps_uptime", "score", "grade", "rank"]
             ].sort_values("score", ascending=False)),
         "insights": _insights(row, fleet, spread),
         "monthly": _monthly(sub),
@@ -676,7 +680,7 @@ def _shared_lanes(df: pd.DataFrame, names: list[str], limit: int = 20) -> list[d
     sub["lane"] = sub["origin"].fillna("?") + " → " + sub["destination"].fillna("?")
 
     g = sub.groupby(["lane", "transporter"]).agg(
-        trips=("trip_id", "count"),
+        trips=("trip_id", "nunique"), deliveries=("trip_id", "size"),
         otd_pct=("is_on_time", _otd),
         avg_transit_hours=("transit_hours", "mean"),
         avg_detention_hours=("detention_hours", "mean"),
@@ -741,7 +745,7 @@ def compare_transporters(conn, names: list[str], f: dict,
     if len(missing) == len(names):
         raise HTTPException(404, "None of the selected transporters ran in the selected window")
 
-    score_df = _scorecard(df, min_trips)
+    score_df = _scorecard(df, min_trips, f.get("gps_target") or tta.GPS_COMPLIANCE_TARGET)
     fleet = _fleet_benchmark(score_df, df)
     rows = ({r["name"]: r for r in clean_records(score_df.drop(columns=["qualified"]))}
             if not score_df.empty else {})
@@ -753,7 +757,7 @@ def compare_transporters(conn, names: list[str], f: dict,
         transit_spread = _spread(sub, "transit_hours")
         carriers.append({
             "name": n,
-            "trips": int(len(sub)),
+            **trip_counts(sub),
             "kpis": row,
             "insights": _insights(row, fleet, transit_spread) if row else [],
             "monthly": _monthly(sub),

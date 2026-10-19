@@ -3,6 +3,7 @@ export interface VehicleSummaryRow {
   asset_id: string;
   asset_type: string;
   total_trips: number;
+  total_deliveries?: number;   // eTrans records, one per drop; total_trips = distinct trips
   drivers_used: number;
   avg_speed_kmph: number;
   total_distance_km: number;

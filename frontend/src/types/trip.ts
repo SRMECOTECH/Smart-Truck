@@ -1,6 +1,7 @@
 export interface TripRow {
   id: number;
   dispatch_entry_no: string;
+  trip_seq?: number;   // drop number: the list is one row per eTrans record
   driver_name: string;
   asset_id: string;
   origin_name: string;
@@ -19,6 +20,7 @@ export interface TripRow {
 
 export interface TripStats {
   total_trips: number;
+  total_deliveries?: number;   // eTrans records, one per drop; total_trips = distinct trips
   completed_trips: number;
   active_trips: number;
   avg_duration_minutes: number | null;
@@ -41,6 +43,7 @@ export interface DriverStats {
   driver_name: string;
   driver_mobile: string;
   total_trips: number;
+  total_deliveries?: number;   // eTrans records, one per drop; total_trips = distinct trips
   eta_met_count: number;
   eta_success_rate: number | null;
   avg_duration_min: number;
@@ -67,6 +70,7 @@ export interface VehicleStats {
   asset_id: string;
   asset_type: string;
   total_trips: number;
+  total_deliveries?: number;   // eTrans records, one per drop; total_trips = distinct trips
   drivers_used: number;
   avg_speed_kmph: number;
   total_distance_km: number;

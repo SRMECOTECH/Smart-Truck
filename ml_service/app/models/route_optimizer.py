@@ -47,7 +47,7 @@ def fetch_route_graph_data(conn) -> pd.DataFrame:
                 ds.avg_speed_kmph AS driver_avg_speed,
                 ds.eta_success_rate AS driver_eta_success,
                 vs.avg_speed_kmph AS vehicle_avg_speed
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN driver_summary ds ON t.driver_id = ds.driver_id AND ds.cnr_id = 0
@@ -71,7 +71,7 @@ def fetch_multi_stop_trips(conn) -> pd.DataFrame:
                 lo.name AS origin,
                 ld.name AS destination,
                 COUNT(*) AS trip_count
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             WHERE t.trip_duration_minutes IS NOT NULL

@@ -49,24 +49,35 @@ async def predict_eta(
 
 # ── Anomaly Detection ───────────────────────────────────────────────────────
 
+# No tool: the old detect_anomaly called /ml/predict/anomaly, which the ML service
+# does not have. The service's /ml/scan/anomalies writes alert rows on every call
+# (no duplicate guard), so it is not exposed to a chatbot either. Anomaly results
+# are read through SmartTruckBackend.get_recent_alerts (alert_type 'anomaly').
+
+
+# ── SLA (on-time) prediction ─────────────────────────────────────────────────
+
 @mcp.tool()
-async def detect_anomaly(
-    trip_duration_minutes: float,
-    eta_delay_minutes: float,
-    speed_kmh: float = 0,
-    distance_km: float = 0,
-    halt_duration_minutes: float = 0,
-    num_halts: int = 0
-) -> dict:
-    """Detect if a trip is anomalous. Provide trip metrics to check for unusual patterns."""
-    return await _post("/ml/predict/anomaly", {
-        "trip_duration_minutes": trip_duration_minutes,
-        "eta_delay_minutes": eta_delay_minutes,
-        "speed_kmh": speed_kmh,
-        "distance_km": distance_km,
-        "halt_duration_minutes": halt_duration_minutes,
-        "num_halts": num_halts,
-    })
+async def predict_sla(origin: str, destination: str, driver_id: int | None = None, vehicle_id: int | None = None,
+                      trip_km: float | None = None, trip_start: str | None = None) -> dict:
+    """Probability that a trip arrives by its ETA, with risk level and contributing factors. Read-only.
+    Fleet-wide model: not consignor-scoped."""
+    return await _post("/ml/predict/sla", {"origin": origin, "destination": destination, "driver_id": driver_id,
+                                           "vehicle_id": vehicle_id, "trip_km": trip_km, "trip_start": trip_start})
+
+
+# ── Fatigue ──────────────────────────────────────────────────────────────────
+
+@mcp.tool()
+async def get_fleet_fatigue() -> dict:
+    """Fatigue risk for all drivers from the last trained model: counts by risk level and the at-risk list."""
+    return await _get("/ml/drivers/fatigue")
+
+
+@mcp.tool()
+async def get_driver_fatigue(driver_id: int) -> dict:
+    """Fatigue assessment for one driver."""
+    return await _get(f"/ml/drivers/{driver_id}/fatigue")
 
 
 # ── Driver Scoring ───────────────────────────────────────────────────────────
@@ -188,6 +199,26 @@ async def clear_model_cache(model_name: str = "") -> dict:
         r = await client.post(f"{ML_URL}/ml/cache/clear", params=params)
         r.raise_for_status()
         return r.json()
+
+
+# ── Client forecasts ─────────────────────────────────────────────────────────
+
+@mcp.tool()
+async def list_clients() -> dict:
+    """Known clients with trip stats and forecast availability."""
+    return await _get("/ml/clients")
+
+
+@mcp.tool()
+async def get_client_forecast(client: str = "") -> dict:
+    """Next-7-days trip forecast for one client (partial name match) or all clients."""
+    return await _get("/ml/clients/forecast", {"client": client} if client else None)
+
+
+@mcp.tool()
+async def get_client_profile(client_name: str) -> dict:
+    """One client's profile: top routes, seasonal pattern, volume stats."""
+    return await _get(f"/ml/clients/{client_name}/profile")
 
 
 if __name__ == "__main__":

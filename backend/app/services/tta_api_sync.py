@@ -50,10 +50,63 @@ WATERMARK_KEY = "tta_api_sync"
 # zonal window (and vice versa).
 LOCAL_WATERMARK_KEY = "tta_api_sync_local"
 
+class _SyncLock:
+    """Thread lock + MySQL GET_LOCK: one sync at a time across ALL processes.
+
+    A plain threading.Lock only serialises syncs inside one process. On
+    2026-10-18 two backends were running on :8090 (one started 17 Oct and never
+    stopped); each had its own scheduler and its own lock, so both could sync
+    at once against the same tables. The named DB lock closes that: it belongs
+    to a dedicated connection, so MySQL releases it by itself if the process
+    dies — a crash can never leave the sync locked.
+
+    Same interface as threading.Lock (acquire(blocking=False) / release()), so
+    every caller is unchanged.
+    """
+    NAME = "smart_truck_tms_sync"
+
+    def __init__(self):
+        self._local = threading.Lock()
+        self._conn = None
+
+    def acquire(self, blocking: bool = True) -> bool:
+        if not self._local.acquire(blocking=blocking):
+            return False
+        try:
+            conn = get_connection()
+            with conn.cursor() as cur:
+                cur.execute("SELECT GET_LOCK(%s, %s) AS got", (self.NAME, 10 if blocking else 0))
+                got = (cur.fetchone() or {}).get("got") == 1
+        except Exception:  # noqa: BLE001 — no DB means no sync anyway
+            logger.exception("Could not take the cross-process sync lock")
+            got, conn = False, None
+        if not got:
+            if conn is not None:
+                conn.close()
+            self._local.release()
+            logger.info("Sync lock held by another process — skipping")
+            return False
+        self._conn = conn
+        return True
+
+    def release(self) -> None:
+        conn, self._conn = self._conn, None
+        try:
+            if conn is not None:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT RELEASE_LOCK(%s)", (self.NAME,))
+                conn.close()
+        except Exception:  # noqa: BLE001 — closing the connection frees it anyway
+            logger.warning("Sync lock release failed; connection drop frees it", exc_info=True)
+        finally:
+            self._local.release()
+
+
 # ---- run state (single in-flight run; mirrors tta_ingestion's tracker) ----
 # _sync_lock guards BOTH the scheduled/manual sync AND the backfill, so they
-# never run concurrently (skip-if-running covers all triggers).
-_sync_lock = threading.Lock()
+# never run concurrently (skip-if-running covers all triggers) — in this
+# process and in any other backend pointed at the same database.
+_sync_lock = _SyncLock()
 _state_lock = threading.Lock()
 _last_run: dict = {"status": "never"}
 _running = False
@@ -434,6 +487,146 @@ def ingest_and_derive(conn, blocks: list[dict], totals: dict) -> None:
 
 
 # ============================================================== #
+# Late-close recheck — shared by the zonal and local pipelines
+# ============================================================== #
+
+def leg_key(trip: dict):
+    """(trip_no, trip_seq) of one feed record — the tta_trip_legs key.
+
+    One record per delivery; a feed that sends no trip_seq is a single-leg
+    trip, stored as seq 1 (same default as tta_ingestion's leg upsert).
+    """
+    raw = trip.get("trip_no") if trip.get("trip_no") is not None else trip.get("i_trip_no")
+    try:
+        return int(raw), int(trip.get("trip_seq") or trip.get("i_trip_seq") or 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def stored_legs(conn, keys) -> set:
+    """Subset of `keys` ((trip_no, trip_seq) pairs) already in tta_trip_legs."""
+    trip_nos = sorted({k[0] for k in keys if k})
+    found: set = set()
+    with conn.cursor() as cur:
+        for i in range(0, len(trip_nos), 1000):
+            chunk = trip_nos[i:i + 1000]
+            cur.execute(
+                "SELECT i_trip_no, i_trip_seq FROM tta_trip_legs WHERE i_trip_no IN ("
+                + ",".join(["%s"] * len(chunk)) + ")", chunk)
+            found.update((int(r["i_trip_no"]), int(r["i_trip_seq"])) for r in cur.fetchall())
+    return found
+
+
+# Fields eTrans keeps filling in AFTER a trip closes. Measured 2026-10-18: trip
+# 30284265 drop 1 was stored at 20:33:56 with no release; eTrans recorded the
+# gate-out at 20:36:15 with 01:26 detention. A recheck that only looks for
+# unseen legs never picks that up, so stored legs are compared on these.
+MUTABLE_LEG_COLS = ("dt_trip_ata", "dt_ata_out", "dt_trip_end", "s_delivery_status",
+                    "i_delivery_delta_min", "i_transit_time_min", "i_detention_min",
+                    "d_distance_travelled_km", "s_close_reason")
+
+
+def changed_legs(conn, trips: list[dict]) -> set:
+    """(trip_no, trip_seq) of feed records whose stored leg differs on any
+    MUTABLE_LEG_COLS — compared through the ingestion's own mappers, so a
+    difference is a real change in eTrans, not a formatting one."""
+    from backend.app.services.tta_ingestion import map_metrics_row, map_trip_row
+    keys = {leg_key(t): t for t in trips if leg_key(t)}
+    trip_nos = sorted({k[0] for k in keys})
+    stored = {}
+    with conn.cursor() as cur:
+        for i in range(0, len(trip_nos), 1000):
+            chunk = trip_nos[i:i + 1000]
+            cur.execute(f"SELECT i_trip_no, i_trip_seq, {', '.join(MUTABLE_LEG_COLS)} FROM tta_trip_legs "
+                        "WHERE i_trip_no IN (" + ",".join(["%s"] * len(chunk)) + ")", chunk)
+            stored.update({(int(r["i_trip_no"]), int(r["i_trip_seq"])): r for r in cur.fetchall()})
+
+    def same(a, b):
+        if a is None or b is None:
+            return a is None and b is None
+        try:
+            return abs(float(a) - float(b)) < 1e-6
+        except (TypeError, ValueError):
+            return (a.replace(microsecond=0) == b.replace(microsecond=0)
+                    if isinstance(a, datetime) and isinstance(b, datetime) else str(a) == str(b))
+
+    out = set()
+    for k, t in keys.items():
+        row = stored.get(k)
+        if row is None:
+            continue
+        fresh = {**map_trip_row(t), **map_metrics_row(t, k[0])}
+        if any(not same(fresh.get(c), row.get(c)) for c in MUTABLE_LEG_COLS):
+            out.add(k)
+    return out
+
+
+def recheck_start(conn, scope: str, wanted: datetime):
+    """Where a recheck may begin: `wanted`, but never before the earliest
+    departure already stored for the feed.
+
+    The recheck fills holes inside the period the app already covers; it must
+    not extend history backwards. After a reset that starts the feed at "the
+    last day", an unclamped 96 h recheck would quietly backfill four days.
+    Returns None when the feed has nothing stored yet (nothing to recheck).
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT MIN(dt_trip_start) AS first FROM tta_trips WHERE s_trip_scope = %s",
+                    (scope,))
+        row = cur.fetchone()
+    first = row and row.get("first")
+    if first is None:
+        return None
+    return max(wanted, first)
+
+
+def recheck_late_closures(conn, windows, collect, build_batch, totals: dict) -> dict:
+    """Ingest trips that closed after their departure left the sync window.
+
+    Both eTrans feeds filter on departure time and return closed trips only,
+    so a trip is invisible until it closes — typically after the window that
+    covered its departure has been synced and the watermark has moved on.
+    Without this, those trips are never fetched (see TMS_SYNC_RECHECK_DAYS).
+
+    `windows` are (since, until) departure ranges; `collect(since, until)`
+    returns feed records; `build_batch(trips)` returns (blocks, failed) the
+    way the feed's own GPS builder does. Only legs NOT already stored are
+    built, so GPS is fetched for new closures only and the cost of a recheck
+    is one trip-list request per window.
+
+    A trip whose GPS fetch fails is NOT ingested here: ingesting it would
+    store it with an empty trail and mark it as known, so no later run would
+    retry its GPS. Left out, the next run's recheck picks it up again. The
+    watermark is never held for a recheck — the window is re-asked every run.
+    """
+    found = new = failed_n = updated = 0
+    size = max(1, settings.TMS_GPS_BATCH_SIZE)
+    for since, until in windows:
+        trips = collect(since, until)
+        keys = [leg_key(t) for t in trips]
+        known = stored_legs(conn, keys)
+        # ...and legs eTrans has changed since we stored them (release time,
+        # detention etc. arrive after closing). Their GPS is re-requested too;
+        # duplicate pings are ignored, so that only costs the request.
+        changed = changed_legs(conn, [t for t, k in zip(trips, keys) if k in known])
+        updated += len(changed)
+        fresh = [t for t, k in zip(trips, keys) if k and (k not in known or k in changed)]
+        found += len(trips)
+        for i in range(0, len(fresh), size):
+            blocks, failed = build_batch(fresh[i:i + size])
+            bad = {str(f) for f in failed}
+            failed_n += len(bad)
+            ok = [b for b in blocks if str(_block_trip_no(b)) not in bad]
+            new += len(ok)
+            ingest_and_derive(conn, ok, totals)
+    if new or failed_n:
+        logger.info("Late-close recheck: %d record(s) in feed, %d ingested (%d of them changed "
+                    "since stored), %d GPS-failed (retried next run)", found, new, updated, failed_n)
+    return {"recheck_records": found, "recheck_new": new, "recheck_updated": updated,
+            "recheck_gps_failed": failed_n}
+
+
+# ============================================================== #
 # Watermark (last successful window-end, persisted in app_settings)
 # ============================================================== #
 
@@ -646,6 +839,19 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
             gps_failures.extend(failed)
             ingest_and_derive(conn, blocks, totals)
 
+        # The zonal feed filters on departure DATE, so recheck day by day.
+        recheck = {}
+        since = (recheck_start(conn, "ZONAL",
+                               window_start - timedelta(days=settings.TMS_SYNC_RECHECK_DAYS))
+                 if settings.TMS_SYNC_RECHECK_DAYS > 0 else None)
+        if since is not None:
+            first = since.date()
+            days = [datetime.combine(first + timedelta(days=i), datetime.min.time())
+                    for i in range((window_start.date() - first).days + 1)]
+            recheck = recheck_late_closures(
+                conn, [(d, d) for d in days],
+                lambda s, u: _collect_trips(s, u, entity_ids), _build_batch, totals)
+
         summary = totals
         fence = {"processed": totals["fence_metrics_derived"],
                  "by_status": totals["fence_by_status"]}
@@ -703,6 +909,7 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
             "gps_hold_attempt": hold_attempts,
             "gps_permanently_deferred": gave_up,
             "window_capped": window_capped,
+            **recheck,
             "backlog_hours": (round((datetime.now() - window_end).total_seconds() / 3600, 1)
                               if window_capped else 0),
             "legacy_trips_synced": summary.get("legacy_trips_synced", 0),
@@ -769,7 +976,7 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
         _sync_lock.release()
 
 
-def run_waypoint_refresh(conn=None) -> dict:
+def run_waypoint_refresh(conn=None, force: bool = False) -> dict:
     """Rebuild the derived waypoint registry from all GPS. Runs on its own
     cadence (scheduler) or on demand, off the per-sync critical path. Skips if
     another rebuild is already running."""
@@ -784,7 +991,7 @@ def run_waypoint_refresh(conn=None) -> dict:
             # use a generous timeout, not the 300s request-oriented default.
             conn = get_connection(read_timeout=3600, write_timeout=3600)
         from backend.app.services.tta_waypoints import refresh_waypoints
-        res = refresh_waypoints(conn)
+        res = refresh_waypoints(conn, force=force)
         # Same "derived from all GPS" cadence: keep the per-trip ping counts and
         # the Network-Analytics aggregates fresh so those reads never scan the
         # billion-row tta_trip_gps live.
@@ -803,6 +1010,18 @@ def run_waypoint_refresh(conn=None) -> dict:
                    # all-traffic grid behind the suspicious-stop rule; full rebuild
                    # from durable tables, so safe on this cadence
                    "place_grid": refresh_place_grid(conn)}
+        # Hotspot clusters (anchors -> masking -> clustering -> scoring), built
+        # from gps_stop_events. Nothing scheduled this: it only ran from
+        # scripts/build_hotspots.py, so after the 2026-10-18 reset the Hotspots
+        # page stayed empty with 3,523 stop events waiting. Full rebuild from
+        # durable tables, so safe on this cadence; never fails the refresh.
+        try:
+            from backend.app.services.tta_hotspot_clusters import refresh_clusters
+            catchup["hotspot_clusters"] = refresh_clusters(conn)
+        except Exception as e:  # noqa: BLE001
+            conn.rollback()
+            logger.exception("Hotspot cluster rebuild failed")
+            catchup["hotspot_clusters"] = {"status": "error", "error": str(e)}
         elapsed = round((datetime.now() - started).total_seconds(), 1)
         logger.info("Waypoint + network refresh in %.1fs: registry=%s net=%s catchup=%s",
                     elapsed, res, net, catchup)

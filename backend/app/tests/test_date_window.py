@@ -66,10 +66,12 @@ def window(client):
 
 
 def test_trip_list_total_reconciles_with_fleet_summary(client, window):
-    """The list and the KPI must count the same trips over the same window."""
+    """The list and the KPI must count the same rows over the same window. The
+    list is one row per delivery (eTrans record), so it matches Deliveries."""
     listed = client.get("/api/v1/trips", params={**window, "limit": 1}).json()["total"]
-    summary = client.get("/api/v1/dashboard/summary", params=window).json()["total_trips"]
-    assert listed == summary
+    summary = client.get("/api/v1/dashboard/summary", params=window).json()
+    assert listed == summary["total_deliveries"]
+    assert summary["total_trips"] <= summary["total_deliveries"]
 
 
 def test_final_day_trips_are_listed(client, window):

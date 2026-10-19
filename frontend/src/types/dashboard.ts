@@ -1,5 +1,6 @@
 export interface FleetSummary {
   total_trips: number;
+  total_deliveries?: number;   // eTrans records, one per drop; total_trips = distinct trips
   total_drivers: number;
   total_vehicles: number;
   total_distance_km: number | null;
@@ -10,6 +11,7 @@ export interface FleetSummary {
 export interface DailyTrend {
   stat_date: string;
   total_trips: number;
+  total_deliveries?: number;   // eTrans records, one per drop; total_trips = distinct trips
   total_distance_km: number | null;
   avg_speed: number | null;
   eta_success_rate: number | null;
@@ -35,6 +37,7 @@ export interface TopDriver {
   driver_name: string;
   driver_mobile: string;
   total_trips: number;
+  total_deliveries?: number;   // eTrans records, one per drop; total_trips = distinct trips
   eta_success_rate: number | null;
   avg_speed_kmph: number;
   total_distance_km: number;

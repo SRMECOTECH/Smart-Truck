@@ -12,6 +12,7 @@ import json
 import math
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -29,8 +30,15 @@ def api(path: str, **params):
     """GET /api/v1<path> and return parsed JSON. None-valued params are dropped."""
     q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
     url = f"{API}/api/v1{path}" + (f"?{q}" if q else "")
-    with urllib.request.urlopen(url, timeout=600) as r:
-        return json.loads(r.read())
+    for attempt in range(4):  # the dev server drops connections while a sync runs
+        try:
+            with urllib.request.urlopen(url, timeout=600) as r:
+                return json.loads(r.read())
+        except (ConnectionResetError, ConnectionAbortedError) as e:
+            if attempt == 3:
+                raise
+            print(f"retry {url}: {e}")
+            time.sleep(5)
 
 
 def sql(query: str, args=()):

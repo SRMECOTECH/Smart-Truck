@@ -47,7 +47,7 @@ export interface SyncStatus {
   entity_ids: number[];
   watermark: string | null;
   next_scheduled_run?: string | null;
-  auth: { authenticated: boolean; has_refresh_token: boolean; access_expires_at: string | null };
+  auth: { authenticated: boolean; access_expired?: boolean; has_refresh_token: boolean; access_expires_at: string | null };
   last_run: LastRun;
   backfill: BackfillState;
 }

@@ -5,7 +5,7 @@ The legacy `waypoints` table is empty for TTA-ingested data, so a driver's
 driving pattern and safety alerts are computed directly from the GPS pings of
 the trips they drove.
 
-Join path:  drivers → trips (driver_id) → dispatch_entry_no == tta_trip_gps.i_trip_no
+Join path:  drivers → trips (driver_id) → trips.trip_no == tta_trip_gps.i_trip_no
 
 Window presets (anchored to the driver's most recent trip so a preset always
 lands on data regardless of the server clock):
@@ -34,18 +34,26 @@ SEVERITY_RANK = {"critical": 0, "warning": 1, "info": 2}
 # Trip-set resolution for a window preset
 # ---------------------------------------------------------------------------
 
-def resolve_trip_nos(cur, driver_id: int, window: str, cnr_id: int | None = None) -> list[int]:
+def resolve_trip_nos(cur, driver_id: int, window: str, cnr_id: int | None = None,
+                     trip_scope: str = "ZONAL", date_from: str = "", date_to: str = "") -> list[int]:
     """Trip numbers (i_trip_no) for the driver, filtered by the window preset.
 
-    When cnr_id is given, only that consignor's trips are considered.
+    When cnr_id is given, only that consignor's trips are considered. trip_scope
+    and date_from/date_to (departure, day-inclusive) narrow the trips first; the
+    preset then applies within them.
     """
+    from backend.app.core.sql import date_frags, trips_from
     cnr_filter = " AND cnr_id = %s" if cnr_id is not None else ""
     params = [driver_id] + ([cnr_id] if cnr_id is not None else [])
+    for c, p in date_frags("trip_start", date_from, date_to):
+        cnr_filter += f" AND {c}"
+        params += p
     cur.execute(
         f"""
-        SELECT dispatch_entry_no, trip_start
-        FROM trips
-        WHERE driver_id = %s AND dispatch_entry_no REGEXP '^[0-9]+$'{cnr_filter}
+        SELECT trip_no, MIN(trip_start) AS trip_start
+        FROM {trips_from(trip_scope)} trips
+        WHERE driver_id = %s AND trip_no IS NOT NULL{cnr_filter}
+        GROUP BY trip_no
         ORDER BY trip_start DESC
         """,
         params,
@@ -69,7 +77,8 @@ def resolve_trip_nos(cur, driver_id: int, window: str, cnr_id: int | None = None
     else:
         sel = trips
 
-    return [int(t["dispatch_entry_no"]) for t in sel]
+    # one entry per TRIP: `trips` is one row per delivery, but GPS is per trip
+    return [int(t["trip_no"]) for t in sel]
 
 
 def _in_clause(trip_nos: list[int]) -> str:
@@ -80,9 +89,10 @@ def _in_clause(trip_nos: list[int]) -> str:
 # Driving pattern
 # ---------------------------------------------------------------------------
 
-def build_driving_pattern(conn, driver_id: int, window: str, cnr_id: int | None = None) -> dict:
+def build_driving_pattern(conn, driver_id: int, window: str, cnr_id: int | None = None,
+                          trip_scope: str = "ZONAL", date_from: str = "", date_to: str = "") -> dict:
     with conn.cursor() as cur:
-        trip_nos = resolve_trip_nos(cur, driver_id, window, cnr_id)
+        trip_nos = resolve_trip_nos(cur, driver_id, window, cnr_id, trip_scope, date_from, date_to)
         empty = {"hourly_pattern": [], "speed_distribution": [], "daily_pattern": [],
                  "stats": None, "trip_count": 0, "window": window}
         if not trip_nos:
@@ -192,9 +202,10 @@ def _mk(alert_type, severity, title, message, trip_no, at, meta=None):
             "at": at.isoformat() if at else None, "metadata": meta or {}}
 
 
-def build_driver_alerts(conn, driver_id: int, window: str, limit: int = 80, cnr_id: int | None = None) -> dict:
+def build_driver_alerts(conn, driver_id: int, window: str, limit: int = 80, cnr_id: int | None = None,
+                        trip_scope: str = "ZONAL", date_from: str = "", date_to: str = "") -> dict:
     with conn.cursor() as cur:
-        trip_nos = resolve_trip_nos(cur, driver_id, window, cnr_id)
+        trip_nos = resolve_trip_nos(cur, driver_id, window, cnr_id, trip_scope, date_from, date_to)
         if not trip_nos:
             return {"alerts": [], "summary": {"total": 0, "by_type": {}, "by_severity": {},
                     "safety_score": 100}, "timeline": [], "trip_count": 0, "window": window}

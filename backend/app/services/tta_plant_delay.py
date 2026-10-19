@@ -146,7 +146,7 @@ def _build_stations(origin_pings):
 
 
 def _origin_fence_departure(conn, trip, pings):
-    """Departure index taken from the authored origin fence, or None.
+    """Departure index taken from the authored origin fence, or a reason string.
 
     Returns (last_index_inside, ever_left, fence_id) so the caller can swap it
     in for the radius answer.
@@ -168,8 +168,9 @@ def _origin_fence_departure(conn, trip, pings):
     the same instant Origin Detention is measured to, which also keeps the two
     screens from disagreeing about when the truck left.
 
-    Returns None when no fence is authored for this origin, when the trail
-    never enters it, or when no confirmed departure follows gate-out. A trail
+    Returns a reason string (why the radius is used instead) when no fence is
+    authored for this origin, when the trail never enters it, or when no
+    confirmed departure follows gate-out. A trail
     that says nothing about leaving is not evidence of index 0, and falling
     back to the radius is more honest than inventing a window.
     """
@@ -180,12 +181,12 @@ def _origin_fence_departure(conn, trip, pings):
     fence = resolve_fence(conn, trip.get("s_org_node_name"), "origin",
                           trip.get("i_cnr_id") or 0)
     if not fence:
-        return None
+        return "no geofence authored for this origin"
 
     rows = fence_pings(conn, trip["i_trip_no"], fence["i_fence_id"])
     visits = detect_visits(rows)
     if not visits:
-        return None
+        return f"the GPS trail never enters origin geofence {fence['i_fence_id']}"
 
     dt_start = trip.get("dt_trip_start")
     confirmed = [v for v in visits if v["dt_exit"] is not None]
@@ -195,7 +196,8 @@ def _origin_fence_departure(conn, trip, pings):
     else:
         exit_ts = confirmed[0]["dt_exit"] if confirmed else None
     if exit_ts is None:
-        return None
+        return (f"origin geofence {fence['i_fence_id']} exists but no confirmed "
+                "exit from it was seen after gate-out")
 
     # Alignment is by timestamp, not position: both lists come from
     # tta_trip_gps ordered by dt_message for the same trip, but matching on the
@@ -249,6 +251,9 @@ def build_plant_delay(conn, trip_no: int,
     # Prefer a real boundary when one has been authored for this origin.
     boundary = "radius"
     fence = _origin_fence_departure(conn, trip, pings)
+    radius_reason = fence if isinstance(fence, str) else None
+    if radius_reason is not None:
+        fence = None
     if fence is not None:
         dep_idx, left_origin, fence_id = fence
         boundary = "geofence"
@@ -343,8 +348,8 @@ def build_plant_delay(conn, trip_no: int,
                 "GPS: first ping → last ping inside the authored origin geofence"
                 if boundary == "geofence" else
                 "GPS: first ping → last ping within "
-                f"{radius_km:g} km of the origin anchor (no geofence authored "
-                "for this origin — the radius is a stand-in for a boundary)"
+                f"{radius_km:g} km of the origin anchor ({radius_reason} "
+                "— the radius is a stand-in for a boundary)"
             ),
         },
         "kpis": {

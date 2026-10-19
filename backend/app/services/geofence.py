@@ -809,7 +809,8 @@ ORIGIN_FREE_TIME_MIN = 240
 FENCE_BASE_SQL = "fm.s_status IN ('ok', 'partial')"
 
 
-def fence_kpis(conn, cnr_id=None) -> dict:
+def fence_kpis(conn, cnr_id=None, date_from: str = "", date_to: str = "",
+               trip_scope: str = "") -> dict:
     """Headline geofence KPIs, plus the coverage that qualifies them.
 
     Coverage is reported alongside every value on purpose. These metrics are
@@ -818,10 +819,19 @@ def fence_kpis(conn, cnr_id=None) -> dict:
     without saying how many trips are behind it invites reading a 3-trip
     number as a fleet fact.
     """
+    # optional trip filters (start-date window, feed) — on the measured trips and
+    # on the coverage denominator alike, so coverage_pct stays like-for-like
+    from backend.app.core.sql import date_frags
+    extra = list(date_frags("t.dt_trip_start", date_from, date_to))
+    if trip_scope in ("ZONAL", "LOCAL"):
+        extra.append(("t.s_trip_scope = %s", [trip_scope]))
     where, args = [FENCE_BASE_SQL], []
     if cnr_id:
         where.append("t.i_cnr_id = %s")
         args.append(int(cnr_id))
+    for c, p in extra:
+        where.append(c)
+        args += p
     clause = " AND ".join(where)
 
     with conn.cursor() as cur:
@@ -849,6 +859,9 @@ def fence_kpis(conn, cnr_id=None) -> dict:
         if cnr_id:
             trip_where.append("t.i_cnr_id = %s")
             trip_args.append(int(cnr_id))
+        for c, p in extra:
+            trip_where.append(c)
+            trip_args += p
         cur.execute(
             "SELECT COUNT(*) AS c FROM tta_trips t WHERE {}".format(" AND ".join(trip_where)),
             trip_args)

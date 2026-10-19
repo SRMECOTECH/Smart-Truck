@@ -82,7 +82,7 @@ export default function DriverRecommender() {
             <InfoCard title="Two-Tier Results" icon={HelpCircle} iconColor="text-emerald-400">
               <ul className="space-y-2 mt-2">
                 <li className="flex gap-2"><Star className="w-3.5 h-3.5 text-yellow-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Experienced on Route</strong> — Drivers who have driven this exact route before. Most reliable recommendations.</span></li>
-                <li className="flex gap-2"><Route className="w-3.5 h-3.5 text-blue-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Similar Route Experience</strong> — Drivers with experience on similar-distance routes. Good alternatives when few route-specific drivers exist.</span></li>
+                <li className="flex gap-2"><Route className="w-3.5 h-3.5 text-blue-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Similar Route Experience</strong> — Drivers not already listed for this lane (that list needs 2+ trips on it) who have driven lanes from the same origin or to the same destination. Searched only when fewer drivers than requested have driven this exact lane.</span></li>
               </ul>
             </InfoCard>
           </div>

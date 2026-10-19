@@ -161,50 +161,80 @@ def list_tta_trips(
     page_size: int = 25,
     search: str = "",
     status: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    trip_scope: str = "",
     scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
-    """Paginated trips with GPS ping counts, filters and headline KPIs."""
+    """Paginated trips with GPS ping counts, filters and headline KPIs.
+    One feed at a time: trip_scope=ZONAL (default) or LOCAL.
+    date_from/date_to (YYYY-MM-DD, end day inclusive) filter on trip start."""
+    from backend.app.core.sql import date_frags
+    from backend.app.core.sql import resolve_trip_scope
+    one_scope = resolve_trip_scope(trip_scope)   # ZONAL default, one feed only
     page = max(page, 1)
     page_size = min(max(page_size, 1), 200)
     offset = (page - 1) * page_size
 
-    clauses, params = [], []
+    from backend.app.core.sql import TTA_DELIVERY_JOIN
     cnr_clause, cnr_params = base_clause(scope, "i_cnr_id", alias="t")
-    if cnr_clause:
-        clauses.append(cnr_clause)
-        params += cnr_params
-    if search:
-        clauses.append("""(CAST(t.i_trip_no AS CHAR) LIKE %s OR t.s_asset_id LIKE %s
-                   OR t.s_cnr_name LIKE %s OR t.s_org_node_name LIKE %s
-                   OR t.s_dest_node_name LIKE %s OR t.s_driver_name LIKE %s)""")
-        like = f"%{search}%"
-        params += [like] * 6
-    if status:
-        clauses.append("t.c_trip_status = %s")
-        params.append(status)
-    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+
+    def where_for(grain: str):
+        """Same filters at two grains. Trip: the trip header. Delivery: each
+        eTrans record, matched on its own departure and destination."""
+        d = "m" if grain == "delivery" else "t"
+        clauses, params = [], []
+        if cnr_clause:
+            clauses.append(cnr_clause)
+            params += cnr_params
+        if search:
+            clauses.append(f"""(CAST(t.i_trip_no AS CHAR) LIKE %s OR t.s_asset_id LIKE %s
+                       OR t.s_cnr_name LIKE %s OR t.s_org_node_name LIKE %s
+                       OR {d}.s_dest_node_name LIKE %s OR t.s_driver_name LIKE %s)""")
+            params += [f"%{search}%"] * 6
+        if status:
+            clauses.append("t.c_trip_status = %s")
+            params.append(status)
+        clauses.append("t.s_trip_scope = %s")
+        params.append(one_scope)
+        for c, p_ in date_frags(f"{d}.dt_trip_start", date_from, date_to):
+            clauses.append(c)
+            params += p_
+        return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    where, params = where_for("trip")
+    dwhere, dparams = where_for("delivery")
+    delivery_from = f"FROM tta_trips t {TTA_DELIVERY_JOIN}"
 
     with conn.cursor() as cur:
-        cur.execute(f"SELECT COUNT(*) AS total FROM tta_trips t {where}", params)
+        # The list is one row per DELIVERY, as eTrans lists them.
+        cur.execute(f"SELECT COUNT(*) AS total FROM tta_trips t {TTA_DELIVERY_JOIN} {dwhere}", dparams)
         total = cur.fetchone()["total"]
 
-        # headline KPIs over the filtered set
+        # Trip tiles: about the trip (status, GPS) — counted once per trip.
         cur.execute(
             f"""SELECT COUNT(*) AS total_trips,
                        SUM(LOWER(t.c_trip_status) LIKE '%%close%%') AS closed_trips,
                        SUM(LOWER(COALESCE(t.c_trip_status, '')) NOT LIKE '%%close%%') AS active_trips,
-                       ROUND(100 * SUM(m.i_delivery_delta_min <= 0) / NULLIF(SUM(m.i_delivery_delta_min IS NOT NULL), 0), 1) AS ontime_pct,
-                       ROUND(AVG(CASE WHEN t.dt_trip_ata IS NULL AND m.i_transit_time_min = 0 THEN NULL ELSE m.i_transit_time_min END), 0) AS avg_transit_min,
-                       ROUND(SUM(m.d_distance_travelled_km), 1) AS total_distance_km,
-                       ROUND(AVG(CASE WHEN m.dt_ata_out IS NULL AND m.i_detention_min = 0 THEN NULL ELSE m.i_detention_min END), 0) AS avg_detention_min,
                        ROUND(100 * SUM(t.i_gps_ping_count > 0) / NULLIF(COUNT(*), 0), 0) AS gps_coverage_pct
                 FROM tta_trips t
-                LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
                 {where}""",
             params,
         )
         kpis = cur.fetchone()
+        # Delivery tiles: per eTrans record (decided 2026-10-18).
+        cur.execute(
+            f"""SELECT COUNT(*) AS total_deliveries,
+                       ROUND(100 * SUM(m.i_delivery_delta_min <= 0) / NULLIF(SUM(m.i_delivery_delta_min IS NOT NULL), 0), 1) AS ontime_pct,
+                       ROUND(AVG(CASE WHEN m.dt_trip_ata IS NULL AND m.i_transit_time_min = 0 THEN NULL ELSE m.i_transit_time_min END), 0) AS avg_transit_min,
+                       ROUND(SUM(m.d_distance_travelled_km), 1) AS total_distance_km,
+                       ROUND(AVG(CASE WHEN m.dt_ata_out IS NULL AND m.i_detention_min = 0 THEN NULL ELSE m.i_detention_min END), 0) AS avg_detention_min
+                {delivery_from}
+                {dwhere}""",
+            dparams,
+        )
+        kpis.update(cur.fetchone())
 
         # Status dropdown: restrict to the scoped consignor's own statuses so it
         # never reveals labels that only exist in another consignor's data.
@@ -217,22 +247,21 @@ def list_tta_trips(
         statuses = [r["c_trip_status"] for r in cur.fetchall()]
 
         cur.execute(
-            f"""SELECT t.i_trip_no, t.i_cnr_id, t.s_cnr_name, t.s_asset_id, t.s_device_id,
-                       t.s_asset_type, t.s_org_node_name, t.s_dest_node_name,
-                       t.dt_trip_start, t.dt_trip_eta, t.dt_trip_ata, t.dt_trip_end,
+            f"""SELECT t.i_trip_no, m.i_trip_seq, t.i_cnr_id, t.s_cnr_name, t.s_asset_id, t.s_device_id,
+                       t.s_asset_type, t.s_org_node_name, m.s_dest_node_name,
+                       m.dt_trip_start, m.dt_trip_eta, m.dt_trip_ata, m.dt_trip_end,
                        t.c_trip_status, t.s_close_reason, t.s_driver_name, t.s_driver_mobile_no,
                        t.s_trans_name,
                        m.d_distance_travelled_km, m.s_delivery_status, m.i_speed_violation,
                        m.i_transit_time_min, m.i_moving_time_min, m.i_stoppage_time_min,
-                       -- live count: i_gps_ping_count is a lifetime counter the
-                       -- retention purge never resets (showed 10,834 for 0 held)
+                       -- live count: i_gps_ping_count is set when GPS loads and by the
+                       -- scheduled refresh; a purge leaves it stale until the next refresh
                        (SELECT COUNT(*) FROM tta_trip_gps g WHERE g.i_trip_no = t.i_trip_no) AS gps_points
-                FROM tta_trips t
-                LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
-                {where}
-                ORDER BY t.dt_trip_start DESC
+                {delivery_from}
+                {dwhere}
+                ORDER BY m.dt_trip_start DESC, t.i_trip_no, m.i_trip_seq
                 LIMIT %s OFFSET %s""",
-            params + [page_size, offset],
+            dparams + [page_size, offset],
         )
         rows = cur.fetchall()
 
@@ -248,11 +277,11 @@ def get_tta_trip(trip_no: int, scope: ConsignorScope = Depends(consignor_scope),
         cur.execute("SELECT * FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
         trip = cur.fetchone()
         if not trip:
-            # legacy id? trips.id -> dispatch_entry_no == tta i_trip_no
-            cur.execute("SELECT dispatch_entry_no FROM trips WHERE id = %s", (trip_no,))
+            # legacy id? trips.id -> trips.trip_no == tta i_trip_no (any drop)
+            cur.execute("SELECT trip_no FROM trips WHERE id = %s", (trip_no,))
             legacy = cur.fetchone()
-            if legacy and str(legacy["dispatch_entry_no"]).isdigit():
-                trip_no = int(legacy["dispatch_entry_no"])
+            if legacy and legacy["trip_no"]:
+                trip_no = int(legacy["trip_no"])
                 cur.execute("SELECT * FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
                 trip = cur.fetchone()
         if not trip:
@@ -475,11 +504,12 @@ def waypoints_detail(waypoint_id: int, scope: ConsignorScope = Depends(consignor
 
 
 @router.post("/waypoints/refresh")
-def waypoints_refresh(conn=Depends(get_db)):
+def waypoints_refresh(force: bool = False, conn=Depends(get_db)):
     """Rebuild the waypoint registry from GPS data. Runs under the shared
-    waypoint lock so it never overlaps the scheduled rebuild."""
+    waypoint lock so it never overlaps the scheduled rebuild. force=true is the
+    manual override for the shrink guard (replaces stats whose pings are gone)."""
     from backend.app.services.tta_api_sync import run_waypoint_refresh
-    return run_waypoint_refresh(conn)
+    return run_waypoint_refresh(conn, force=force)
 
 
 # ----------------------------------------------------------------------

@@ -1,8 +1,9 @@
-import { LayoutDashboard, Users, MapPin, Route, Truck, Brain, Database, Building2, Factory, Satellite, Flame, GitCompareArrows, BarChart3, Cloud, Handshake, ShieldAlert } from 'lucide-react';
+import { Gauge, LayoutDashboard, Users, MapPin, Route, Truck, Brain, Database, Building2, Factory, Satellite, Flame, GitCompareArrows, BarChart3, Cloud, Handshake, ShieldAlert } from 'lucide-react';
 
 export const NAV_ITEMS = [
   { path: '/', label: 'Dashboard', icon: LayoutDashboard },
   { path: '/analytics', label: 'TTA Analytics', icon: BarChart3 },
+  { path: '/operations', label: 'Operations', icon: Gauge },
   { path: '/trips', label: 'Trips', icon: Satellite },
   { path: '/tta-waypoints', label: 'Waypoint Analysis', icon: MapPin },
   { path: '/tta-network', label: 'GPS Network', icon: Flame },

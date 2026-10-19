@@ -134,7 +134,7 @@ export default function DriverScorer() {
                     {/* Mini score bars */}
                     {d.scores && (
                       <div className="hidden md:flex flex-col gap-1 ml-4 w-32">
-                        {Object.entries(d.scores).slice(0, 3).map(([k, v]) => (
+                        {['eta_score', 'speed_score', 'consistency_score'].map((k) => [k, d.scores[k]]).map(([k, v]) => (
                           <div key={k} className="flex items-center gap-1">
                             <span className="text-[9px] text-gray-600 w-16 truncate capitalize">{k.replace(/_/g, ' ')}</span>
                             <div className="flex-1 h-1.5 bg-gray-800 rounded-full overflow-hidden">

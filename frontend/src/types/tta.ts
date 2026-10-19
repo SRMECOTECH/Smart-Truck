@@ -8,6 +8,7 @@ export interface TTAStatus {
 
 export interface TTATripRow {
   i_trip_no: number;
+  i_trip_seq?: number;   // delivery number: the list is one row per eTrans record
   i_cnr_id: number | null;
   s_cnr_name: string | null;
   s_asset_id: string | null;

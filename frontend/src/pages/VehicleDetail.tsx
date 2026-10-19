@@ -38,6 +38,8 @@ export default function VehicleDetail() {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <KPICard label="Total Trips" value={formatNumber(s.total_trips)} icon={Truck} color="blue"
           drillLabel="List this vehicle's trips" onDrill={() => drill('entity.total_trips')} />
+        <KPICard label="Deliveries" value={formatNumber(s.total_deliveries)} icon={Truck} color="blue"
+          drillLabel="List every delivery" onDrill={() => drill('entity.total_deliveries')} />
         <KPICard label="Drivers Used" value={formatNumber(s.drivers_used)} icon={Users} color="green"
           drillLabel="List the drivers" onDrill={() => drill('entity.drivers_used')} />
         <KPICard label="Avg Speed" value={formatSpeed(s.avg_speed_kmph)} icon={Gauge} color="cyan"

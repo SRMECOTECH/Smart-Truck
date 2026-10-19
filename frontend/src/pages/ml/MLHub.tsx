@@ -31,7 +31,7 @@ const MODELS: ModelCardDef[] = [
   },
   {
     key: 'anomaly_detector', title: 'Anomaly Scanner', path: '/ml/anomaly',
-    desc: 'Batch-scan recent trips to detect unusual duration, speed, or route deviations. Auto-creates alerts for review.',
+    desc: 'Batch-scan recent trips for unusual duration, delay and start time compared with their lane. Auto-creates alerts for review.',
     icon: AlertTriangle, color: 'text-amber-400', gradient: 'from-amber-600/15 to-orange-600/15', border: 'border-amber-500/20',
     category: 'monitoring',
   },
@@ -72,6 +72,25 @@ const MODELS: ModelCardDef[] = [
     category: 'prediction',
   },
 ];
+
+// Headline metric per model: candidate paths into the metrics JSON each trainer writes; first numeric one wins.
+// ETA, anomaly and demand never write an ml_models row, so they have none.
+const HEADLINE_METRIC: Record<string, string[]> = {
+  sla_predictor: ['accuracy'],
+  fatigue_predictor: ['accuracy', 'drivers_analyzed'], // classifier mode / scoring-only mode
+  driver_scorer: ['drivers_scored'],
+  driver_recommender: ['unique_drivers'],
+  route_optimizer: ['predictor.r2'],
+  client_demand_forecaster: ['clients_forecasted'],
+};
+
+const headlineMetric = (key: string, metrics: any): [string, number] | null => {
+  for (const path of HEADLINE_METRIC[key] || []) {
+    const v = path.split('.').reduce((o: any, k) => o?.[k], metrics);
+    if (typeof v === 'number') return [path.split('.').pop()!, v];
+  }
+  return null;
+};
 
 const CATEGORIES = [
   { key: 'prediction', label: 'Prediction Models', icon: Sparkles, desc: 'Forecast future outcomes' },
@@ -140,7 +159,7 @@ export default function MLHub() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {catModels.map((m, i) => {
                 const trained = getModel(m.key);
-                const topMetric = trained?.metrics ? Object.entries(trained.metrics)[0] : null;
+                const topMetric = trained?.metrics ? headlineMetric(m.key, trained.metrics) : null;
                 return (
                   <button key={m.key} onClick={() => navigate(m.path)}
                     className={`group text-left bg-gradient-to-br ${m.gradient} rounded-xl border ${m.border} p-5 hover:scale-[1.02] hover:shadow-lg hover:shadow-black/20 transition-all duration-200 animate-fade-in-up stagger-${i + 1}`}>
@@ -163,7 +182,7 @@ export default function MLHub() {
                     {trained && (
                       <div className="flex items-center gap-3 text-[10px] text-gray-500 pt-2 border-t border-gray-700/30">
                         {topMetric && (
-                          <span>{topMetric[0]}: <span className="text-gray-300 font-medium">{typeof topMetric[1] === 'number' ? topMetric[1].toFixed(2) : String(topMetric[1])}</span></span>
+                          <span>{topMetric[0]}: <span className="text-gray-300 font-medium">{Number.isInteger(topMetric[1]) ? topMetric[1] : topMetric[1].toFixed(2)}</span></span>
                         )}
                         {trained.trained_at && <span>Trained: {fmtDate(trained.trained_at)}</span>}
                       </div>

@@ -36,7 +36,7 @@ def fetch_driver_route_performance(conn) -> pd.DataFrame:
                 ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate,
                 ROUND(AVG(t.eta_delay_minutes), 2) AS avg_delay_min,
                 ROUND(STDDEV(t.trip_duration_minutes), 2) AS duration_stddev
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             JOIN drivers d ON t.driver_id = d.id
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id

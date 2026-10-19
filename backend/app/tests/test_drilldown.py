@@ -149,7 +149,7 @@ def _subject_for(spec, small_trip):
                                  if s.source == "tta" and s.row_type == "trip"])
 def test_tta_trip_drill_totals_are_a_subset_of_all_trips(client, tta_kpis, key):
     d = _drill(client, key, limit=1)
-    assert 0 <= d["matched"] <= d["total"] <= tta_kpis["trips"]
+    assert 0 <= d["matched"] <= d["total"] <= tta_kpis["deliveries"]   # rows are deliveries
 
 
 def test_entity_drill_total_equals_the_kpi_count(client, tta_kpis):
@@ -173,7 +173,7 @@ def test_otd_drill_failing_share_matches_the_kpi(client, tta_kpis):
 
 def test_violations_drill_failing_share_is_the_trips_with_violations(client, tta_kpis):
     d = _drill(client, "analytics.speed_violations", limit=1)
-    assert d["total"] == tta_kpis["trips"]      # SUM() runs over every trip
+    assert d["total"] == tta_kpis["deliveries"]  # SUM() runs over every delivery
     assert 0 < d["matched"] <= d["total"]
 
 
@@ -212,8 +212,9 @@ def test_paging_is_disjoint_and_covers_the_result(client, tta_kpis):
     second = _drill(client, "analytics.trips", limit=25, offset=25)
     if first["matched"] < 50:
         pytest.skip("not enough rows to page")
-    ids = [r["trip_id"] for r in first["rows"]]
-    ids2 = [r["trip_id"] for r in second["rows"]]
+    # rows are deliveries: a two-drop trip's rows may sit on adjacent pages
+    ids = [(r["trip_id"], r.get("leg")) for r in first["rows"]]
+    ids2 = [(r["trip_id"], r.get("leg")) for r in second["rows"]]
     assert len(first["rows"]) == 25 and len(second["rows"]) == 25
     assert not set(ids) & set(ids2), "offset paging returned overlapping rows"
 
@@ -262,6 +263,9 @@ def test_trips_board_drills_reconcile_with_its_own_kpi_block(client):
     assert _drill(client, "trips.total_trips", limit=1)["matched"] == k["total_trips"]
     assert _drill(client, "trips.closed_trips", limit=1)["matched"] == k["closed_trips"]
     assert _drill(client, "trips.active_trips", limit=1)["matched"] == k["active_trips"]
+    # per-delivery tiles reconcile with per-delivery drills (one row per eTrans record)
+    assert _drill(client, "trips.total_deliveries", limit=1)["matched"] == k["total_deliveries"]
+    assert k["total_deliveries"] >= k["total_trips"]
     if k.get("ontime_pct") is not None:
         d = _drill(client, "trips.ontime_pct", limit=1)
         late = 100 * d["matched"] / d["total"]

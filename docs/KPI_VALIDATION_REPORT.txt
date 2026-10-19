@@ -4324,7 +4324,7 @@ F3  Speed violations show 0 where there is no telemetry
     KPI: Trends → Speed Violations bars; kpis.speed_violations for LOCAL scope; Data Explorer "Alerts" column.
     Evidence: Sep 1-15 (10,856 LOCAL trips, COUNT(i_speed_violation)=0) plot as 15 bars of 0; W36/W37 = 0; trip_scopes=LOCAL → speed_violations 0. SQL: NULL.
     Root cause: backend/app/services/tta_dashboard.py:175 fillna(0).astype(int); the per-trip rate is already guarded by has_violation_data, the sums are not.
-    Status: OPEN — speed_violations is a non-nullable int in /kpis, /timeseries, /records and the drill payloads; turning it into null changes the field type, which this audit may not do.
+    Status: FIXED 2026-10-14 (owner chose null) — tta_dashboard.py:177-181 keeps no-data as NaN; every sum uses min_count=1, so no-telemetry periods/rows are null in /kpis, /timeseries, /records, fleet and transporter payloads.
             Action for the owner: in timeseries use speed_violations=("speed_violations", lambda s: s[df.loc[s.index,"has_violation_data"]].sum() if df.loc[s.index,"has_violation_data"].any() else None) and the same guard in _kpi_block, after confirming MCP consumers accept null; the frontend charts already skip null.
 
 F4  Delivery-delta tiles drill into the OTD population, 32 trips larger in August
@@ -7187,3 +7187,41 @@ against the previous responses); the only addition is `all_trips`.
   5b  New `all_trips` (every trip) next to total_trips / trip_count (trips with
       ETA data) on /drivers, /vehicles, /routes rows and their detail
       summaries: 'Unknown' 4,021, JH05DL3274 25. No schema change: counted live.
+
+=======DATE RANGE + LOCAL/ZONAL ON EVERY KPI PAGE (2026-10-04)=========
+Decisions (user): load local trips into `trips` tagged by scope; default stays
+Zonal so no number moves until someone picks Local/All; per-day rollups for the
+GPS pages; DB writes run with the user's approval.
+
+Done and proved:
+  * trips.trip_scope column (migrations/add_trips_scope.sql, applied; 7,922
+    existing rows = ZONAL). Every reader of `trips` — 50 backend queries, 16 in
+    the ML service, the proof scripts — goes through core.sql.trips_from()
+    (ZONAL unless asked). Stored summaries are built over ZONAL only.
+  * date_from / date_to / trip_scope (ZONAL | LOCAL | ALL) on every KPI
+    endpoint: dashboard, trips, drivers, vehicles, routes, locations,
+    consignors, consignees, fleet drill-downs, TTA trips list, geofence KPIs,
+    hotspots; the analytics family already had them (and now also accepts
+    trip_scope). 51 of 92 GET endpoints; the other 41 are single-trip pages,
+    admin/ETL screens, metadata — plus GPS Network and Waypoints (below).
+  * Defaults unchanged: 27 endpoint defaults byte-identical before/after; only
+    top-10 lists with tied counts now break ties by id (was plan-dependent).
+  * App-wide filter bar (frontend GlobalFilterBar): date range + scope on
+    every page; a page's own filter wins; never applied to ETL/admin calls
+    (frontend/scripts/globalFilter.check.ts).
+  * Proof: check_10 (84/84), check_11 (137/137), check_12 (119/119); all
+    earlier scripts unchanged except the known data-only mismatches.
+
+Waiting on a database write (blocked by your permission settings):
+  1. Load the 18,879 local trips:  python scripts/backfill_local_trips.py --apply
+     then remove the zonal-only guard in tta_ingestion.ingest_blocks so the
+     sync keeps mirroring them (Claude can make that edit once 1 has run).
+     Until then Local returns empty results on the trips-based pages.
+  2. GPS Network + Waypoints: their rollups have no day/scope dimension; a
+     raw-ping window takes 160 s+ per request. Needs per-day/scope rollup
+     tables + a build from raw pings (Aug onward; July has no raw pings left).
+  3. Hotspots: the filter works, but clusters were built 30 Jul from ~4,900
+     stops; 165,971 stops extracted since were never clustered, so Aug/Sep
+     windows return no places until "Rebuild hotspots" runs.
+Disk: C: 4.4 GB free on 2026-10-04 after purging 3 GB of binlogs (approved);
+binary logs keep 7 days and regrow with every sync run.

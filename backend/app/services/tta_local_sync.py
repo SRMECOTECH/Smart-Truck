@@ -42,6 +42,7 @@ from backend.app.services.tta_api_sync import (LOCAL_WATERMARK_KEY, _fetch_gps_r
                                                _new_totals, _record_run, _request,
                                                _sync_lock, _url, cap_window,
                                                get_watermark, ingest_and_derive,
+                                               recheck_late_closures, recheck_start,
                                                set_watermark, should_hold,
                                                MAX_HOLD_RUNS)
 from backend.app.services.etl_log import log_event
@@ -297,6 +298,21 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
         for blocks, failed in iter_local_block_batches(window_start, window_end, status):
             gps_failures.extend(failed)
             ingest_and_derive(conn, blocks, totals)
+
+        # Trips that departed before this window and have closed since. 24 h
+        # chunks keep each request the size the backfill already uses.
+        recheck = {}
+        since = (recheck_start(conn, LOCAL_SCOPE,
+                               window_start - timedelta(hours=settings.TMS_LOCAL_RECHECK_HOURS))
+                 if settings.TMS_LOCAL_RECHECK_HOURS > 0 else None)
+        if since is not None:
+            windows = []
+            while since < window_start:
+                windows.append((since, min(since + timedelta(hours=24), window_start)))
+                since += timedelta(hours=24)
+            recheck = recheck_late_closures(
+                conn, windows, lambda s, u: _collect_local_trips(s, u, status),
+                _build_local_batch, totals)
         blocks_fetched = totals["blocks_fetched"]
 
         # Bounded hold, not an unconditional one. At ~529 trips a day a
@@ -346,6 +362,7 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
             "gps_hold_attempt": hold_attempts,
             "gps_permanently_deferred": gave_up,
             "window_capped": window_capped,
+            **recheck,
             "legacy_trips_synced": totals["legacy_trips_synced"],
             "errors": totals["errors"][:20],
             "started_at": started.isoformat(),

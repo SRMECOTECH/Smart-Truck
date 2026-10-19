@@ -70,7 +70,11 @@ export default function FatigueMonitor() {
                 <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">&gt;10 hours driving in 24h</strong> — +3 (&gt;7h: +2)</span></div>
                 <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">7+ consecutive active days</strong> — +2 (5+: +1)</span></div>
                 <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">4+ trips in 24h</strong> — +2</span></div>
-                <div className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">3+ night trips in 7 days</strong> — +1. Score 7+ critical, 5+ high, 3+ medium; windows end at the driver's last trip</span></div>
+                <div className="flex gap-2"><AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Back-to-back trips</strong> — +2 when 2+ trips in 24h and under 4h from the previous trip's start to the last trip's end (its start, if it has no arrival)</span></div>
+                <div className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">3+ night trips in 7 days</strong> — +1 (start 22:00-05:59)</span></div>
+                <div className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Late on over 40% of last 20 trips</strong> — +1 (trips with unknown arrival left out)</span></div>
+                <div className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Speed spread over 15 km/h</strong> — +1 (std. deviation of average speed, last 20 trips)</span></div>
+                <p className="text-[13px] text-gray-500">Score 7+ critical, 5+ high, 3+ medium; windows end at the driver's last trip.</p>
               </div>
             </InfoCard>
           </div>

@@ -91,7 +91,7 @@ TTA_FILTERS = [
 FLEET_FILTERS = ["date_from", "date_to"]
 # The Trips board filters by free text and lifecycle status, not by the
 # analytics filter bar — so its drills advertise a different param set.
-TRIPS_FILTERS = ["search", "status"]
+TRIPS_FILTERS = ["search", "status", "date_from", "date_to", "trip_scope"]
 
 # group_summary() groups on any frame column; the public /group route whitelists
 # GROUP_FIELDS. The catalog picks its own `by`, so it may also group on
@@ -132,6 +132,12 @@ class DrillSpec:
     mask: Optional[Callable[[pd.DataFrame], pd.Series]] = None
     # Fleet: an extra (clause, params) WHERE fragment with the same meaning.
     sql_mask: Optional[tuple] = None
+    # Trips board (source tta_sql): "trip" = one row per trip; "delivery" = one
+    # row per eTrans record via core.sql.TTA_DELIVERY_JOIN (alias m).
+    sql_grain: str = "trip"
+    # Fleet: total/matched as COUNT(DISTINCT this) instead of COUNT(*) — a
+    # trip count over per-delivery rows.
+    sql_count_distinct: Optional[str] = None
     exception_label: Optional[str] = None
     all_label: Optional[str] = None
     group_by: Optional[str] = None     # required when row_type == "entity"
@@ -370,7 +376,21 @@ def _fleet(key, title, *, row_type="trip", columns=None, extra=None, **kw) -> Dr
 # them as late (see tta_dashboard.load_df).
 
 def _late(df):            return df["is_on_time"] == 0
+# Legacy `trips` is one row per delivery (2026-10-18). A "Total Trips" drill
+# counts DISTINCT trips over exactly the tile's population (so it always
+# reconciles) and lists every drop of them, each with its own values. "Drop 1
+# stands for the trip" does not hold: a trip can be in a population through its
+# second drop only (drop 1 never recorded an arrival).
+_TRIP_KEY = "t.trip_key"
+
+
 def _notna(col):          return lambda df: df[col].notna()
+
+
+def _one_per_trip(df):
+    # lazy: tta_dashboard is imported by modules this catalog is imported from
+    from backend.app.services.tta_dashboard import one_per_trip
+    return one_per_trip(df)
 def _positive(col):       return lambda df: df[col].fillna(0) > 0
 
 
@@ -381,10 +401,22 @@ def _positive(col):       return lambda df: df[col].fillna(0) > 0
 _SPECS: list[DrillSpec] = [
 
     # ── Analytics · TTA frame — the 18 keys _kpi_block emits ────────────
+    # The frame is one row per delivery (eTrans record). "Trips" counts distinct
+    # trip numbers, so its drill keeps one row per trip (the trip's last
+    # delivery to arrive) and still reconciles with the tile.
     _tta("trips", "Total Trips",
+         denominator=lambda df: df.index.isin(_one_per_trip(df).index),
          sort="dept_dt", order="desc",
          all_label="Trips in the current filter",
-         definition="COUNT(trips) matching the current filters."),
+         definition="COUNT(DISTINCT trip number) matching the current filters; "
+                    "a multi-drop trip counts once."),
+
+    _tta("deliveries", "Deliveries",
+         sort="dept_dt", order="desc",
+         all_label="Deliveries in the current filter",
+         definition="COUNT(eTrans records) matching the current filters — one per "
+                    "delivery, so a two-drop trip counts twice. Every average and "
+                    "percentage on this board is taken over these rows."),
 
     _tta("otd_pct", "On-time Delivery",
          extra=[_c("delivery_delta_hours", "Delay (h)", "right", "hours"),
@@ -453,6 +485,15 @@ _SPECS: list[DrillSpec] = [
          exception_label="Trips with at least one speed violation",
          definition="SUM(speed_violations) / trips that report violation telemetry."),
 
+    _tta("gps_compliance_pct", "GPS Compliance",
+         extra=[_c("gps_uptime", "Uptime %", "right", "percent"),
+                _c("device_type", "Device")],
+         denominator=_notna("gps_uptime"), sort="gps_uptime", order="asc",
+         mask=lambda df: df["gps_uptime"] < 90,
+         exception_label="Trips under 90% GPS uptime", all_label="Lowest GPS uptime first",
+         definition="Trips with gps_uptime_pct >= 90 / trips with a gps_uptime_pct x 100. "
+                    "Exceptions = trips under 90% (the default target)."),
+
     _tta("avg_gps_uptime", "GPS Uptime",
          extra=[_c("gps_uptime", "Uptime %", "right", "percent"),
                 _c("device_type", "Device")],
@@ -516,9 +557,15 @@ _SPECS: list[DrillSpec] = [
 
     # ── Main Dashboard · fleet stack — the 6 FleetSummary fields ────────
     _fleet("total_trips", "Total Trips",
+           sql_count_distinct=_TRIP_KEY,
            sort="trip_start", order="desc",
-           all_label="Trips in the selected range",
-           definition="COUNT(trips) WHERE trip_start in [from, to]."),
+           all_label="Trips in the selected range (each drop listed)",
+           definition="COUNT(DISTINCT trip) WHERE trip_start in [from, to]; a multi-drop trip counts once."),
+
+    _fleet("total_deliveries", "Deliveries",
+           sort="trip_start", order="desc",
+           all_label="Deliveries in the selected range",
+           definition="COUNT(eTrans records) WHERE trip_start in [from, to] — one per drop."),
 
     _fleet("eta_success_rate", "ETA Success Rate",
            extra=[_c("eta_met", "ETA met", "right", "bool")],
@@ -809,9 +856,16 @@ _SPECS: list[DrillSpec] = [
     # start and an arrival, which is neither the raw table nor the summary set.
     _triplist("total_trips", "Total Trips",
               extra=[_c("trip_status", "Status")],
+              sql_count_distinct=_TRIP_KEY,
               sort="trip_start", order="desc",
-              all_label="Trips with a recorded start and arrival",
-              definition="COUNT(*) WHERE trip_start IS NOT NULL AND ata_in IS NOT NULL."),
+              all_label="Trips with a recorded start and arrival (each drop listed)",
+              definition="COUNT(DISTINCT trip) WHERE trip_start IS NOT NULL AND ata_in IS NOT NULL."),
+
+    _triplist("total_deliveries", "Deliveries",
+              extra=[_c("trip_status", "Status")],
+              sort="trip_start", order="desc",
+              all_label="Deliveries with a recorded start and arrival",
+              definition="COUNT(*) WHERE trip_start IS NOT NULL AND ata_in IS NOT NULL — one per drop."),
 
     _triplist("completed_trips", "Completed Trips",
               extra=[_c("trip_status", "Status")],
@@ -888,9 +942,16 @@ _SPECS: list[DrillSpec] = [
     # Backed by the `*_summary` tables, so every spec carries SUMMARY_BASE.
     _entity("total_trips", "Total Trips",
             extra=[_c("trip_status", "Status")],
+            sql_count_distinct=_TRIP_KEY,
             sort="trip_start", order="desc",
-            all_label="Trips for this entity",
-            definition="COUNT(*) over the summary population."),
+            all_label="Trips for this entity (each drop listed)",
+            definition="COUNT(DISTINCT trip) over the summary population."),
+
+    _entity("total_deliveries", "Deliveries",
+            extra=[_c("trip_status", "Status")],
+            sort="trip_start", order="desc",
+            all_label="Deliveries for this entity",
+            definition="COUNT(*) over the summary population — one per drop."),
 
     _entity("eta_success_rate", "ETA Success Rate",
             extra=[_c("eta_met", "ETA met", "right", "bool"),
@@ -979,7 +1040,13 @@ _SPECS: list[DrillSpec] = [
            exception_label="Trips still running",
            definition="COUNT(trip_status NOT LIKE '%close%')."),
 
-    _trips("ontime_pct", "On-Time %",
+    _trips("total_deliveries", "Deliveries", sql_grain="delivery",
+           sort="dt_trip_start", order="desc",
+           all_label="Deliveries (eTrans records) matching the current search and status",
+           definition="COUNT(*) over eTrans records — one per delivery, so a two-drop "
+                      "trip counts twice."),
+
+    _trips("ontime_pct", "On-Time %", sql_grain="delivery",
            extra=[_c("i_delivery_delta_min", "Delay (min)", "right", "int"),
                   _c("c_trip_status", "Status")],
            # SUM(...)/SUM(delta IS NOT NULL): the base is trips with a recorded
@@ -993,16 +1060,16 @@ _SPECS: list[DrillSpec] = [
                       "Note: the Analytics board's OTD prefers the provider's "
                       "delivery status text, so the two can differ slightly."),
 
-    _trips("avg_transit_min", "Avg Transit",
+    _trips("avg_transit_min", "Avg Transit", sql_grain="delivery",
            extra=[_c("i_transit_time_min", "Transit (min)", "right", "int")],
            sql_denominator=("m.i_transit_time_min IS NOT NULL AND NOT "
-                            "(t.dt_trip_ata IS NULL AND m.i_transit_time_min = 0)", []),
+                            "(m.dt_trip_ata IS NULL AND m.i_transit_time_min = 0)", []),
            sort="i_transit_time_min", order="desc",
            all_label="Slowest journeys first",
            definition="AVG(transit_time_min), excluding trips that never arrived "
                       "(the feed sends 00:00 for those, which is unknown, not zero)."),
 
-    _trips("avg_detention_min", "Avg Detention",
+    _trips("avg_detention_min", "Avg Detention", sql_grain="delivery",
            extra=[_c("i_detention_min", "Detention (min)", "right", "int")],
            sql_denominator=("m.i_detention_min IS NOT NULL AND NOT "
                             "(m.dt_ata_out IS NULL AND m.i_detention_min = 0)", []),
@@ -1011,21 +1078,25 @@ _SPECS: list[DrillSpec] = [
            definition="AVG(detention_min), excluding trips with no release time "
                       "(00:00 there means unknown, not zero)."),
 
-    _trips("total_distance_km", "Total Distance",
+    _trips("total_distance_km", "Total Distance", sql_grain="delivery",
            extra=[_c("d_distance_travelled_km", "Distance", "right", "km")],
            sql_denominator=("m.d_distance_travelled_km IS NOT NULL", []),
            sort="d_distance_travelled_km", order="desc",
            all_label="Longest hauls first",
            definition="SUM(distance_travelled_km)."),
 
-    _trips("gps_coverage_pct", "GPS Tracked (ever)",
-           # lifetime counter: the retention purge never resets it
-           extra=[_c("i_gps_ping_count", "GPS pings (ever)", "right", "int")],
+    _trips("gps_coverage_pct", "GPS Tracked (last count)",
+           # stored count: set when GPS loads and by the scheduled refresh; a
+           # retention purge leaves it stale until the next refresh
+           extra=[_c("i_gps_ping_count", "GPS pings (last count)", "right", "int")],
            sql_mask=("t.i_gps_ping_count = 0", []),
            sort="i_gps_ping_count", order="asc",
            exception_label="Trips with no GPS pings at all",
            all_label="All trips, least tracked first",
-           definition="COUNT(gps_ping_count > 0) / COUNT(*) x 100."),
+           definition="COUNT(gps_ping_count > 0) / COUNT(*) x 100. The ping count is "
+                      "stored per trip when GPS loads and recounted by the scheduled "
+                      "refresh; trips whose pings were purged keep counting until the "
+                      "next refresh."),
 
     _fleet("total_vehicles", "Active Vehicles", row_type="entity",
            group_by="vehicle",

@@ -19,6 +19,8 @@ Every step is idempotent and safe to run on each boot:
  10. migrations/widen_fence_role.sql              (s_role VARCHAR(12) -> VARCHAR(32))
  11. migrations/schema_trip_route.sql             (per-trip route trace, survives GPS purge)
  12. migrations/schema_route_suspicion.sql       (GPS silences + place grid for suspicious stops)
+ 13. migrations/schema_trip_legs.sql             (one row per delivery leg of a multi-drop trip)
+ 14. migrations/schema_trip_deliveries.sql       (legacy trips one row per delivery; summary delivery counts)
 
 Controlled by settings.AUTO_MIGRATE (env AUTO_MIGRATE, default on).
 """
@@ -141,11 +143,19 @@ def bootstrap_database() -> dict:
             # after schema_tta.sql. The DEFAULT marks every existing row as
             # ZONAL as it applies, so no backfill step exists to be skipped.
             _apply_sql_file(conn, "add_trip_scope.sql"),
+            # trips.trip_scope: local trips are mirrored into `trips` too; every
+            # reader filters through core.sql.trips_from() (ZONAL by default).
+            _apply_sql_file(conn, "add_trips_scope.sql"),
             # Per-trip route trace for Route Analysis. db_maintenance's purge
             # guard reads it, so like schema_geofence.sql it must exist on boot.
             _apply_sql_file(conn, "schema_trip_route.sql"),
             # GPS silences + the place grid behind the suspicious-stop rule.
             _apply_sql_file(conn, "schema_route_suspicion.sql"),
+            # One row per delivery leg; the trip tables keep one leg per trip number.
+            _apply_sql_file(conn, "schema_trip_legs.sql"),
+            # Legacy `trips` one row per delivery: trip_no / trip_key + the
+            # summaries' delivery counts. After schema_tta.sql (joins tta_trips).
+            _apply_sql_file(conn, "schema_trip_deliveries.sql"),
         ]
     finally:
         conn.close()

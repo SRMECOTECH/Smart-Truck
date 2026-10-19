@@ -1,5 +1,5 @@
 import { useNavigate } from 'react-router-dom';
-import { MapPin, CheckCircle, Clock, Gauge, Target, Activity } from 'lucide-react';
+import { MapPin, Package, CheckCircle, Clock, Gauge, Target, Activity } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import KPICard from '../components/ui/KPICard';
 import SearchInput from '../components/ui/SearchInput';
@@ -30,6 +30,8 @@ export default function TripList() {
 
   const columns = [
     { key: 'dispatch_entry_no', label: 'Dispatch#' },
+    // one row per delivery, as eTrans lists them
+    { key: 'trip_seq', label: 'Drop', render: (r: any) => r.trip_seq ?? 1 },
     { key: 'driver_name', label: 'Driver' },
     { key: 'asset_id', label: 'Vehicle' },
     { key: 'origin_name', label: 'Origin' },
@@ -44,9 +46,11 @@ export default function TripList() {
   return (
     <PageContainer title="Trips">
       {stats && (
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
+        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4 mb-6">
           <KPICard label="Total Trips" value={formatNumber(stats.total_trips)} icon={MapPin} color="blue"
             drillLabel="List these trips" onDrill={() => drill('triplist.total_trips')} />
+          <KPICard label="Deliveries" value={formatNumber(stats.total_deliveries)} icon={Package} color="blue"
+            drillLabel="List every delivery" onDrill={() => drill('triplist.total_deliveries')} />
           <KPICard label="Completed" value={formatNumber(stats.completed_trips)} icon={CheckCircle} color="green"
             drillLabel="List the completed trips" onDrill={() => drill('triplist.completed_trips')} />
           <KPICard label="Active" value={formatNumber(stats.active_trips)} icon={Activity} color="amber"

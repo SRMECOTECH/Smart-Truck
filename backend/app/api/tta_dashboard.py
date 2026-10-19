@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from backend.app.core.database import get_db
 from backend.app.core.consignor import ConsignorScope, consignor_scope
+from backend.app.core.sql import resolve_trip_scope
 from backend.app.services import tta_dashboard as svc
 
 router = APIRouter(prefix="/tta/dashboard", tags=["TTA Dashboard"])
@@ -37,11 +38,17 @@ def dashboard_filters(
     # directly rather than pulling every row and filtering client-side.
     delivery_status: str = "",  # provider delivery status (m.s_delivery_status)
     trip_status: str = "",      # trip lifecycle status (t.c_trip_status)
-    trip_scopes: str = "",      # which feed the trip came from: ZONAL || LOCAL
+    trip_scopes: str = "",      # legacy list form; must name exactly one feed
+    # Which feed: ZONAL (default) or LOCAL — one at a time, same as every page.
+    trip_scope: str = "",
+    # GPS compliance target: a trip counts as compliant when its GPS uptime >= this %
+    gps_target: float = Query(90.0, gt=0, le=100),
     scope: ConsignorScope = Depends(consignor_scope),
 ) -> dict:
     def multi(v: str):
         return [x for x in v.split("||") if x.strip()] if v else None
+
+    one_scope = resolve_trip_scope(trip_scope, trip_scopes)
 
     # A route-based consignor scope is authoritative and enforced by id
     # (cnr_id) — a scoped caller can never widen to other consignors, so any
@@ -63,7 +70,9 @@ def dashboard_filters(
         "asset_makes": multi(asset_makes),
         "delivery_status": multi(delivery_status),
         "trip_status": multi(trip_status),
-        "trip_scopes": multi(trip_scopes),
+        "trip_scopes": [one_scope],
+        "trip_scope": one_scope,
+        "gps_target": gps_target,
     }
 
 

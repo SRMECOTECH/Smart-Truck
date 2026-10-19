@@ -9,13 +9,12 @@ export interface TTAFilters {
   vehicleCategories: string[];
   ownMarket: string[];
   consignors: string[];
-  /** Which feed a trip came from: 'ZONAL' | 'LOCAL'. */
-  tripScopes: string[];
+  // the feed (Zonal / Local) comes from the app-wide filter bar, one at a time
 }
 
 export const EMPTY_FILTERS: TTAFilters = {
   dateFrom: '', dateTo: '', transporters: [], destinations: [],
-  vehicleCategories: [], ownMarket: [], consignors: [], tripScopes: [],
+  vehicleCategories: [], ownMarket: [], consignors: [],
 };
 
 /** Multi-values travel as ||-separated strings (names may contain commas). */
@@ -28,7 +27,6 @@ export function filtersToParams(f: TTAFilters): Record<string, string> {
   if (f.vehicleCategories.length) p.vehicle_categories = f.vehicleCategories.join('||');
   if (f.ownMarket.length) p.own_market = f.ownMarket.join('||');
   if (f.consignors.length) p.consignors = f.consignors.join('||');
-  if (f.tripScopes.length) p.trip_scopes = f.tripScopes.join('||');
   return p;
 }
 
@@ -45,13 +43,15 @@ export interface DashboardMeta {
 }
 
 export interface KPIBlock {
-  trips?: number; transporters?: number; vehicles?: number; destinations?: number;
+  // trips = distinct trip numbers; deliveries = eTrans records (one per drop)
+  trips?: number; deliveries?: number; transporters?: number; vehicles?: number; destinations?: number;
   total_km?: number; avg_km_per_trip?: number; otd_pct?: number;
   avg_transit_hours?: number; median_transit_hours?: number;
   avg_delay_when_late_hours?: number; avg_detention_hours?: number;
   avg_plant_vivo_hours?: number; avg_dispatch_lead_hours?: number;
-  speed_violations?: number; avg_violations_per_trip?: number;
+  speed_violations?: number | null; avg_violations_per_trip?: number;
   avg_gps_uptime?: number; avg_speed_kmph?: number; market_share_pct?: number;
+  gps_compliance_pct?: number | null; gps_trips_measured?: number; gps_target_pct?: number;
 }
 
 export interface GroupRow {
@@ -59,7 +59,7 @@ export interface GroupRow {
   avg_transit_hours: number | null; median_transit_hours: number | null;
   avg_planned_transit_hours: number | null; avg_detention_hours: number | null;
   avg_distance_km: number | null; total_km: number | null;
-  avg_speed_kmph: number | null; speed_violations: number;
+  avg_speed_kmph: number | null; speed_violations: number | null;
   avg_gps_uptime: number | null; vehicles: number; destinations: number;
   violations_per_trip: number | null; share_pct: number | null;
   schedule_variance_hours: number | null;

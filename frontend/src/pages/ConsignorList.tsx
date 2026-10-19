@@ -13,7 +13,7 @@ const otdClass = (v: number | null) =>
 
 export default function ConsignorList() {
   // these stats come from `trips`, which is ZONAL-only — drill the same set
-  const drill = useKpiDrill({ trip_scopes: 'ZONAL' });
+  const drill = useKpiDrill({});
   const navigate = useNavigate();
   const [sortBy, setSortBy] = useState('trips');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');

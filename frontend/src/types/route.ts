@@ -99,6 +99,9 @@ export interface LaneStats {
   unusual_hours_per_trip: number | null;
   avg_km: number | null;
   gps_uptime: number | null;
+  gps_compliance_pct: number | null;
+  gps_trips_measured: number;
+  gps_target_pct?: number;  // overview only: the compliance target used
 }
 
 export interface LaneTransporter extends LaneStats {
@@ -170,6 +173,15 @@ export interface LaneRoutes {
            weights: { speed: number; km: number; reliability: number } };
 }
 
+export interface GpsDarkEvent {
+  trip_id: number; vehicle: string | null; transporter: string | null; device: string | null;
+  kind: 'moving_blackout' | 'parked_outage' | string;
+  from: string; to: string; minutes: number; jump_km: number; implied_kmph: number | null;
+  lat: number; lng: number; lat_to: number; lng_to: number;
+  moving_before: boolean; device_interval_min: number | null;
+  where: string; end_km: number | null; counted: boolean;
+}
+
 export interface SuspiciousStop {
   trip_id: number;
   vehicle: string | null;
@@ -186,7 +198,14 @@ export interface SuspiciousStop {
   nearest_utility_kind: string | null;
   nearest_utility_km: number | null;
   gps_dark_nearby: boolean;
-  met_vehicles: { vehicle: string; transporter: string | null; together: number; convoy: boolean }[];
+  end: string | null;
+  gps_points: number | null;
+  spread_m: number | null;
+  longest_silence_min: number | null;
+  feed_place: string | null;
+  feed_place_m: number | null;
+  met_vehicles: { vehicle: string; transporter: string | null; together: number; convoy: boolean;
+                  trip_id: number; start: string; end: string; lat: number; lng: number }[];
   met_once: boolean;
   convoy: boolean;
   priority: 'high' | 'review';
@@ -238,6 +257,7 @@ export interface LaneAnalysis {
   lane: { origin: string; destination: string; scopes: Record<string, number>; first_trip: string; last_trip: string };
   window: { date_from: string; date_to: string };
   baselines: Record<string, LaneBaseline>;
+  baseline_days?: number;   // ROUTE_STD_DAYS: days before the window the baseline reads
   overview: LaneStats & { transporters: number };
   halts: LaneHalts;
   routes: LaneRoutes;
@@ -264,17 +284,16 @@ export interface LaneAnalysis {
     rules: { moving_jump_km: number; moving_min_kmph: number; fallback_minutes: number; flag_ratio: number };
     trips: number; dark_trips: number; lane_dark_pct: number | null; no_check_in_devices: number;
     by_carrier: { name: string; trips: number; dark_trips: number; dark_pct: number | null;
-                  moving_blackouts: number; parked_outages: number; flag: boolean }[];
+                  moving_blackouts: number; parked_outages: number; parked_at_ends: number; flag: boolean }[];
     by_vehicle: { s_asset_id: string; transporter: string; dark_trips: number }[];
-    events: { trip_id: number; vehicle: string | null; transporter: string | null; kind: string; from: string;
-              minutes: number; jump_km: number; lat: number; lng: number }[];
+    events: GpsDarkEvent[];
   };
   time_patterns: { day_of_week: number; hour_of_day: number; trip_count: number; median_transit_hours: number | null }[];
   top_drivers: { driver_name: string; trips: number; transporter: string | null;
                  median_transit_hours: number | null; on_time_pct: number | null }[];
   recent_trips: { trip_id: number; dept: string | null; transporter: string | null; vehicle: string | null;
                   driver: string | null; scope: string; status: string | null; transit_hours: number | null;
-                  on_time: boolean | null; dest_detention_hours: number | null }[];
+                  on_time: boolean | null; dest_detention_hours: number | null; arrived?: boolean }[];
   transporters: LaneTransporter[];
   best: string | null;
   worst: string | null;

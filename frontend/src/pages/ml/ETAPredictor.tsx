@@ -79,6 +79,10 @@ export default function ETAPredictor() {
   };
 
   const predicted = result?.predicted_duration_minutes;
+  // osrm_fallback: no model output, value is OSRM road distance ÷ 35 km/h (model_server._osrm_estimate).
+  // osrm_estimate: model ran, but this lane has no trip history so its route inputs are that same road estimate.
+  const isRoadEstimate = result?.estimation_source === 'osrm_fallback';
+  const noLaneHistory = result?.estimation_source === 'osrm_estimate' || isRoadEstimate;
   const startDate = tripStart ? new Date(tripStart) : new Date();
   const arrivalDate = predicted ? new Date(startDate.getTime() + predicted * 60 * 1000) : null;
 
@@ -180,7 +184,14 @@ export default function ETAPredictor() {
 
           {/* Result */}
           {result && predicted != null && (
-            <ResultCard title="Prediction Result" gradient="from-blue-900/40 to-indigo-900/40" border="border-blue-700/30">
+            <ResultCard title={isRoadEstimate ? 'Road-Distance Estimate (not a model prediction)' : 'Prediction Result'} gradient="from-blue-900/40 to-indigo-900/40" border="border-blue-700/30">
+              {noLaneHistory && (
+                <div className="mb-4 rounded-lg border border-amber-700/40 bg-amber-900/20 p-3 text-xs text-amber-300">
+                  {isRoadEstimate
+                    ? `No trips on record for this lane and no trained model output. This duration is an estimate: road distance ${result.osrm_distance_km ?? '-'} km (OpenStreetMap routing) ÷ an assumed 35 km/h.`
+                    : `No trips on record for this lane. The model ran on estimated lane inputs: road distance ${result.osrm_distance_km ?? '-'} km (OpenStreetMap routing) ÷ an assumed 35 km/h, and an assumed 70% on-time rate.`}
+                </div>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
                 {/* Arrival */}
                 <div className="bg-gray-900/60 rounded-lg p-4 border border-gray-800">
@@ -213,7 +224,7 @@ export default function ETAPredictor() {
                   <div className="space-y-2">
                     {result.route_avg_duration != null && (
                       <div className="flex items-center justify-between">
-                        <span className="text-sm text-gray-400">Route Average</span>
+                        <span className="text-sm text-gray-400">{noLaneHistory ? 'Road estimate (no lane history)' : 'Route Average'}</span>
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-medium text-gray-300">{fmtDuration(result.route_avg_duration)}</span>
                           {(() => {
@@ -235,7 +246,7 @@ export default function ETAPredictor() {
                       </div>
                     )}
                     <div className="flex items-center justify-between pt-2 border-t border-gray-700/50">
-                      <span className="text-sm font-medium text-blue-400">ML Predicted</span>
+                      <span className="text-sm font-medium text-blue-400">{isRoadEstimate ? 'Estimate (not ML)' : 'ML Predicted'}</span>
                       <span className="text-sm font-bold text-blue-400">{fmtDuration(predicted)}</span>
                     </div>
                   </div>

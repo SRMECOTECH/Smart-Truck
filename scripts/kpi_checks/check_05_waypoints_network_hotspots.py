@@ -1,6 +1,10 @@
 """KPI proof 05: Waypoint Analysis, GPS Network, Pilferage Hotspots, Geofence KPIs.
 
-None of these pages takes a date filter, so every KPI is all-time.
+Waypoint Analysis and GPS Network have no date/scope filter (the endpoints
+ignore date_from/date_to/trip_scope; proved below), so they are all-time.
+Pilferage Hotspots (/hotspots list) and Geofence KPIs take date_from/date_to
+(trip departure, end day inclusive) and trip_scope = ZONAL (default) | LOCAL,
+one feed at a time; W1 = Aug and W2 = Sep at ZONAL plus W2 LOCAL are proved.
 The gps_* rollups, tta_waypoint_stats and gps_stop_clusters were built 30-31 Jul
 2026 from pings that retention has since purged (oldest raw ping 2026-08-01), so
 they cannot be recomputed from raw. What is proved for them: API == stored table,
@@ -10,15 +14,58 @@ recomputed from raw.
 
 KPI_SLOW=1 also runs the per-waypoint report (one full scan of tta_trip_gps,
 ~4 min, because s_wpnt1 has no index).
+KPI_PROOFS_OUT=<file> writes every check (api call, sql, both values) as JSON.
 """
 import os
 import sys
 import json
 import math
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _common import api, sql, one, check, done  # noqa: E402
+import _common  # noqa: E402
+
+# Thin recording wrappers: each check carries the last API call and the SQL run
+# since the previous check (params inlined), so the proofs can be exported.
+_rec, _last, _fresh = [], {"api": None, "sql": []}, [True]
+
+
+def api(path, **params):
+    q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
+    _last["api"] = path + (f"?{q}" if q else "")
+    return _common.api(path, **params)
+
+
+def sql(query, args=()):
+    rows = _common.sql(query, args)
+    if _fresh[0]:
+        _last["sql"], _fresh[0] = [], False
+    with _common._conn.cursor() as cur:
+        _last["sql"].append(" ".join(cur.mogrify(query, args or None).split()))
+    return rows
+
+
+def one(query, args=()):
+    rows = sql(query, args)
+    return next(iter(rows[0].values())) if rows else None
+
+
+def check(name, api_value, sql_value, tol=0.0, api_call=None, sql_text=None):
+    ok = _common.check(name, api_value, sql_value, tol)
+    _rec.append({"name": name, "api_call": api_call or _last["api"], "api_value": str(api_value),
+                 "sql": sql_text or " ; ".join(_last["sql"]), "sql_value": str(sql_value),
+                 "status": "MATCH" if ok else "MISMATCH"})
+    _fresh[0] = True
+    return ok
+
+
+def done():
+    if os.getenv("KPI_PROOFS_OUT"):
+        with open(os.environ["KPI_PROOFS_OUT"], "w", encoding="utf-8") as f:
+            json.dump(_rec, f, indent=1, default=str)
+    _common.done()
+
 
 N = lambda v: None if v is None else float(v)  # noqa: E731
 
@@ -61,10 +108,17 @@ r = sql("""SELECT COUNT(*) n,
                       OR ABS(a.stopped_hours - ROUND(s.stopped_min / 60, 1)) > 0.1) bad
            FROM gps_waypoint_agg a JOIN tta_waypoints w ON w.s_wpnt = a.waypoint
            JOIN tta_waypoint_stats s ON s.waypoint_id = w.id WHERE a.cnr_id = 0""")[0]
-check("WP registry rows disagreeing with gps_waypoint_agg (expect 0; RAMGARH stale)", int(r["bad"]), 0)
+check("WP registry rows disagreeing with gps_waypoint_agg (expect 0; RAMGARH stale)", int(r["bad"]), 0, api_call="n/a (stored tables only)")
 check("WP registry SUM(pings) vs network pings card",
       one("SELECT SUM(total_pings) FROM tta_waypoint_stats"),
-      one("SELECT pings FROM gps_network_kpi WHERE cnr_id=0"))
+      one("SELECT pings FROM gps_network_kpi WHERE cnr_id=0"), api_call="n/a (stored tables only)")
+# Two stop measures on one table: events x avg stop (uncapped first-to-last
+# blocks) vs standstill (15-min gap cap). They should agree; they do not (F-10).
+r = sql("""SELECT ROUND(SUM(avg_stop_min * stop_events), 1) ev_min, ROUND(SUM(stopped_min), 1) st_min,
+                  SUM(avg_stop_min * stop_events > stopped_min + 0.5) over_n FROM tta_waypoint_stats""")[0]
+check("WP events x avg stop vs Standstill (expect equal; F-10)", r["ev_min"], r["st_min"], 0.1,
+      api_call="n/a (stored tables only)")
+print("   waypoints where event-minutes exceed standstill:", r["over_n"])
 sc = api("/tta/waypoints", consignor_id=540)
 check("WP scoped (540) -> scoped_unavailable", (sc.get("scoped_unavailable"), sc["total"]), (True, 0))
 
@@ -145,38 +199,70 @@ nws = api("/tta/analytics/waypoints", consignor_id=540)
 check("NET scoped 540 pings card", nws["kpis"]["pings"], one("SELECT pings FROM gps_network_kpi WHERE cnr_id=540"))
 
 # ========================================================== Pilferage Hotspots
+# Since 2026-10-13 the list is one feed at a time (ZONAL default), so even the
+# undated call re-scores every 30 Jul place from its member stops on ZONAL trips
+# (tta_hotspot_clusters.py _filtered_clusters). Re-derived here independently:
+# own member SQL + the published scoring rules (_score, DEFAULT_WEIGHTS; no
+# app_settings override exists).
+W = {"carriers": 0.30, "vehicles": 0.20, "isolation": 0.20, "dwell": 0.15, "night": 0.15}
+sq = lambda v, ref: 0.0 if v <= 0 else min(1.0, math.log1p(v) / math.log1p(ref))  # noqa: E731
+umed = lambda xs: sorted(xs)[len(xs) // 2] if xs else None  # noqa: E731  (service uses the upper median)
+
+
+def rescore(scope="ZONAL", a=None, b=None):
+    cond = "t.s_trip_scope = %s" + (" AND t.dt_trip_start >= %s AND t.dt_trip_start < DATE_ADD(%s, INTERVAL 1 DAY)" if a else "")
+    args = (scope,) + ((a, b) if a else ())
+    mem = sql(f"""SELECT m.cluster_id, e.i_trip_no, e.s_asset_id, e.s_trans_name, e.d_duration_min, e.i_hour,
+                         c.i_nearest_node_m, c.s_amenity_hint
+                  FROM gps_stop_cluster_members m JOIN gps_stop_clusters c ON c.id = m.cluster_id
+                  JOIN gps_stop_events e ON e.id = m.stop_event_id JOIN tta_trips t ON t.i_trip_no = e.i_trip_no
+                  WHERE c.cnr_id = 0 AND {cond}""", args)
+    base = float(one(f"""SELECT AVG(e.i_hour < 5 OR e.i_hour >= 22) FROM gps_stop_events e
+                         JOIN tta_trips t ON t.i_trip_no = e.i_trip_no
+                         WHERE e.s_place_class = 'unclassified' AND {cond}""", args) or 0)
+    by = {}
+    for m in mem:
+        by.setdefault(m["cluster_id"], []).append(m)
+    out = {}
+    for cid, ms in by.items():
+        n = len(ms)
+        veh = len({m["s_asset_id"] for m in ms if m["s_asset_id"]})
+        car = len({m["s_trans_name"].strip().casefold() for m in ms if m["s_trans_name"]})
+        night = sum(1 for m in ms if m["i_hour"] < 5 or m["i_hour"] >= 22) / n
+        adj = (5 * base + n * night) / (5 + n)
+        dwell = float(umed([float(m["d_duration_min"]) for m in ms if m["d_duration_min"] is not None]) or 0)
+        terms = {"carriers": sq(car, 10), "vehicles": sq(veh, 25),
+                 "isolation": min(1.0, (ms[0]["i_nearest_node_m"] or 0) / 10000),
+                 "dwell": math.exp(-(((dwell - 45) / 30) ** 2) / 2),
+                 "night": min(1.0, adj / max(2 * base, 1e-6))}
+        out[cid] = {"stops": n, "vehicles": veh, "carriers": car, "score": round(100 * sum(W[k] * terms[k] for k in W), 2),
+                    "low": int(n < 4 or veh < 3 or car < 2), "amenity": ms[0]["s_amenity_hint"]}
+    return out
+
+
 hl = api("/hotspots", limit=500)
 hk = hl["kpis"]
-c = sql("""SELECT COUNT(*) n, SUM(b_low_support) ls, SUM(s_amenity_hint IS NOT NULL) am,
-                  SUM(i_stops) st, MAX(d_score) top,
-                  SUM(b_low_support=0 AND s_amenity_hint IS NULL) q
-           FROM gps_stop_clusters WHERE cnr_id=0""")[0]
-check("HOT Hotspots found (all clusters)", hk["clusters"], c["n"])
-check("HOT low-support toggle count", hk["low_support"], c["ls"])
-check("HOT amenity toggle count", hk["amenity_adjacent"], c["am"])
-check("HOT Stops clustered", hk["stops"], c["st"])
-check("HOT Stops clustered = member rows", hk["stops"],
-      one("SELECT COUNT(*) FROM gps_stop_cluster_members m JOIN gps_stop_clusters c ON c.id=m.cluster_id WHERE c.cnr_id=0"))
-check("HOT Top score", hk["top_score"], c["top"], 0.01)
-check("HOT queue rows (default filters)", len(hl["items"]), c["q"])
+rz = rescore("ZONAL")
+check("HOT Hotspots found (places with ZONAL member stops)", hk["clusters"], len(rz))
+check("HOT Hotspots found = all stored places", hk["clusters"], one("SELECT COUNT(*) FROM gps_stop_clusters WHERE cnr_id=0"))
+check("HOT low-support toggle count", hk["low_support"], sum(x["low"] for x in rz.values()))
+check("HOT amenity toggle count", hk["amenity_adjacent"], sum(x["amenity"] is not None for x in rz.values()))
+check("HOT Stops clustered", hk["stops"], sum(x["stops"] for x in rz.values()))
+check("HOT Top score (re-scored on ZONAL stops)", hk["top_score"], max(x["score"] for x in rz.values()), 0.01)
+check("HOT queue rows (default filters)", len(hl["items"]), sum(1 for x in rz.values() if not x["low"] and x["amenity"] is None))
+api_rows = {x["id"]: x for x in hl["items"]}
+check("HOT queue rows whose score/stops/vehicles/carriers = re-derivation",
+      sum(1 for cid, x in api_rows.items()
+          if (abs(float(x["d_score"]) - rz[cid]["score"]) <= 0.01, x["i_stops"], x["i_vehicles"], x["i_carriers"])
+          == (True, rz[cid]["stops"], rz[cid]["vehicles"], rz[cid]["carriers"])), len(api_rows))
 it = hl["items"][0]
 comp = it["s_components"]
 check("HOT top row components sum = score", round(sum(comp[x] for x in ("carriers", "vehicles", "isolation", "dwell", "night")), 2),
-      float(it["d_score"]), 0.02)
-# re-derive the top score from the stored inputs (weights/refs from tta_hotspot_clusters.py)
-sq = lambda v, ref: 0.0 if v <= 0 else min(1.0, math.log1p(v) / math.log1p(ref))  # noqa: E731
-score = 100 * (0.30 * sq(it["i_carriers"], 10) + 0.20 * sq(it["i_vehicles"], 25)
-               + 0.20 * min(1.0, (it["i_nearest_node_m"] or 0) / 10000)
-               + 0.15 * math.exp(-((float(it["d_median_dwell_min"]) - 45) / 30) ** 2 / 2)) + comp["night"]
-check("HOT top score re-derived (4 terms + stored night term)", round(score, 2), float(it["d_score"]), 0.05)
-cm = sql("""SELECT c.id, c.i_stops, c.i_vehicles, c.i_carriers, c.i_trips,
-                   COUNT(*) k, COUNT(DISTINCT e.s_asset_id) v, COUNT(DISTINCT e.s_trans_name) cr,
-                   COUNT(DISTINCT e.i_trip_no) t
+      float(it["d_score"]), 0.02, sql_text="n/a (API components vs API score)")
+cm = sql("""SELECT c.id, c.i_carriers, COUNT(DISTINCT LOWER(TRIM(e.s_trans_name))) cr
             FROM gps_stop_clusters c JOIN gps_stop_cluster_members m ON m.cluster_id=c.id
             JOIN gps_stop_events e ON e.id=m.stop_event_id WHERE c.cnr_id=0 GROUP BY c.id""")
-check("HOT clusters whose stops/vehicles/trips = members", sum(1 for x in cm if (x["i_stops"], x["i_vehicles"], x["i_trips"]) == (x["k"], x["v"], x["t"])), len(cm))
-check("HOT clusters whose carriers = distinct carriers of members (expect all; 10 count case variants twice)",
-      sum(1 for x in cm if x["i_carriers"] == x["cr"]), len(cm))
+print("   stored (not served) i_carriers still one too high in", sum(1 for x in cm if x["i_carriers"] != x["cr"]), "of", len(cm), "places (F-05)")
 hd = api(f"/hotspots/{it['id']}")
 check("HOT evidence: members = Stops tile", len(hd["members"]), hd["cluster"]["i_stops"])
 check("HOT evidence: hour strip sum = Stops", sum(hd["hour_profile"]), hd["cluster"]["i_stops"])
@@ -202,7 +288,7 @@ print("   of those, trips with pings still held:", one(
        WHERE t.i_gps_ping_count > 0 AND (l.i_trip_no IS NULL OR t.i_gps_ping_count > l.i_ping_count)
          AND EXISTS (SELECT 1 FROM tta_trip_gps g WHERE g.i_trip_no=t.i_trip_no)"""))
 check("HOT scoped 540 clusters", api("/hotspots", consignor_id=540)["kpis"]["clusters"],
-      one("SELECT COUNT(*) FROM gps_stop_clusters WHERE cnr_id=540"))
+      one("SELECT COUNT(DISTINCT c.id) FROM gps_stop_clusters c JOIN gps_stop_cluster_members m ON m.cluster_id=c.id JOIN gps_stop_events e ON e.id=m.stop_event_id JOIN tta_trips t ON t.i_trip_no=e.i_trip_no WHERE c.cnr_id=540 AND t.s_trip_scope='ZONAL'"))
 
 # ============================================== Plant delay (trip 30009783)
 pd = api("/tta/trips/30009783/plant-delay", insights="false")
@@ -223,6 +309,16 @@ check("PD Non-driving = window - moving", pk["idle_min"], pk["origin_window_min"
 check("PD vs benchmark", pk["excess_over_benchmark_min"], pk["idle_min"] - 240)
 check("PD declared plant vivo", pd["declared"]["plant_vivo_min"],
       one("SELECT i_plant_vivo_min FROM tta_trip_metrics WHERE i_trip_no=30009783"))
+dr_ = pd["delay_reason"]
+check("PD primary delay reason share = top station dwell / idle", dr_["share_of_idle_pct"],
+      round(100 * pd["stations"][0]["dwell_min"] / pk["idle_min"]), 0.5,
+      api_call="/tta/trips/30009783/plant-delay?insights=false", sql_text="n/a (API internal)")
+check("PD leaderboard = named runs with dwell >= 3 min", len(pd["stations"]),
+      sum(1 for x in pd["all_stations"] if x["waypoint"] != "—" and x["dwell_min"] >= 3),
+      api_call="/tta/trips/30009783/plant-delay?insights=false", sql_text="n/a (API internal)")
+check("PD leaderboard rows = drill trip.plant_stations rows", len(pd["stations"]),
+      api("/drilldown/trip.plant_stations", subject_type="trip", subject_id=30009783, limit=200)["total"],
+      sql_text="n/a (tile vs drill)")
 inside = api("/drilldown/trip.plant_inside", subject_type="trip", subject_id=30009783, limit=200)
 outside = api("/drilldown/trip.plant_outside", subject_type="trip", subject_id=30009783, limit=200)
 di = sum(float(x["dwell_min"]) for x in inside["rows"])
@@ -230,13 +326,14 @@ do = sum(float(x["dwell_min"]) for x in outside["rows"])
 # Tile now splits by category like the drill (FIXED); the stale cache kept the
 # distance split until the cache signature was versioned (FIXED, restart needed).
 # Residual: tile sums all 80 station runs, drill lists the 17 significant ones.
-check("PD Inside plant tile vs category drill (FIXED; stale cache until restart)", pk["in_plant_dwell_min"], di, 10)
-check("PD At yards tile vs category drill (FIXED; stale cache until restart; residual = sub-3-min runs)", pk["yard_dwell_min"], do, 30)
+check("PD Inside plant tile vs category drill (FIXED; stale cache until restart)", pk["in_plant_dwell_min"], di, 10, api_call="/tta/trips/30009783/plant-delay?insights=false vs /drilldown/trip.plant_inside?subject_type=trip&subject_id=30009783&limit=200", sql_text="n/a (tile vs drill rows summed)")
+check("PD At yards tile vs category drill (FIXED; stale cache until restart; residual = sub-3-min runs)", pk["yard_dwell_min"], do, 30, api_call="/tta/trips/30009783/plant-delay?insights=false vs /drilldown/trip.plant_outside?subject_type=trip&subject_id=30009783&limit=200", sql_text="n/a (tile vs drill rows summed)")
 
 # ================================================ Geofence KPIs (API only)
 for cnr in (None, 540):
     gk = api("/geofences/kpis", consignor_id=cnr)
-    wc = "AND t.i_cnr_id=%s" % cnr if cnr else ""
+    # default is ZONAL only since 2026-10-13 (core/sql.py resolve_trip_scope)
+    wc = "AND t.s_trip_scope='ZONAL'" + (" AND t.i_cnr_id=%s" % cnr if cnr else "")
     q = sql(f"""SELECT COUNT(*) m, COUNT(fm.i_origin_detention_min) ok_o,
                       ROUND(AVG(fm.i_origin_detention_min),1) od, SUM(fm.i_origin_detention_min>240) o240,
                       SUM(fm.i_origin_reentries>0) re, COUNT(fm.i_dest_arrival_lag_min) dl_n,
@@ -246,7 +343,7 @@ for cnr in (None, 540):
                FROM tta_trip_fence_metrics fm JOIN tta_trips t ON t.i_trip_no=fm.i_trip_no
                WHERE fm.s_status IN ('ok','partial') {wc}""")[0]
     tot = one(f"SELECT COUNT(*) FROM tta_trips t WHERE 1=1 {wc}")
-    tag = f"GEO[{cnr or 'all'}]"
+    tag = f"GEO[{cnr or 'all'}]"  # all-time, ZONAL
     check(f"{tag} trips_total", gk["trips_total"], tot)
     check(f"{tag} trips_measured", gk["trips_measured"], q["m"])
     check(f"{tag} coverage_pct", gk["coverage_pct"], round(100 * q["m"] / tot, 2), 0.01)
@@ -261,5 +358,109 @@ for cnr in (None, 540):
     check(f"{tag} start_drift_avg_min", gk["start_drift_avg_min"], q["sd"], 0.1)
     check(f"{tag} denominators", gk["denominators"],
           {"origin_detention": q["ok_o"], "dest_arrival_lag": q["dl_n"], "line_haul": q["lh_n"]})
+
+
+# ============================================ date windows and trip scope
+WINS = {"W1": ("2026-08-01", "2026-08-31"), "W2": ("2026-09-01", "2026-09-30")}
+WIN_SQL = "t.dt_trip_start >= %s AND t.dt_trip_start < DATE_ADD(%s, INTERVAL 1 DAY)"
+
+# --- Waypoint Analysis / GPS Network: no date dimension. The rollups carry only
+# their build stamp, and the endpoints silently ignore the filter params.
+check("ROLLUP date columns other than build stamps", 0,
+      one("""SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()
+             AND table_name IN ('gps_network_kpi','gps_waypoint_agg','gps_state_agg','gps_grid_agg',
+                                'gps_waypoint_hour_agg','tta_waypoint_stats')
+             AND data_type IN ('date','datetime','timestamp')
+             AND column_name NOT IN ('dt_refreshed','last_refreshed')"""),
+      api_call="n/a (schema)")
+for path, kw, key in (("/tta/analytics/waypoints", {"limit": 25}, "kpis"),
+                      ("/tta/analytics/states", {}, "states"),
+                      ("/tta/waypoints", {"page_size": 25}, "kpis")):
+    base = api(path, **kw)[key]
+    flt = api(path, **kw, date_from="2026-08-01", date_to="2026-08-31", trip_scope="LOCAL")[key]
+    check(f"FILTER ignored: {path} with W1 + LOCAL returns the all-time body", flt == base, True,
+          sql_text="n/a (same endpoint with and without date_from/date_to/trip_scope)")
+
+# --- Pilferage Hotspots: places are the 30 Jul clusters; their member stops all
+# sit on trips that departed 13-29 Jul (ZONAL), so Aug/Sep and LOCAL have none.
+mm = sql("""SELECT MIN(t.dt_trip_start) a, MAX(t.dt_trip_start) b, SUM(t.s_trip_scope = 'LOCAL') loc
+            FROM gps_stop_cluster_members m JOIN gps_stop_clusters c ON c.id = m.cluster_id
+            JOIN gps_stop_events e ON e.id = m.stop_event_id JOIN tta_trips t ON t.i_trip_no = e.i_trip_no
+            WHERE c.cnr_id = 0""")[0]
+print("   member stops' trips departed", mm["a"], "..", mm["b"], "| LOCAL member stops:", mm["loc"])
+
+
+for w, (a, b), sc in [("W1", WINS["W1"], "ZONAL"), ("W2", WINS["W2"], "ZONAL"), ("W2 LOCAL", WINS["W2"], "LOCAL"),
+                      ("JUL control", ("2026-07-01", "2026-07-31"), "ZONAL")]:
+    h = api("/hotspots", limit=500, date_from=a, date_to=b, trip_scope=None if sc == "ZONAL" else sc)
+    r = rescore(sc, a, b)
+    check(f"HOT[{w}] places (clusters)", h["kpis"]["clusters"], len(r))
+    check(f"HOT[{w}] stops clustered", h["kpis"]["stops"], sum(x["stops"] for x in r.values()))
+    check(f"HOT[{w}] low-support places", h["kpis"]["low_support"], sum(x["low"] for x in r.values()))
+    check(f"HOT[{w}] queue rows / top score", (len(h["items"]), h["kpis"]["top_score"]),
+          (sum(1 for x in r.values() if not x["low"] and x["amenity"] is None),
+           max((x["score"] for x in r.values()), default=None)))
+    if not r:
+        print("   raw stops on those trips, none in a 30 Jul place:", one(
+            "SELECT COUNT(*) FROM gps_stop_events e JOIN tta_trips t ON t.i_trip_no = e.i_trip_no WHERE "
+            + WIN_SQL + " AND t.s_trip_scope = %s", (a, b, sc)))
+
+# --- Geofence KPIs: default = ZONAL; LOCAL variant.
+
+
+def geo_sql(a, b, sc):
+    cond = WIN_SQL + " AND t.s_trip_scope = %s"
+    args = (a, b, sc)
+    q = sql(f"""SELECT COUNT(*) m, COUNT(fm.i_origin_detention_min) ok_o,
+                       ROUND(AVG(fm.i_origin_detention_min),1) od, SUM(fm.i_origin_detention_min>240) o240,
+                       SUM(fm.i_origin_reentries>0) re, COUNT(fm.i_dest_arrival_lag_min) dl_n,
+                       ROUND(AVG(fm.i_dest_arrival_lag_min),1) dl, ROUND(AVG(fm.i_dest_dwell_min),1) dd,
+                       ROUND(AVG(fm.i_line_haul_min),1) lh, COUNT(fm.i_line_haul_min) lh_n,
+                       ROUND(AVG(fm.i_start_drift_min),1) sd
+                FROM tta_trip_fence_metrics fm JOIN tta_trips t ON t.i_trip_no = fm.i_trip_no
+                WHERE fm.s_status IN ('ok','partial') AND {cond}""", args)[0]
+    q["tot"] = one(f"SELECT COUNT(*) FROM tta_trips t WHERE {cond}", args)
+    return q
+
+
+pct = lambda n, d: round(100 * float(n) / d, 2) if d else None  # noqa: E731
+for w, (a, b), sc in [("W1", WINS["W1"], "ZONAL"), ("W2", WINS["W2"], "ZONAL"), ("W2 LOCAL", WINS["W2"], "LOCAL")]:
+    gk = api("/geofences/kpis", date_from=a, date_to=b, trip_scope=None if sc == "ZONAL" else sc)
+    q = geo_sql(a, b, sc)
+    tag = f"GEO[{w}]"
+    check(f"{tag} trips_total", gk["trips_total"], q["tot"])
+    check(f"{tag} trips_measured", gk["trips_measured"], q["m"])
+    check(f"{tag} coverage_pct", gk["coverage_pct"], pct(q["m"], q["tot"]), 0.01)
+    check(f"{tag} origin_detention_avg_min", gk["origin_detention_avg_min"], q["od"], 0.1)
+    check(f"{tag} origin_detention_rate_pct", gk["origin_detention_rate_pct"], pct(q["o240"] or 0, q["ok_o"]), 0.01)
+    check(f"{tag} origin_reentry_rate_pct", gk["origin_reentry_rate_pct"], pct(q["re"] or 0, q["m"]), 0.01)
+    check(f"{tag} dest_arrival_lag_avg_min", gk["dest_arrival_lag_avg_min"], q["dl"], 0.1)
+    check(f"{tag} dest_dwell_avg_min", gk["dest_dwell_avg_min"], q["dd"], 0.1)
+    check(f"{tag} line_haul_avg_min", gk["line_haul_avg_min"], q["lh"], 0.1)
+    check(f"{tag} start_drift_avg_min", gk["start_drift_avg_min"], q["sd"], 0.1)
+    check(f"{tag} denominators", gk["denominators"],
+          {"origin_detention": q["ok_o"], "dest_arrival_lag": q["dl_n"], "line_haul": q["lh_n"]})
+
+# --- tta_trip_fence_metrics is derived at sync from raw pings: re-derive a
+# sample per window from tta_trip_gps with the service's own functions, nothing
+# persisted (_persist stubbed out), and compare with the stored row.
+from config.database import get_connection  # noqa: E402
+import backend.app.services.geofence as _geo  # noqa: E402
+_geo._persist = lambda *a, **k: None
+FIELDS = ("s_status", "i_origin_detention_min", "i_origin_reentries", "i_start_drift_min",
+          "i_dest_arrival_lag_min", "i_dest_dwell_min", "i_line_haul_min", "i_pings_used")
+gconn = get_connection()
+try:
+    for w, (a, b), sc in [("W1", WINS["W1"], "ZONAL"), ("W2", WINS["W2"], "ZONAL"), ("W2 LOCAL", WINS["W2"], "LOCAL")]:
+        rows = sql(f"""SELECT fm.* FROM tta_trip_fence_metrics fm JOIN tta_trips t ON t.i_trip_no = fm.i_trip_no
+                       WHERE fm.s_status IN ('ok','partial') AND {WIN_SQL} AND t.s_trip_scope = '{sc}'
+                         AND fm.dt_computed > (SELECT MAX(g.dt_message) FROM tta_trip_gps g WHERE g.i_trip_no = fm.i_trip_no)
+                       ORDER BY CRC32(fm.i_trip_no) LIMIT 15""", (a, b))
+        same = sum(all(_geo.derive_trip(gconn, r["i_trip_no"]).get(f) == r[f] for f in FIELDS) for r in rows)
+        check(f"GEO[{w}] stored fence metrics re-derived from raw pings (sample)", same, len(rows),
+              api_call="n/a (geofence.derive_trip in-process, persist disabled)")
+finally:
+    gconn.rollback()
+    gconn.close()
 
 done()

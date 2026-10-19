@@ -32,6 +32,7 @@ class TripOut(BaseModel):
 
 class TripStatsOut(BaseModel):
     total_trips: int
+    total_deliveries: Optional[int] = None  # eTrans records (one per drop); total_trips = distinct trips
     completed_trips: int
     active_trips: int
     avg_duration_minutes: Optional[float] = None

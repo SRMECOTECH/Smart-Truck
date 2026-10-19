@@ -5,9 +5,10 @@ export function formatNumber(n: number | null | undefined): string {
 
 export function formatDuration(minutes: number | null | undefined): string {
   if (minutes == null) return '-';
-  if (minutes < 60) return `${Math.round(minutes)}m`;
-  const h = Math.floor(minutes / 60);
-  const m = Math.round(minutes % 60);
+  const total = Math.round(minutes);  // round once, so 119.6 min is 2h, never "1h 60m"
+  if (total < 60) return `${total}m`;
+  const h = Math.floor(total / 60);
+  const m = total % 60;
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 

@@ -70,7 +70,7 @@ def fetch_sequential_data(conn) -> pd.DataFrame:
                 t.trip_start,
                 lo.name AS origin_name,
                 ld.name AS destination_name
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             WHERE t.trip_duration_minutes IS NOT NULL

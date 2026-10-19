@@ -9,6 +9,11 @@ import FeaturePills from '../../components/ml/FeaturePills';
 import ResultCard from '../../components/ml/ResultCard';
 import { predictSla } from '../../services/ml';
 
+// On-time probability bands from ml_service/app/models/sla_predictor.py predict_sla.
+const RISK_BANDS: Record<string, string> = {
+  low: '85% or more', medium: '65-85%', high: '45-65%', critical: 'under 45%',
+};
+
 const RISK_STYLES: Record<string, { bg: string; text: string; border: string; label: string }> = {
   low:      { bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/30', label: 'Low Risk' },
   medium:   { bg: 'bg-amber-500/20', text: 'text-amber-400', border: 'border-amber-500/30', label: 'Medium Risk' },
@@ -133,19 +138,20 @@ export default function SLAPredictor() {
                 {/* Probability Gauge */}
                 <div className="md:col-span-2 bg-gray-900/60 rounded-lg p-5 border border-gray-800 text-center">
                   <p className="text-xs text-gray-500 uppercase tracking-wider mb-2">On-Time Probability</p>
-                  <p className={`text-5xl font-bold animate-count-up ${prob >= 0.7 ? 'text-emerald-400' : prob >= 0.4 ? 'text-amber-400' : 'text-red-400'}`}>
+                  <p className={`text-5xl font-bold animate-count-up ${risk.text}`}>
                     {prob != null ? `${(prob * 100).toFixed(1)}%` : '-'}
                   </p>
                   <div className="w-full bg-gray-800 rounded-full h-3 mt-3 overflow-hidden">
-                    <div className={`h-full rounded-full animate-progress-fill transition-all ${prob >= 0.7 ? 'bg-emerald-500' : prob >= 0.4 ? 'bg-amber-500' : 'bg-red-500'}`}
+                    <div className={`h-full rounded-full animate-progress-fill transition-all ${risk.text.replace('text-', 'bg-')}`}
                       style={{ width: `${(prob || 0) * 100}%` }} />
                   </div>
                 </div>
                 {/* Risk Level */}
                 <div className={`${risk.bg} rounded-lg p-5 border ${risk.border} flex flex-col items-center justify-center`}>
-                  {result.prediction === 'on_time' ? <CheckCircle2 className={`w-10 h-10 ${risk.text} mb-2`} /> : <XCircle className={`w-10 h-10 ${risk.text} mb-2`} />}
+                  {/* Icon and verdict follow risk_level (same probability bands), not the 0.5 class cut-off. */}
+                  {result.risk_level === 'low' || result.risk_level === 'medium' ? <CheckCircle2 className={`w-10 h-10 ${risk.text} mb-2`} /> : <XCircle className={`w-10 h-10 ${risk.text} mb-2`} />}
                   <p className={`text-lg font-bold ${risk.text}`}>{risk.label}</p>
-                  <p className="text-xs text-gray-500 mt-1">{result.prediction === 'on_time' ? 'Likely on time' : 'May be delayed'}</p>
+                  <p className="text-xs text-gray-500 mt-1 text-center">{result.risk_message}</p>
                 </div>
               </div>
               {/* Contributing Factors */}
@@ -186,6 +192,7 @@ export default function SLAPredictor() {
                 <div key={k} className={`flex items-center gap-2 px-2 py-1.5 rounded-lg ${v.bg} border ${v.border}`}>
                   <span className={`w-2 h-2 rounded-full ${v.text.replace('text-', 'bg-')}`} />
                   <span className={v.text}>{v.label}</span>
+                  <span className="ml-auto text-gray-500">{RISK_BANDS[k]}</span>
                 </div>
               ))}
             </div>

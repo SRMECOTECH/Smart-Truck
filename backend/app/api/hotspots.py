@@ -64,10 +64,15 @@ def list_hotspots_ep(
     limit: int = Query(50, ge=1, le=500),
     include_low_support: bool = False,
     include_amenities: bool = False,
+    date_from: str = "",
+    date_to: str = "",
+    trip_scope: str = "",
     scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
-    """Ranked investigation queue.
+    """Ranked investigation queue. All stops by default; date_from/date_to (trip
+    departure, YYYY-MM-DD) and trip_scope (ZONAL default | LOCAL) re-score each
+    place from only the stops on matching trips.
 
     Low-support clusters (too few stops/vehicles/carriers to mean anything) and
     amenity-adjacent ones (next to a fuel stop, dhaba, toll or parking area)
@@ -75,8 +80,11 @@ def list_hotspots_ep(
     audit what the ranking set aside.
     """
     from backend.app.services.tta_hotspot_clusters import list_hotspots
+    from backend.app.core.sql import resolve_trip_scope
+    one_scope = resolve_trip_scope(trip_scope)   # ZONAL default, one feed only
     res = list_hotspots(conn, limit=limit, include_low_support=include_low_support,
-                        include_amenities=include_amenities, cnr_id=scope.id)
+                        include_amenities=include_amenities, cnr_id=scope.id,
+                        date_from=date_from, date_to=date_to, trip_scope=one_scope)
     res["disclaimer"] = DISCLAIMER
     res["consignor"] = scope.name
     return res

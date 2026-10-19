@@ -10,6 +10,8 @@ from datetime import datetime, date, timedelta
 from fastapi import APIRouter, Depends
 from backend.app.core.database import get_db
 from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
+from backend.app.core.sql import TRIP_SCOPE_NOTE, date_frags, trip_scope_param, trips_from
+from backend.app.services.data_migration import summary_source
 
 logger = logging.getLogger(__name__)
 
@@ -106,26 +108,32 @@ def list_locations(search: str = "", limit: int = 200, conn=Depends(get_db)):
     return {"locations": [{"id": r["id"], "name": r["name"]} for r in rows]}
 
 
-@router.get("/route-stats")
-def route_stats_preview(origin: str, destination: str,
+@router.get("/route-stats", description=(
+    "Quick stats for a route pair, used to preview data before prediction. date_from/date_to "
+    "(YYYY-MM-DD) restrict every figure to trips departing in that window. " + TRIP_SCOPE_NOTE))
+def route_stats_preview(origin: str, destination: str, date_from: str = "", date_to: str = "",
+                        trip_scope: str = Depends(trip_scope_param),
                         scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
-    """Return quick stats for a route pair — used to preview data before prediction."""
     logger.info("Route stats: %s → %s", origin, destination)
     result: dict = {"origin": origin, "destination": destination}
 
     # Consignor filters: route_summary carries a cnr_id dimension (rollup when
     # unscoped); the trips fact table carries cnr_id directly.
     cnr_sum, cnr_sum_p = summary_clause(scope)
-    tclause, tparams = base_clause(scope, "cnr_id", alias="t")
+    frags = [base_clause(scope, "cnr_id", alias="t"), *date_frags("t.trip_start", date_from, date_to)]
+    tclause = " AND ".join(c for c, _ in frags if c)
+    tparams = [x for c, p in frags if c for x in p]
     tfilter = f" AND {tclause}" if tclause else ""
+    trips_src = trips_from(trip_scope)
+    src, src_p = summary_source("route_summary", scope, date_from, date_to, trip_scope)
 
     try:
         with conn.cursor() as cur:
             # Route summary
             cur.execute(
                 f"""SELECT trip_count, avg_duration_min, avg_distance_km, avg_speed_kmph, eta_success_rate
-                   FROM route_summary WHERE origin = %s AND destination = %s AND {cnr_sum}""",
-                [origin, destination] + cnr_sum_p,
+                   FROM {src} WHERE origin = %s AND destination = %s AND {cnr_sum}""",
+                src_p + [origin, destination] + cnr_sum_p,
             )
             rs = cur.fetchone()
             result["route_summary"] = _clean_row(rs) if rs else None
@@ -135,7 +143,7 @@ def route_stats_preview(origin: str, destination: str,
                 f"""SELECT t.id, t.dispatch_entry_no, d.name AS driver_name,
                           t.trip_duration_minutes, t.avg_speed_kmph, t.trip_km, t.eta_met,
                           t.trip_start
-                   FROM trips t
+                   FROM {trips_src} t
                    JOIN drivers d ON d.id = t.driver_id
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
@@ -148,7 +156,7 @@ def route_stats_preview(origin: str, destination: str,
             # Count total completed trips
             cur.execute(
                 f"""SELECT COUNT(*) as total
-                   FROM trips t
+                   FROM {trips_src} t
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
                    WHERE o.name = %s AND dest.name = %s AND t.trip_status IN ('C', 'Close'){tfilter}""",
@@ -161,7 +169,7 @@ def route_stats_preview(origin: str, destination: str,
             cur.execute(
                 f"""SELECT MIN(trip_duration_minutes) as fastest, MAX(trip_duration_minutes) as slowest,
                           STDDEV(trip_duration_minutes) as duration_stddev
-                   FROM trips t
+                   FROM {trips_src} t
                    JOIN locations o ON o.id = t.origin_id
                    JOIN locations dest ON dest.id = t.destination_id
                    WHERE o.name = %s AND dest.name = %s AND t.trip_status IN ('C', 'Close')

@@ -103,7 +103,7 @@ class Settings:
     # (frozen, never the same window — KPI_FEASIBILITY KPI 1 / B3). P85 and the
     # n>=30 / n>=10 low-confidence tiers follow KPI 1's Option B.
     ROUTE_STD_PERCENTILE: float = float(os.getenv("ROUTE_STD_PERCENTILE", "0.85"))
-    ROUTE_STD_DAYS: int = int(os.getenv("ROUTE_STD_DAYS", "90"))
+    ROUTE_STD_DAYS: int = int(os.getenv("ROUTE_STD_DAYS", "30"))   # see .env; was 90 until 2026-10-19
     ROUTE_STD_MIN_TRIPS: int = int(os.getenv("ROUTE_STD_MIN_TRIPS", "30"))
     ROUTE_STD_LOW_CONF_TRIPS: int = int(os.getenv("ROUTE_STD_LOW_CONF_TRIPS", "10"))
     BACKUP_DIR: str = os.getenv("BACKUP_DIR", str(PROJECT_ROOT / "backups"))
@@ -234,6 +234,25 @@ class Settings:
     # skipped: a backlogged feed advances at most this far per run and walks
     # forward until it catches up. 0 disables the cap.
     TMS_SYNC_MAX_WINDOW_HOURS: int = int(os.getenv("TMS_SYNC_MAX_WINDOW_HOURS", "24"))
+    # Late-close recheck. Both eTrans feeds filter on DEPARTURE time and return
+    # only CLOSED trips, so a trip appears in the feed only once it closes —
+    # which is usually after its departure has left the sync window. Measured
+    # 2026-10-18: 81% of zonal records (1,237, 10-14 Oct) close on a later date
+    # than they depart, up to 8 days later; 25 of 475 local trips departing
+    # 17 Oct 13:00 .. 18 Oct 14:00 were missing after the window was synced.
+    # Each run therefore re-asks for departures this far back and ingests only
+    # the (trip_no, trip_seq) not already stored. 0 disables.
+    TMS_SYNC_RECHECK_DAYS: int = int(os.getenv("TMS_SYNC_RECHECK_DAYS", "10"))
+    TMS_LOCAL_RECHECK_HOURS: int = int(os.getenv("TMS_LOCAL_RECHECK_HOURS", "96"))
+    # Which delivery a multi-drop trip's header takes its values from. eTrans
+    # sends one record per delivery and they can differ in booking time, closing
+    # time and close reason. Defaults (agreed 2026-10-18, pending confirmation
+    # against the eTrans screen):
+    #   TRIP_HEADER_BOOKING = earliest | first | last   (first/last = by trip_seq)
+    #   TRIP_HEADER_CLOSE   = latest   | first | last   (close reason follows it)
+    # Change, then run scripts/apply_trip_header_rule.py to re-derive stored trips.
+    TRIP_HEADER_BOOKING: str = os.getenv("TRIP_HEADER_BOOKING", "earliest").strip().lower()
+    TRIP_HEADER_CLOSE: str = os.getenv("TRIP_HEADER_CLOSE", "latest").strip().lower()
 
     @property
     def TMS_SYNC_READY(self) -> bool:

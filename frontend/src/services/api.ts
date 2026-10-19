@@ -1,5 +1,8 @@
 import axios from 'axios';
 import { parseConsignorPath, CONSIGNOR_PARAM } from '../lib/consignor';
+import { withGlobalFilter, type GlobalFilter } from '../lib/globalFilter';
+
+export type { GlobalFilter };
 
 // VITE_API_URL / VITE_ML_URL are injected by vite.config.ts, derived from the
 // root .env ports (API_PORT / ML_SERVICE_PORT). The literals below are only a
@@ -27,6 +30,21 @@ backendApi.interceptors.request.use((config) => {
   if (activeConsignorId) {
     config.params = { ...(config.params ?? {}), [CONSIGNOR_PARAM]: activeConsignorId };
   }
+  return config;
+});
+
+// --------------- App-wide date range + trip scope ---------------
+// The header filter (GlobalFilterContext) is applied to every data read; the
+// rules (page value wins, GET only, admin screens excluded) are in
+// lib/globalFilter.ts.
+let globalFilter: GlobalFilter = { dateFrom: '', dateTo: '', tripScope: 'ZONAL' };
+
+export function setGlobalFilter(f: GlobalFilter) {
+  globalFilter = f;
+}
+
+backendApi.interceptors.request.use((config) => {
+  config.params = withGlobalFilter(config.method, config.url, config.params, globalFilter);
   return config;
 });
 

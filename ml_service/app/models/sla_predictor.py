@@ -69,7 +69,7 @@ def fetch_sla_training_data(conn, limit: int = 500000) -> pd.DataFrame:
                 vs.avg_speed_kmph AS vehicle_avg_speed,
                 vs.total_trips AS vehicle_total_trips,
                 vs.eta_success_rate AS vehicle_eta_success
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN route_summary rs ON lo.name = rs.origin AND ld.name = rs.destination AND rs.cnr_id = 0
@@ -98,7 +98,7 @@ def fetch_driver_route_stats(conn) -> pd.DataFrame:
                 COUNT(*) AS driver_route_trips,
                 ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)
                     AS driver_route_eta_success
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
             WHERE t.eta_met IS NOT NULL
@@ -325,7 +325,7 @@ def predict_sla(artifact: dict, conn, trip_data: dict) -> dict:
             cur.execute("""
                 SELECT COUNT(*) AS cnt,
                        ROUND(SUM(CASE WHEN eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(eta_met),0)*100, 2) AS eta_rate
-                FROM trips t
+                FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
                 JOIN locations lo ON t.origin_id = lo.id
                 JOIN locations ld ON t.destination_id = ld.id
                 WHERE t.driver_id = %s AND lo.name = %s AND ld.name = %s

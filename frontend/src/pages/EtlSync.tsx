@@ -30,7 +30,8 @@ function runSummary(e: EtlLogEvent): string {
 
 function LogRow({ e }: { e: EtlLogEvent }) {
   const [open, setOpen] = useState(false);
-  const isErr = !!e.error || (e.status != null && e.status !== 200 && e.status !== 'ok' && e.status !== 'started' && e.status !== 'partial');
+  // Same rule as the backend "errors only" filter (etl_log.read_events).
+  const isErr = !!e.error || (e.status != null && !['200', 'ok', 'started', 'partial'].includes(String(e.status)));
   const hasDetail = e.payload != null || e.params != null || e.error != null;
   const isRun = e.kind === 'run';
   return (
@@ -168,7 +169,9 @@ export default function EtlSync() {
           <Stat label="Entities" value={(status?.entity_ids || []).join(', ') || '—'} />
           <Stat
             label="Auth"
-            value={status?.auth?.authenticated
+            value={status?.auth?.authenticated && status.auth.access_expired
+              ? <span className="text-amber-400">token expired (renewed on next call)</span>
+              : status?.auth?.authenticated
               ? <span className="flex items-center gap-1"><ShieldCheck className="w-3.5 h-3.5 text-emerald-400" /> token valid</span>
               : 'not authenticated'}
             tone="text-gray-300"

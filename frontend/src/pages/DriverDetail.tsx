@@ -122,8 +122,9 @@ export default function DriverDetail() {
 
   const s = data.summary;
   // Same backend score the Drivers list shows (fleet-wide priors), so list and
-  // detail agree; the ML score is only a fallback (no model is trained today).
-  const score = (s as any).composite_score ?? scoreData?.composite_score ?? null;
+  // detail agree. Null = no trips in the chosen feed/window; no ML fallback,
+  // since the ML score ignores the header filter.
+  const score: number | null = (s as any).composite_score ?? null;
   const rank = score != null ? getRankLabel(score) : null;
 
   // Build radar data from score breakdown
@@ -157,7 +158,9 @@ export default function DriverDetail() {
                 </div>
               )}
             </div>
-            {score != null && <ScoreRing score={score} />}
+            {score != null
+              ? <ScoreRing score={score} />
+              : <p className="text-xs text-gray-500 max-w-[9rem]">No score: no trips in the selected feed and date range.</p>}
           </div>
 
           {/* Info */}
@@ -208,6 +211,8 @@ export default function DriverDetail() {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <KPICard label="Total Trips" value={formatNumber(s.total_trips)} icon={MapPin} color="blue"
           drillLabel="List this driver's trips" onDrill={() => drill('entity.total_trips')} />
+        <KPICard label="Deliveries" value={formatNumber(s.total_deliveries)} icon={MapPin} color="blue"
+          drillLabel="List every delivery" onDrill={() => drill('entity.total_deliveries')} />
         <KPICard label="ETA Rate" value={formatPercent(s.eta_success_rate)} icon={Target} color={rateKpiColor(s.eta_success_rate)}
           drillLabel="See the trips that missed ETA" onDrill={() => drill('entity.eta_success_rate')} />
         <KPICard label="Avg Speed" value={formatSpeed(s.avg_speed_kmph)} icon={Gauge} color="cyan"

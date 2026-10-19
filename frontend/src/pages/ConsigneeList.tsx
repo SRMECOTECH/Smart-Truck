@@ -13,7 +13,7 @@ const otdClass = (v: number | null) =>
 
 export default function ConsigneeList() {
   // these stats come from `trips`, which is ZONAL-only — drill the same set
-  const drill = useKpiDrill({ trip_scopes: 'ZONAL' });
+  const drill = useKpiDrill({});
   const navigate = useNavigate();
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState('trips');

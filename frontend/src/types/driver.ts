@@ -3,6 +3,7 @@ export interface DriverSummaryRow {
   driver_name: string;
   driver_mobile: string;
   total_trips: number;
+  total_deliveries?: number;   // eTrans records, one per drop; total_trips = distinct trips
   eta_met_count: number;
   // Denominator of eta_success_rate: trips with a KNOWN outcome. Lower than
   // total_trips whenever some trips never arrived.

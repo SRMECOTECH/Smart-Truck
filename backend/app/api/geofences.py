@@ -124,7 +124,8 @@ def list_fences(
 
 
 @router.get("/kpis")
-def fence_kpis_ep(scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+def fence_kpis_ep(date_from: str = "", date_to: str = "", trip_scope: str = "",
+                  scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     """The geofence KPI block, with the coverage that qualifies every value.
 
     Deliberately NOT folded into the analytics board: these metrics exist only
@@ -134,7 +135,10 @@ def fence_kpis_ep(scope: ConsignorScope = Depends(consignor_scope), conn=Depends
     """
     from backend.app.services.geofence import fence_kpis
 
-    res = fence_kpis(conn, cnr_id=scope.id if scope.active else None)
+    from backend.app.core.sql import resolve_trip_scope
+    one_scope = resolve_trip_scope(trip_scope)   # ZONAL default, one feed only
+    res = fence_kpis(conn, cnr_id=scope.id if scope.active else None,
+                     date_from=date_from, date_to=date_to, trip_scope=one_scope)
     res["drill_prefix"] = "fence."
     return res
 

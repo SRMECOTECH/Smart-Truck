@@ -1,15 +1,18 @@
-import { lazy, Suspense } from 'react';
+import { Fragment, lazy, Suspense, type ReactNode } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import Sidebar from './components/layout/Sidebar';
 import Spinner from './components/ui/Spinner';
 import { ConsignorProvider } from './context/ConsignorContext';
 import { DrillDownProvider } from './context/DrillDownContext';
+import { GlobalFilterProvider, useGlobalFilter, filterKey } from './context/GlobalFilterContext';
+import GlobalFilterBar from './components/layout/GlobalFilterBar';
 import { parseConsignorPath } from './lib/consignor';
 
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const DriverList = lazy(() => import('./pages/DriverList'));
 const DriverDetail = lazy(() => import('./pages/DriverDetail'));
 const RouteList = lazy(() => import('./pages/RouteList'));
+const Operations = lazy(() => import('./pages/Operations'));
 const RouteDetailPage = lazy(() => import('./pages/RouteDetail'));
 const VehicleList = lazy(() => import('./pages/VehicleList'));
 const VehicleDetail = lazy(() => import('./pages/VehicleDetail'));
@@ -54,6 +57,12 @@ const RouteOptimizer = lazy(() => import('./pages/ml/RouteOptimizer'));
 const ClientForecast = lazy(() => import('./pages/ml/ClientForecast'));
 const ModelRegistry = lazy(() => import('./pages/ml/ModelRegistry'));
 
+/** Re-mounts the routed page when the app-wide filter changes, so it refetches. */
+function FilterKeyed({ children }: { children: ReactNode }) {
+  const { filter } = useGlobalFilter();
+  return <Fragment key={filterKey(filter)}>{children}</Fragment>;
+}
+
 export default function App() {
   // Consignor scope lives in the URL prefix (/consignor/:id/...). Mounting the
   // router under that basename keeps every route/link below unchanged.
@@ -61,11 +70,14 @@ export default function App() {
   return (
     <BrowserRouter basename={basename}>
       <ConsignorProvider>
+      <GlobalFilterProvider>
       <DrillDownProvider>
       <div className="flex min-h-screen bg-gray-950 text-gray-100">
         <Sidebar />
         <main className="flex-1 overflow-y-auto p-6">
+          <GlobalFilterBar />
           <Suspense fallback={<Spinner />}>
+            <FilterKeyed>
             <Routes>
               <Route path="/" element={<Dashboard />} />
               <Route path="/drivers" element={<DriverList />} />
@@ -74,6 +86,7 @@ export default function App() {
               <Route path="/trips" element={<TTAData />} />
               <Route path="/trips/:tripNo" element={<TTATripDetail />} />
               <Route path="/trips/:tripNo/analysis" element={<TTATripAnalysis />} />
+              <Route path="/operations" element={<Operations />} />
               <Route path="/routes" element={<RouteList />} />
               <Route path="/routes/:origin/:destination" element={<RouteDetailPage />} />
               <Route path="/vehicles" element={<VehicleList />} />
@@ -121,10 +134,12 @@ export default function App() {
               <Route path="/ml/client-forecast" element={<ClientForecast />} />
               <Route path="/ml/models" element={<ModelRegistry />} />
             </Routes>
+            </FilterKeyed>
           </Suspense>
         </main>
       </div>
       </DrillDownProvider>
+      </GlobalFilterProvider>
       </ConsignorProvider>
     </BrowserRouter>
   );

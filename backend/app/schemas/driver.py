@@ -15,6 +15,7 @@ class DriverSummaryOut(BaseModel):
     driver_name: Optional[str] = None
     driver_mobile: Optional[str] = None
     total_trips: int = 0
+    total_deliveries: Optional[int] = None  # eTrans records (one per drop); total_trips = distinct trips
     eta_met_count: int = 0
     # Denominator of eta_success_rate: trips with a KNOWN outcome. Differs
     # from total_trips, which also counts trips that never arrived.

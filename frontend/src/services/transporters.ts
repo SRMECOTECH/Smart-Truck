@@ -20,9 +20,11 @@ export interface TransporterRow {
   avg_distance_km: number | null;
   total_km: number | null;
   avg_speed_kmph: number | null;
-  speed_violations: number;
+  speed_violations: number | null;
   violations_per_trip: number | null;
   avg_gps_uptime: number | null;
+  gps_compliance_pct: number | null;
+  gps_trips_measured: number;
   avg_delay_when_late_hours: number | null;
   market_pct: number | null;
   vehicles: number;
@@ -86,12 +88,12 @@ export interface TransporterDetail {
   fleet: FleetBenchmark;
   peers: Pick<TransporterRow,
     'name' | 'trips' | 'otd_pct' | 'avg_transit_hours' | 'avg_detention_hours' |
-    'violations_per_trip' | 'avg_gps_uptime' | 'score' | 'grade'>[];
+    'violations_per_trip' | 'avg_gps_uptime' | 'score' | 'grade' | 'rank'>[];
   insights: Insight[];
-  monthly: { month: string; trips: number; otd_pct: number | null; avg_transit_hours: number | null; avg_detention_hours: number | null; total_km: number | null; speed_violations: number }[];
+  monthly: { month: string; trips: number; otd_pct: number | null; avg_transit_hours: number | null; avg_detention_hours: number | null; total_km: number | null; speed_violations: number | null }[];
   lanes: LaneRow[];
-  vehicles: { vehicle_no: string; vehicle_type: string | null; trips: number; otd_pct: number | null; total_km: number | null; avg_speed_kmph: number | null; speed_violations: number; violations_per_trip: number | null; avg_gps_uptime: number | null }[];
-  drivers: { name: string; trips: number; otd_pct: number | null; avg_speed_kmph: number | null; speed_violations: number; violations_per_trip: number | null; total_km: number | null }[];
+  vehicles: { vehicle_no: string; vehicle_type: string | null; trips: number; otd_pct: number | null; total_km: number | null; avg_speed_kmph: number | null; speed_violations: number | null; violations_per_trip: number | null; avg_gps_uptime: number | null }[];
+  drivers: { name: string; trips: number; otd_pct: number | null; avg_speed_kmph: number | null; speed_violations: number | null; violations_per_trip: number | null; total_km: number | null }[];
   delivery: MixRow[];
   own_market: MixRow[];
   vehicle_category: MixRow[];

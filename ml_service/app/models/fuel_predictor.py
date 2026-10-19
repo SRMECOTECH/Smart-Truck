@@ -79,7 +79,7 @@ def fetch_fuel_data(conn) -> pd.DataFrame:
                 rs.avg_distance_km AS route_avg_distance,
                 rs.avg_duration_min AS route_avg_duration,
                 rs.trip_count AS route_trip_count
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             LEFT JOIN vehicles v ON t.vehicle_id = v.id
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id

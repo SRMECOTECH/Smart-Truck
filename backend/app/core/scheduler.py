@@ -102,28 +102,31 @@ def apply_config(enabled: bool, interval_minutes: int) -> None:
             replace_existing=True,
         )
         logger.info("TMS sync scheduled every %d min", interval_minutes)
+    elif sched.get_job(JOB_ID):
+        sched.remove_job(JOB_ID)
+        logger.info("TMS sync schedule removed (disabled)")
 
-        # Derived waypoint registry rebuilt on its own (slower) cadence so it
-        # stays off the per-sync critical path.
-        wp_hours = settings.TMS_WAYPOINT_REFRESH_HOURS
-        if wp_hours and wp_hours > 0:
-            sched.add_job(
-                _waypoint_job,
-                trigger=IntervalTrigger(hours=wp_hours),
-                id=WP_JOB_ID,
-                name="TMS waypoint registry refresh",
-                max_instances=1,
-                coalesce=True,
-                replace_existing=True,
-            )
-            logger.info("Waypoint registry refresh scheduled every %sh", wp_hours)
-        elif sched.get_job(WP_JOB_ID):
-            sched.remove_job(WP_JOB_ID)
-    else:
-        for jid in (JOB_ID, WP_JOB_ID):
-            if sched.get_job(jid):
-                sched.remove_job(jid)
-        logger.info("TMS sync + waypoint schedule removed (disabled)")
+    # Derived waypoint registry + network rollups, rebuilt on their own (slower)
+    # cadence so they stay off the per-sync critical path. Scheduled when EITHER
+    # feed runs: this used to hang off the zonal flag alone, so with zonal off
+    # and local on (the state since 2026-08-26) gps_state_agg & co. were never
+    # rebuilt and the Network drills disagreed with their own tiles (0 vs 11).
+    local_on = settings.TMS_LOCAL_SYNC_ENABLED and settings.TMS_LOCAL_SYNC_READY
+    wp_hours = settings.TMS_WAYPOINT_REFRESH_HOURS
+    if (enabled or local_on) and wp_hours and wp_hours > 0:
+        sched.add_job(
+            _waypoint_job,
+            trigger=IntervalTrigger(hours=wp_hours),
+            id=WP_JOB_ID,
+            name="TMS waypoint registry refresh",
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
+        logger.info("Waypoint registry refresh scheduled every %sh", wp_hours)
+    elif sched.get_job(WP_JOB_ID):
+        sched.remove_job(WP_JOB_ID)
+        logger.info("Waypoint registry refresh removed (no feed enabled)")
 
     # The local feed is scheduled on its own terms, inside this call so there
     # is a single entry point, but NOT gated on the zonal `enabled` above.

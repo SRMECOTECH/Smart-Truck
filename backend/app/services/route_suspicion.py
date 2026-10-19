@@ -152,8 +152,28 @@ def _utility_points(conn) -> pd.DataFrame:
 # Suspicious stops
 # ============================================================================
 
+def _carrier_rates(win: pd.DataFrame, s: pd.DataFrame) -> tuple[float, list[dict]]:
+    """Per carrier: suspicious stops per 100 trips with GPS, vs the lane. Every
+    carrier with GPS trips is listed, with 0 when none of its stops qualified."""
+    gps_trips = win[win["has_stop_data"] & win["ata_dt"].notna()]
+    lane_rate = 100 * len(s) / max(len(gps_trips), 1)
+    by_carrier = []
+    for name, g in gps_trips.groupby("transporter"):
+        mine = s[s["transporter"] == name] if len(s) else s
+        n = int(len(mine))
+        rate = 100 * n / len(g)
+        by_carrier.append({"name": name, "trips": int(len(g)), "suspicious": n,
+                           "per_100_trips": _rnd(rate, 1),
+                           "vehicles": int(mine["s_asset_id"].nunique()) if n else 0,
+                           "index": _rnd(rate / lane_rate, 2) if lane_rate else None,
+                           # too few trips for a rate to mean anything: listed, never flagged
+                           "enough_trips": bool(len(g) >= MIN_CARRIER_TRIPS)})
+    by_carrier.sort(key=lambda r: -(r["per_100_trips"] or 0))
+    return lane_rate, by_carrier
+
+
 def suspicious_stops(conn, halts: pd.DataFrame, win: pd.DataFrame, origin_pt, dest_pt,
-                     route_km: pd.Series, outages: pd.DataFrame) -> dict:
+                     route_km: pd.Series, outages: pd.DataFrame, cnr_id: int | None = None) -> dict:
     """Apply the suspicious-stop rule to a lane's line-haul halts.
 
     halts: classify_halts() output (in-haul only), with d_lat/d_long/d_duration_min,
@@ -184,7 +204,10 @@ def suspicious_stops(conn, halts: pd.DataFrame, win: pd.DataFrame, origin_pt, de
             s = s[_hav_m(s["d_lat"], s["d_long"], pt[0], pt[1]) > END_CLEAR_KM * 1000]
     funnel.append((f"…in the middle of the trip, {END_CLEAR_KM} km+ from either end", len(s)))
     if s.empty:
-        return {**empty, "checked": funnel[0][1], "funnel": _funnel(funnel)}
+        # nothing qualified: still list every carrier, at zero (a blank table read as "no data")
+        lane_rate, by_carrier = _carrier_rates(win, s)
+        return {**empty, "checked": funnel[0][1], "funnel": _funnel(funnel),
+                "lane_per_100_trips": _rnd(lane_rate, 1), "by_carrier": by_carrier}
 
     # traffic vs stopping, from the all-traffic place grid
     s["cell"] = [_cell(a, b) for a, b in zip(s["d_lat"], s["d_long"])]
@@ -227,7 +250,7 @@ def suspicious_stops(conn, halts: pd.DataFrame, win: pd.DataFrame, origin_pt, de
     funnel.append((f"…with no named fuel, food, parking, toll or weighbridge point within {UTILITY_CLEAR_M // 1000} km", len(s)))
 
     # corroboration 1: another truck stood at the same spot at the same time
-    s["met_vehicles"] = [_met_vehicles(conn, r) for r in s.itertuples()] if len(s) else []
+    s["met_vehicles"] = [_met_vehicles(conn, r, cnr_id) for r in s.itertuples()] if len(s) else []
 
     # corroboration 2: the same trip's GPS went dark nearby (a moving blackout or
     # a parked outage longer than the device's own check-in interval)
@@ -242,6 +265,13 @@ def suspicious_stops(conn, halts: pd.DataFrame, win: pd.DataFrame, origin_pt, de
     stops = [{
         "trip_id": int(r.i_trip_no), "vehicle": r.s_asset_id, "transporter": r.transporter,
         "start": r.dt_start.strftime("%Y-%m-%d %H:%M"), "minutes": _rnd(r.d_duration_min, 0),
+        "end": r.dt_end.strftime("%Y-%m-%d %H:%M") if pd.notna(r.dt_end) else None,
+        # how the stop itself was measured: GPS points inside it, how tightly they
+        # sit together, the longest silence inside it, and the feed's nearest place
+        "gps_points": int(r.i_ping_count) if pd.notna(r.i_ping_count) else None,
+        "spread_m": int(r.i_spread_m) if pd.notna(r.i_spread_m) else None,
+        "longest_silence_min": _rnd(r.d_max_gap_min, 0) if pd.notna(r.d_max_gap_min) else None,
+        "feed_place": r.s_wpnt, "feed_place_m": int(r.i_wpnt_mt) if pd.notna(r.i_wpnt_mt) else None,
         "hour": int(r.dt_start.hour), "lat": _rnd(r.d_lat, 5), "lng": _rnd(r.d_long, 5),
         "progress_pct": None if pd.isna(r.progress_pct) else int(r.progress_pct),
         "trips_passing": int(r.trips_passing), "stop_vehicles": int(r.stop_vehicles),
@@ -256,20 +286,7 @@ def suspicious_stops(conn, halts: pd.DataFrame, win: pd.DataFrame, origin_pt, de
                 .assign(_hi=lambda d: d["gps_dark_nearby"] | d["met_once_"])
                 .sort_values(["_hi", "d_duration_min"], ascending=[False, False]).itertuples()]
 
-    # per carrier: suspicious stops per 100 trips with GPS, vs the lane
-    gps_trips = win[win["has_stop_data"] & win["ata_dt"].notna()]
-    lane_rate = 100 * len(s) / max(len(gps_trips), 1)
-    by_carrier = []
-    for name, g in gps_trips.groupby("transporter"):
-        n = int((s["transporter"] == name).sum())
-        rate = 100 * n / len(g)
-        by_carrier.append({"name": name, "trips": int(len(g)), "suspicious": n,
-                           "per_100_trips": _rnd(rate, 1),
-                           "vehicles": int(s.loc[s["transporter"] == name, "s_asset_id"].nunique()),
-                           "index": _rnd(rate / lane_rate, 2) if lane_rate else None,
-                           # too few trips for a rate to mean anything: listed, never flagged
-                           "enough_trips": bool(len(g) >= MIN_CARRIER_TRIPS)})
-    by_carrier.sort(key=lambda r: -(r["per_100_trips"] or 0))
+    lane_rate, by_carrier = _carrier_rates(win, s)
     return {"rules": rules, "checked": funnel[0][1], "funnel": _funnel(funnel), "stops": stops,
             "lane_per_100_trips": _rnd(lane_rate, 1), "by_carrier": by_carrier,
             "disclaimer": "A lead to investigate, not evidence of theft: the data has no "
@@ -279,9 +296,10 @@ def suspicious_stops(conn, halts: pd.DataFrame, win: pd.DataFrame, origin_pt, de
 CONVOY_MIN_TOGETHER = 2     # stopped together this often on one trip = travelling as a convoy
 
 
-def _met_vehicles(conn, r) -> list[dict]:
+def _met_vehicles(conn, r, cnr_id: int | None = None) -> list[dict]:
     """Other vehicles whose stop overlapped this one by MEET_OVERLAP_MIN+ within
-    ~500 m (any trip, any lane).
+    ~500 m (any trip, any lane; only the viewer's consignor when `cnr_id` is set,
+    since each meeting names the other truck, its carrier and its trip).
 
     `together` counts how many separate times the pair stood together during
     this trip (dispatch -> arrival). Two trucks of one carrier often drive as a
@@ -292,14 +310,18 @@ def _met_vehicles(conn, r) -> list[dict]:
         return []
     end = r.dt_start + pd.Timedelta(minutes=float(r.d_duration_min))
     with conn.cursor() as cur:
-        cur.execute("""SELECT DISTINCT s_asset_id, s_trans_name FROM gps_stop_events
+        cur.execute("""SELECT s_asset_id, s_trans_name, MIN(i_trip_no) AS trip_no, MIN(dt_start) AS dt_start,
+                              MAX(dt_end) AS dt_end, MIN(d_lat) AS d_lat, MIN(d_long) AS d_long
+                       FROM gps_stop_events
                        WHERE d_lat BETWEEN %s AND %s AND d_long BETWEEN %s AND %s
                          AND s_asset_id <> %s
-                         AND TIMESTAMPDIFF(MINUTE, GREATEST(dt_start, %s), LEAST(dt_end, %s)) >= %s""",
+                         AND TIMESTAMPDIFF(MINUTE, GREATEST(dt_start, %s), LEAST(dt_end, %s)) >= %s
+                         AND (%s IS NULL OR cnr_id = %s)
+                       GROUP BY s_asset_id, s_trans_name""",
                     (r.d_lat - MEET_RADIUS_DEG, r.d_lat + MEET_RADIUS_DEG,
                      r.d_long - MEET_RADIUS_DEG, r.d_long + MEET_RADIUS_DEG,
                      r.s_asset_id or "", r.dt_start.floor("s").to_pydatetime(),
-                     end.floor("s").to_pydatetime(), MEET_OVERLAP_MIN))
+                     end.floor("s").to_pydatetime(), MEET_OVERLAP_MIN, cnr_id, cnr_id))
         met = cur.fetchall()
         out = []
         for m in met:
@@ -314,7 +336,12 @@ def _met_vehicles(conn, r) -> list[dict]:
                          int(r.i_trip_no), r.dept_dt.floor("s").to_pydatetime(), r.ata_dt.floor("s").to_pydatetime()))
             together = int(cur.fetchone()["n"])
             out.append({"vehicle": m["s_asset_id"], "transporter": m["s_trans_name"], "together": together,
-                        "convoy": together >= CONVOY_MIN_TOGETHER})
+                        "convoy": together >= CONVOY_MIN_TOGETHER,
+                        # the other truck's own stop, so the meeting can be checked
+                        "trip_id": int(m["trip_no"]),
+                        "start": m["dt_start"].strftime("%Y-%m-%d %H:%M"),
+                        "end": m["dt_end"].strftime("%Y-%m-%d %H:%M"),
+                        "lat": _rnd(m["d_lat"], 5), "lng": _rnd(m["d_long"], 5)})
     return out
 
 
@@ -338,6 +365,7 @@ def load_silences(conn, trip_ids) -> pd.DataFrame:
     for c in ("d_minutes", "d_lat_from", "d_lng_from", "d_lat_to", "d_lng_to", "d_jump_km"):
         df[c] = df[c].astype(float)
     df["dt_from"] = pd.to_datetime(df["dt_from"])
+    df["dt_to"] = pd.to_datetime(df["dt_to"])
     return df
 
 
@@ -370,9 +398,10 @@ def classify_silences(sil: pd.DataFrame, win: pd.DataFrame) -> pd.DataFrame:
         return s
     beats = device_heartbeats(sil)
     kmph = s["d_jump_km"] / (s["d_minutes"] / 60)
-    kinds = []
+    kinds, intervals = [], []
     for r, v in zip(s.itertuples(), kmph):
         beat = beats.get(r.s_device_id, "unknown")
+        intervals.append(beat if isinstance(beat, float) else None)
         if r.d_jump_km > MOVING_JUMP_KM and v >= MOVING_MIN_KMPH:
             kinds.append("moving_blackout")
         elif r.d_jump_km <= PARKED_JUMP_KM:
@@ -384,20 +413,40 @@ def classify_silences(sil: pd.DataFrame, win: pd.DataFrame) -> pd.DataFrame:
         else:
             kinds.append("check_in")      # short hop or crawl: not judged
     s["kind"] = kinds
+    s["device_interval_min"] = intervals
+    s["implied_kmph"] = kmph
     s["lat"], s["lng"] = s["d_lat_from"], s["d_lng_from"]
     return s
 
 
-def gps_dark_section(outages: pd.DataFrame, win: pd.DataFrame) -> dict:
-    """GPS going dark, by carrier and vehicle (dark-trip rate vs the lane)."""
+def gps_dark_section(outages: pd.DataFrame, win: pd.DataFrame, origin_pt=None, dest_pt=None) -> dict:
+    """GPS going dark, by carrier and vehicle (dark-trip rate vs the lane).
+
+    Each event says WHERE it happened. A truck parked at the plant or yard with
+    its device off (seen on the first run: 9-17 h silences inside the Jamshedpur
+    yard) is a device / yard matter, not something on the road, so parked
+    silences within END_CLEAR_KM of either end are listed but do not count
+    toward a carrier's rate or flag. Vanishing while moving counts anywhere."""
     gps_trips = win[win["has_stop_data"] & win["ata_dt"].notna()]
     rules = {"moving_jump_km": MOVING_JUMP_KM, "moving_min_kmph": MOVING_MIN_KMPH,
              "fallback_minutes": HEARTBEAT_FALLBACK_MIN, "flag_ratio": DARK_FLAG_RATIO}
     if outages is None or outages.empty or gps_trips.empty:
         return {"rules": rules, "trips": int(len(gps_trips)), "dark_trips": 0, "lane_dark_pct": None,
                 "by_carrier": [], "by_vehicle": [], "events": [], "no_check_in_devices": 0}
-    dark = outages[outages["kind"].isin(["moving_blackout", "parked_outage"])]
-    dark_trips = set(dark["i_trip_no"])
+    dark = outages[outages["kind"].isin(["moving_blackout", "parked_outage"])].copy()
+    far = pd.Series(np.inf, index=dark.index)
+    where = pd.Series("En route", index=dark.index)
+    for pt, label in ((origin_pt, "Near the start"), (dest_pt, "Near the destination")):
+        if pt is None or dark.empty:
+            continue
+        d_km = _hav_m(dark["d_lat_from"], dark["d_lng_from"], pt[0], pt[1]) / 1000
+        near = (d_km <= END_CLEAR_KM) & (d_km < far)
+        where[near] = label
+        far = np.minimum(far, d_km)
+    dark["where"] = where
+    dark["end_km"] = far
+    counted = dark[(dark["kind"] == "moving_blackout") | (dark["where"] == "En route")]
+    dark_trips = set(counted["i_trip_no"])
     lane_pct = 100 * len(dark_trips & set(gps_trips["trip_id"])) / len(gps_trips)
     by_carrier = []
     for name, g in gps_trips.groupby("transporter"):
@@ -405,16 +454,28 @@ def gps_dark_section(outages: pd.DataFrame, win: pd.DataFrame) -> dict:
         pct = 100 * d.mean()
         by_carrier.append({"name": name, "trips": int(len(g)), "dark_trips": int(d.sum()),
                            "dark_pct": _rnd(pct, 1),
-                           "moving_blackouts": int(((dark["transporter"] == name) & (dark["kind"] == "moving_blackout")).sum()),
-                           "parked_outages": int(((dark["transporter"] == name) & (dark["kind"] == "parked_outage")).sum()),
+                           "moving_blackouts": int(((counted["transporter"] == name) & (counted["kind"] == "moving_blackout")).sum()),
+                           "parked_outages": int(((counted["transporter"] == name) & (counted["kind"] == "parked_outage")).sum()),
+                           "parked_at_ends": int(((dark["transporter"] == name) & (dark["kind"] == "parked_outage")
+                                                  & (dark["where"] != "En route")).sum()),
                            "flag": bool(lane_pct and pct >= DARK_FLAG_RATIO * lane_pct and d.sum() >= 2)})
     by_carrier.sort(key=lambda r: -(r["dark_pct"] or 0))
-    by_vehicle = (dark.groupby(["s_asset_id", "transporter"])["i_trip_no"].nunique()
+    by_vehicle = (counted.groupby(["s_asset_id", "transporter"])["i_trip_no"].nunique()
                       .reset_index(name="dark_trips").sort_values("dark_trips", ascending=False).head(15))
+    # every dark event with both ends of the silence: last GPS point before it and
+    # first point after it — the raw facts anyone can check against the GPS feed
     events = [{"trip_id": int(r.i_trip_no), "vehicle": r.s_asset_id, "transporter": r.transporter,
-               "kind": r.kind, "from": r.dt_from.strftime("%Y-%m-%d %H:%M"), "minutes": _rnd(r.d_minutes, 0),
-               "jump_km": _rnd(r.d_jump_km, 1), "lat": _rnd(r.lat, 5), "lng": _rnd(r.lng, 5)}
-              for r in dark.sort_values("d_minutes", ascending=False).head(200).itertuples()]
+               "device": r.s_device_id, "kind": r.kind,
+               "from": r.dt_from.strftime("%Y-%m-%d %H:%M:%S"), "to": r.dt_to.strftime("%Y-%m-%d %H:%M:%S"),
+               "minutes": _rnd(r.d_minutes, 0), "jump_km": _rnd(r.d_jump_km, 1),
+               "implied_kmph": _rnd(r.implied_kmph, 0),
+               "lat": _rnd(r.d_lat_from, 5), "lng": _rnd(r.d_lng_from, 5),
+               "lat_to": _rnd(r.d_lat_to, 5), "lng_to": _rnd(r.d_lng_to, 5),
+               "moving_before": bool(r.b_moving_before),
+               "where": r.where, "end_km": _rnd(r.end_km, 1) if np.isfinite(r.end_km) else None,
+               "counted": bool(r.kind == "moving_blackout" or r.where == "En route"),
+               "device_interval_min": _rnd(r.device_interval_min, 0) if pd.notna(r.device_interval_min) else None}
+              for r in dark.sort_values("d_minutes", ascending=False).head(500).itertuples()]
     return {"rules": rules, "trips": int(len(gps_trips)), "dark_trips": len(dark_trips & set(gps_trips["trip_id"])),
             "lane_dark_pct": _rnd(lane_pct, 1), "by_carrier": by_carrier,
             "by_vehicle": by_vehicle.to_dict("records"), "events": events,

@@ -30,7 +30,7 @@ def fetch_demand_data(conn) -> pd.DataFrame:
                 lo.name AS origin,
                 ld.name AS destination,
                 COUNT(*) AS trip_count
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
             WHERE t.trip_start IS NOT NULL

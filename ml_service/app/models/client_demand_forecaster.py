@@ -59,7 +59,7 @@ def fetch_client_trip_data_from_db(conn) -> pd.DataFrame:
                 t.trip_start AS trip_date,
                 lo.name AS s_org_node_name,
                 ld.name AS s_dest_node_name
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             JOIN customers c ON t.customer_id = c.id
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id

@@ -37,6 +37,7 @@ export default function DriverList() {
       <ScoreBadge score={(r as any).composite_score ?? null} />
     )},
     { key: 'total_trips', label: 'Total Trips', sortable: true, render: (r: DriverSummaryRow) => formatNumber(r.total_trips) },
+    { key: 'total_deliveries', label: 'Deliveries', sortable: true, render: (r: DriverSummaryRow) => formatNumber(r.total_deliveries) },
     { key: 'eta_success_rate', label: 'ETA Rate', sortable: true, render: (r: DriverSummaryRow) => (
       <span className={rateTextClass(r.eta_success_rate)}
             title={r.eta_known_count != null && r.eta_known_count < r.total_trips

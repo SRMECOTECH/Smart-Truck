@@ -82,7 +82,10 @@ def test_lane_baseline_confidence_tiers():
     assert low["confidence"] == "low" and low["baseline_hours"] == 10.0
 
 
-def test_lane_baseline_is_frozen_before_the_graded_window():
+def test_lane_baseline_is_frozen_before_the_graded_window(monkeypatch):
+    # This tests the freezing rule, not the length: the fixture's history spans
+    # more than the 30-day default, so pin the length it was written for.
+    monkeypatch.setattr(type(route_insights.settings), "ROUTE_STD_DAYS", 90)
     # 40 trips in August at 1..40 h, then 10 slow September trips at 100 h
     aug = _lane(40, [float(h) for h in range(1, 41)], start=datetime(2026, 7, 23))
     sep = _lane(10, [100.0] * 10, start=datetime(2026, 9, 2))
@@ -202,6 +205,7 @@ def test_promise_rounds_up_to_a_holdable_commitment():
 
 
 def test_planning_promise_uses_history_before_the_window(monkeypatch):
+    monkeypatch.setattr(type(route_insights.settings), "ROUTE_STD_DAYS", 90)   # see the freezing test
     monkeypatch.setattr(route_insights, "_fence_origin_minutes", lambda conn, ids: {})
     monkeypatch.setattr(route_insights, "_load_halts",
                         lambda conn, win: (pd.DataFrame(), set(), pd.DataFrame()))
@@ -213,3 +217,14 @@ def test_planning_promise_uses_history_before_the_window(monkeypatch):
     assert p["history_trips"] == 40 and p["window_trips"] == 10
     assert p["suggested_hours"] == 35.0                 # P85 of 1..40 = 34.15 -> 35
     assert p["suggested_hit_pct"] == 0.0                # every 100 h trip in the window misses it
+
+
+def test_baseline_reads_exactly_route_std_days_before_the_window(monkeypatch):
+    """ROUTE_STD_DAYS (30 since 2026-10-19) bounds the history the baseline reads."""
+    monkeypatch.setattr(type(route_insights.settings), "ROUTE_STD_DAYS", 30)
+    old = _lane(20, [10.0] * 20, start=datetime(2026, 7, 1))     # > 30 days before: ignored
+    recent = _lane(12, [50.0] * 12, start=datetime(2026, 8, 20))  # inside the 30 days
+    lane = lane_trips(pd.concat([old, recent]), "JAMSHEDPUR", "ranchi")
+    b = lane_baseline(lane, grade_from=datetime(2026, 9, 1))
+    assert b["baseline_from"] == "2026-08-02"
+    assert b["trips"] == 12 and b["baseline_hours"] == 50.0

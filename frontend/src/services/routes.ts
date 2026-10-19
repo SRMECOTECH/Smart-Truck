@@ -10,3 +10,5 @@ export const getLane = (params: { origin: string; destination: string; date_from
   backendApi.get('/routes/lane', { params: clean(params) });
 export const getLaneTrips = (params: { origin: string; destination: string; date_from?: string; date_to?: string; trip_scope?: string }) =>
   backendApi.get('/routes/lane/trips', { params: clean(params) });
+export const getEvidence = (params: { trip_id: number; from: string; to: string }) =>
+  backendApi.get('/routes/evidence', { params });

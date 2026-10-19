@@ -16,7 +16,7 @@ Tenancy is never decided here: the caller passes an already-resolved
 import logging
 
 from backend.app.core.consignor import ConsignorScope, base_clause
-from backend.app.core.sql import and_where, date_frags
+from backend.app.core.sql import TTA_DELIVERY_JOIN, and_where, date_frags, trips_from
 from backend.app.services import tta_dashboard as tta
 
 logger = logging.getLogger(__name__)
@@ -28,13 +28,15 @@ DEFAULT_LIMIT = 100
 # Fleet (raw SQL) — mirrors the queries the /dashboard drill endpoints use
 # ----------------------------------------------------------------------
 
+# `{trips}` is filled with core.sql.trips_from(scope) at query time: the fleet
+# drills read the same trip population as the page they open from.
 _FLEET_TRIP_SELECT = """
     SELECT t.id, t.dispatch_entry_no, t.trip_start, t.trip_status,
            t.eta_met, t.trip_km, t.avg_speed_kmph,
            t.trip_duration_minutes, t.eta_delay_minutes,
            d.name  AS driver_name, v.asset_id AS vehicle,
            o.name  AS origin,      dst.name   AS destination
-    FROM trips t
+    FROM {trips} t
     LEFT JOIN drivers   d   ON d.id   = t.driver_id
     LEFT JOIN vehicles  v   ON v.id   = t.vehicle_id
     LEFT JOIN locations o   ON o.id   = t.origin_id
@@ -42,7 +44,7 @@ _FLEET_TRIP_SELECT = """
 """
 
 _FLEET_COUNT_FROM = """
-    FROM trips t
+    FROM {trips} t
     LEFT JOIN drivers   d   ON d.id   = t.driver_id
     LEFT JOIN vehicles  v   ON v.id   = t.vehicle_id
     LEFT JOIN locations o   ON o.id   = t.origin_id
@@ -64,11 +66,11 @@ _FLEET_ENTITY = {
     "driver": {
         "sql": """
             SELECT t.driver_id, d.name AS driver_name, d.mobile1 AS driver_mobile,
-                   COUNT(*) AS total_trips,
+                   COUNT(DISTINCT trip_key) AS total_trips, COUNT(*) AS total_deliveries,
                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END)
                          / NULLIF(COUNT(t.eta_met), 0) * 100, 2) AS eta_success_rate,
                    ROUND(SUM(t.trip_km), 2) AS total_distance_km
-            FROM trips t JOIN drivers d ON d.id = t.driver_id
+            FROM {trips} t JOIN drivers d ON d.id = t.driver_id
             LEFT JOIN locations o ON o.id = t.origin_id
             LEFT JOIN locations dst ON dst.id = t.destination_id
         """,
@@ -81,10 +83,10 @@ _FLEET_ENTITY = {
     "vehicle": {
         "sql": """
             SELECT t.vehicle_id, v.asset_id, v.asset_type,
-                   COUNT(*) AS total_trips,
+                   COUNT(DISTINCT trip_key) AS total_trips, COUNT(*) AS total_deliveries,
                    ROUND(SUM(t.trip_km), 2) AS total_distance_km,
                    ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed_kmph
-            FROM trips t JOIN vehicles v ON v.id = t.vehicle_id
+            FROM {trips} t JOIN vehicles v ON v.id = t.vehicle_id
             LEFT JOIN locations o ON o.id = t.origin_id
             LEFT JOIN locations dst ON dst.id = t.destination_id
         """,
@@ -147,9 +149,17 @@ def _fleet_where(spec, scope: ConsignorScope, date_from: str, date_to: str,
     return and_where(*frags)
 
 
+def _fleet_scope(f: dict) -> str:
+    """The one feed a drill reads (dashboard_filters resolved it; ZONAL default)."""
+    return f.get("trip_scope") or "ZONAL"
+
+
 def _fleet_run(conn, spec, scope, date_from, date_to, subject_type, subject_id,
-               mode, limit, offset, sort, order) -> dict:
+               mode, limit, offset, sort, order, trip_scope: str = "ZONAL") -> dict:
     asc = "ASC" if (order or spec.order) == "asc" else "DESC"
+    src = trips_from(trip_scope)
+    count_from = _FLEET_COUNT_FROM.replace("{trips}", src)
+    trip_select = _FLEET_TRIP_SELECT.replace("{trips}", src)
     entity = _FLEET_ENTITY.get(spec.group_by or "") if spec.row_type == "entity" else None
     guard = entity["guard"] if entity else None
 
@@ -160,7 +170,7 @@ def _fleet_run(conn, spec, scope, date_from, date_to, subject_type, subject_id,
         # Same JOIN chain as the row query: a route subject filters on
         # o.name/dst.name, and those aliases must exist here too.
         with conn.cursor() as cur:
-            cur.execute(f"SELECT {what} AS c {_FLEET_COUNT_FROM} {where}", params)
+            cur.execute(f"SELECT {what} AS c {count_from} {where}", params)
             return int(cur.fetchone()["c"])
 
     if entity:
@@ -170,20 +180,21 @@ def _fleet_run(conn, spec, scope, date_from, date_to, subject_type, subject_id,
                                      subject_type, subject_id, False, guard)
         with conn.cursor() as cur:
             # unique tie-break: tied sort values otherwise shuffle between pages
-            cur.execute(f"{entity['sql']} {where} {entity['group']} "
+            cur.execute(f"{entity['sql'].replace('{trips}', src)} {where} {entity['group']} "
                         f"ORDER BY {sort_expr} {asc}, {entity['id_col']} LIMIT %s OFFSET %s",
                         params + [limit, offset])
             rows = _stringify(cur.fetchall())
         return {"total": total, "matched": matched, "returned": len(rows), "rows": rows}
 
-    total = count(False)
+    # Rows are deliveries; a trip-count KPI counts distinct trips over them.
+    total = count(False, spec.sql_count_distinct)
     use_mask = mode != "all" and spec.sql_mask is not None
-    matched = count(True) if use_mask else total
+    matched = count(True, spec.sql_count_distinct) if use_mask else total
     sort_expr = _FLEET_TRIP_SORT.get(sort or spec.sort or "", "t.trip_start")
     where, params = _fleet_where(spec, scope, date_from, date_to,
                                  subject_type, subject_id, use_mask)
     with conn.cursor() as cur:
-        cur.execute(f"{_FLEET_TRIP_SELECT} {where} ORDER BY {sort_expr} {asc}, t.id "
+        cur.execute(f"{trip_select} {where} ORDER BY {sort_expr} {asc}, t.id "
                     f"LIMIT %s OFFSET %s", params + [limit, offset])
         rows = _stringify(cur.fetchall())
     keep = tta._drill_columns(spec, set(rows[0]) if rows else set())
@@ -210,6 +221,16 @@ _TTA_SQL_SELECT = """
     LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
 """
 
+# Delivery-grain rows (spec.sql_grain == "delivery"): the same columns, but
+# departure / destination / measures are the delivery's own (alias m).
+_TTA_SQL_SELECT_DELIVERY = """
+    SELECT t.i_trip_no, m.i_trip_seq AS leg, m.dt_trip_start, t.s_trans_name, t.s_asset_id,
+           m.s_dest_node_name, t.s_driver_name, t.c_trip_status, t.i_gps_ping_count,
+           m.i_transit_time_min, m.i_detention_min, m.d_distance_travelled_km,
+           m.i_delivery_delta_min
+    FROM tta_trips t
+""" + TTA_DELIVERY_JOIN
+
 _TTA_SQL_SORT = {
     "i_trip_no": "t.i_trip_no", "dt_trip_start": "t.dt_trip_start",
     "s_trans_name": "t.s_trans_name", "s_asset_id": "t.s_asset_id",
@@ -227,14 +248,19 @@ _TTA_SEARCH_SQL = """(CAST(t.i_trip_no AS CHAR) LIKE %s OR t.s_asset_id LIKE %s
 
 def _tta_sql_where(spec, scope, f, apply_mask: bool):
     """Mirrors the WHERE the Trips board builds (api/tta.py:list_tta_trips), so
-    the drill counts exactly the trips its KPI counted."""
+    the drill counts exactly the trips — or deliveries — its KPI counted."""
+    d = "m" if spec.sql_grain == "delivery" else "t"
     frags = [base_clause(scope, "i_cnr_id", "t")]
     search = (f.get("search") or "").strip()
     if search:
-        frags.append((_TTA_SEARCH_SQL, [f"%{search}%"] * 6))
+        frags.append((_TTA_SEARCH_SQL.replace("t.s_dest_node_name", f"{d}.s_dest_node_name"),
+                      [f"%{search}%"] * 6))
     status = f.get("status")
     if status:
         frags.append(("t.c_trip_status = %s", [status]))
+    # same window and feed as the board's KPI strip
+    frags.append(("t.s_trip_scope = %s", [f.get("trip_scope") or "ZONAL"]))
+    frags.extend(date_frags(f"{d}.dt_trip_start", f.get("date_from") or "", f.get("date_to") or ""))
     if spec.sql_denominator:
         frags.append(spec.sql_denominator)
     if apply_mask and spec.sql_mask:
@@ -245,21 +271,28 @@ def _tta_sql_where(spec, scope, f, apply_mask: bool):
 def _tta_sql_run(conn, spec, scope, f, mode, limit, offset, sort, order) -> dict:
     asc = "ASC" if (order or spec.order) == "asc" else "DESC"
 
+    delivery = spec.sql_grain == "delivery"
+    from_sql = (f"FROM tta_trips t {TTA_DELIVERY_JOIN}" if delivery else
+                "FROM tta_trips t LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no")
+
     def count(apply_mask: bool) -> int:
         where, params = _tta_sql_where(spec, scope, f, apply_mask)
         with conn.cursor() as cur:
-            cur.execute(f"""SELECT COUNT(*) AS c FROM tta_trips t
-                            LEFT JOIN tta_trip_metrics m ON m.i_trip_no = t.i_trip_no
-                            {where}""", params)
+            cur.execute(f"SELECT COUNT(*) AS c {from_sql} {where}", params)
             return int(cur.fetchone()["c"])
 
     total = count(False)
     use_mask = mode != "all" and spec.sql_mask is not None
     matched = count(True) if use_mask else total
     sort_expr = _TTA_SQL_SORT.get(sort or spec.sort or "", "t.dt_trip_start")
+    if delivery:
+        sort_expr = sort_expr.replace("t.dt_trip_start", "m.dt_trip_start").replace(
+            "t.s_dest_node_name", "m.s_dest_node_name")
     where, params = _tta_sql_where(spec, scope, f, use_mask)
+    select = _TTA_SQL_SELECT_DELIVERY if delivery else _TTA_SQL_SELECT
+    tiebreak = "t.i_trip_no, m.i_trip_seq" if delivery else "t.i_trip_no"
     with conn.cursor() as cur:
-        cur.execute(f"{_TTA_SQL_SELECT} {where} ORDER BY {sort_expr} {asc}, t.i_trip_no "
+        cur.execute(f"{select} {where} ORDER BY {sort_expr} {asc}, {tiebreak} "
                     f"LIMIT %s OFFSET %s", params + [limit, offset])
         rows = _stringify(cur.fetchall())
     keep = tta._drill_columns(spec, set(rows[0]) if rows else set())
@@ -686,7 +719,7 @@ def run(conn, spec, scope: ConsignorScope, f: dict, *, mode: str = "exceptions",
     if spec.source == "fleet":
         return _fleet_run(conn, spec, scope, f.get("date_from") or "",
                           f.get("date_to") or "", subject_type, subject_id,
-                          mode, limit, offset, sort, order)
+                          mode, limit, offset, sort, order, _fleet_scope(f))
 
     if spec.source == "tta_sql":
         return _tta_sql_run(conn, spec, scope, f, mode, limit, offset, sort, order)

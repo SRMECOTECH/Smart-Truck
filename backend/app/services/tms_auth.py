@@ -133,6 +133,8 @@ class TmsAuthClient:
         with self._lock:
             return {
                 "authenticated": bool(self._access_token),
+                # a held token can be past its expiry (it is only renewed on the next call)
+                "access_expired": bool(self._access_token) and datetime.now() >= self._access_expiry,
                 "has_refresh_token": bool(self._refresh_token),
                 "access_expires_at": (
                     self._access_expiry.isoformat()

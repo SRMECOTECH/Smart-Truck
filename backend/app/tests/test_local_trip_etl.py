@@ -455,6 +455,9 @@ class TestLocalSyncGuards:
         from backend.app.services import tta_local_sync as ls
         monkeypatch.setattr(type(ls.settings), "TMS_LOCAL_SYNC_READY",
                             property(lambda self: True))
+        # test-only lock name: a real backfill holding the production lock
+        # must not decide this test
+        monkeypatch.setattr(ls._sync_lock, "NAME", "smart_truck_tms_sync_test")
         ls._sync_lock.acquire()
         try:
             assert ls.run_local_sync()["status"] == "already_running"

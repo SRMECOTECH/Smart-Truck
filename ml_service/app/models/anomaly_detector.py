@@ -48,7 +48,7 @@ def fetch_anomaly_data(conn, limit: int = 500000) -> pd.DataFrame:
                 rs.avg_duration_min AS route_avg_duration,
                 rs.avg_distance_km AS route_avg_distance,
                 rs.eta_success_rate AS route_eta_success
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN drivers d ON t.driver_id = d.id
@@ -82,8 +82,9 @@ def fetch_recent_unscanned_trips(conn, days: int = 7, limit: int = 50000) -> pd.
                 d.name AS driver_name,
                 rs.avg_duration_min AS route_avg_duration,
                 rs.avg_distance_km AS route_avg_distance,
-                rs.eta_success_rate AS route_eta_success
-            FROM trips t
+                rs.eta_success_rate AS route_eta_success,
+                t.dispatch_entry_no
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             LEFT JOIN drivers d ON t.driver_id = d.id
@@ -359,6 +360,8 @@ def scan_recent_trips(conn, days: int = 7) -> dict:
                 if len(anomaly_details) < 20:
                     anomaly_details.append({
                         "trip_id": trip_id,
+                        "dispatch_entry_no": (str(row["dispatch_entry_no"])
+                                              if pd.notna(row.get("dispatch_entry_no")) else None),
                         "driver_name": driver_name,
                         "route": f"{origin} -> {destination}",
                         "duration_min": round(duration, 1),

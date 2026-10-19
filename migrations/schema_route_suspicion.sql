@@ -54,3 +54,8 @@ CREATE TABLE IF NOT EXISTS gps_place_grid (
     dt_built TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (i_lat_idx, i_lng_idx)
 );
+
+-- The suspicious-stop convoy check looks up one vehicle's stops in a time
+-- range; without this it scanned all of gps_stop_events per candidate stop and
+-- pushed a lane page past the 30 s request timeout.
+ALTER TABLE gps_stop_events ADD INDEX idx_stop_asset_time (s_asset_id, dt_start);

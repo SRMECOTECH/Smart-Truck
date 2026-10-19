@@ -127,7 +127,11 @@ def read_events(limit: int = 200, kind: str | None = None,
     if kind:
         events = [e for e in events if e.get("kind") == kind]
     if status_filter == "error":
-        events = [e for e in events if e.get("error") or str(e.get("status")) not in ("200", "ok")]
+        # Same rule the ETL Sync page paints red (EtlSync.tsx LogRow isErr):
+        # run markers ('started'), 'partial' runs and status-less events are not errors.
+        events = [e for e in events if e.get("error") or (
+            e.get("status") is not None
+            and str(e.get("status")) not in ("200", "ok", "started", "partial"))]
 
     events.reverse()  # newest first
     total = len(events)

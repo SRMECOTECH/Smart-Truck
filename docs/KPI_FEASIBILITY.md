@@ -38,6 +38,8 @@ grows. The verification queries are in [Appendix A](#appendix-a--verified-data-f
 | 6 | [Transporter reliability matrix — volume vs reliability](#kpi-6--transporter-reliability-matrix--volume-vs-reliability) | Transporters | ⚠️ **Conditional** | Chart and score already exist; **the reliability axis is mis-specified** — [B1](#b1--the-reliability-axis-is-40-otd-and-otd-partly-measures-lane-length) / [B2](#b2--otd-ignores-completion-entirely-the-finding-that-matters-most) |
 | 7 | [Origin detention and the geofence metric family](#kpi-7--origin-detention-and-the-geofence-metric-family) | Trips / Routes / Transporters | ⚠️ **Conditional** | Built and shipping; **forward-only, and every value is only as good as the fence** — [B1](#b1--no-boundary-exists-in-the-feed-and-a-wrong-one-fails-silently) / [B2](#b2--forward-only-5820-of-5882-trips-have-already-lost-their-pings) |
 | 8 | [Route Analysis foundations: lane baseline and route trace](#kpi-8--route-analysis-foundations-lane-baseline-and-per-trip-route-trace) | Route | ✅ **Built** (Phase 0) | Baseline is frozen P85, not an STD; split LOCAL/ZONAL per lane — B1/B2 |
+| 9 | [Operations page: cycle split, route performance, SDA compliance, TAT, unloading, vendors](#kpi-9--operations-page-cycle-split-route-performance-sda-compliance-tat-unloading-vendors) | Operations | ⚠️ **Built, partial** | Parking / TP dwell have no source; SDA derived from ETA, not a master; zonal only; multi-drop legs lost — B1–B4 |
+| 10 | [Hired vs owned vehicles](#kpi-10--hired-vs-owned-vehicles) | Operations API | ✅ **Built** (API only) | ZONAL only (LOCAL feed has no mark); only one company runs owned trucks, under two spellings — B1–B2 |
 
 > **P0 — read [KPI 2 / B1](#b1--the-extraction-pipeline-stopped-28-days-ago-p0-active-data-loss) first.** Stop-event extraction last ran
 > 2026-07-30. Since then 4,258 trips' GPS trails have been purged before extraction and
@@ -2568,6 +2570,106 @@ ping gap, recorded during stop extraction and replayed from the archive) and `gp
 
 Not done, by evidence: place-level "GPS black spot" flags (not supported at this volume);
 OSM as a utility source (coverage too sparse to prove absence).
+
+---
+
+## KPI 9 — Operations page: cycle split, route performance, SDA compliance, TAT, unloading, vendors
+
+Requested 2026-10-15 from seven screenshots of another product (eTrans-style widgets). Built as a new
+**Operations** page (`frontend/src/pages/Operations.tsx`) with its own API (`/api/v1/ops/*`,
+`backend/app/api/ops.py`, `backend/app/services/ops_kpis.py`). Business wording: "typical" = median,
+"9 in 10 within" = 90th percentile. All values read the shared trip frame, so consignor, one-feed and
+departure-date rules match every other page.
+
+| Widget | Status | Notes |
+|---|---|---|
+| Cycle-time split | ✅ minus parking | Stages: booking→dispatch (plant vivo), driving, stoppage, unloading wait; "held near plant" (fence) shown only when 80%+ of trips have it (773 of 3,399 all-time) |
+| Route performance (weekly) | ✅ minus detours | Lanes with 5+ completed trips; predictability = 9-in-10 time ÷ typical (≤1.25 reliable, ≤1.6 variable) |
+| Destination / consignee compliance | ⚠️ SDA derived | SDA = most common whole-day ETA gap per destination (90 days, 5+ trips, 60%+ agreeing) — B2 |
+| Turnaround time | ⚠️ minus parking | Plant time = plant vivo (= booking→departure, B3); full cycle = booking→release at consignee |
+| Unloading at consignee | ✅ | Arrival→release; 0 with no release = unknown |
+| Best vs worst vendors | ✅ | On-time %; 5+ trips to be ranked (user decision) |
+
+### Blockers
+
+- **B1 — No parking / yard data.** Park-in → works-in (TP dwell) needs the eTrans park report; no field in
+  the 56 zonal / 43 local feed keys; `s_gate_entry_no` 0% filled. User: "leave it for now".
+- **B2 — SDA is derived, not mastered.** 4,866 of 5,788 zonal ETAs since 1 Aug are departure + whole days; the
+  per-destination mode matched the customer's SDA for every checkable destination (Dankuni 2d, Sanand 6d,
+  Medchal 6d, Varanasi 4d, Bidadi 4d, Berhampur Court 3d). +24 h (2,029 trips) cannot be told apart from a
+  real 1-day SDA. No standard km exists, so no detour column.
+- **B3 — "Works in" is not proven.** Plant vivo equals booking→departure on every trip that has it.
+- **B4 — Multi-drop legs.** One leg per trip number is stored (10% of zonal trips have 2–3 legs), so
+  destination, consignee and unloading figures cover that leg only.
+  **Fixed forward 2026-10-15:** `tta_trip_legs` (PK trip_no + trip_seq, `migrations/schema_trip_legs.sql`)
+  stores every leg as ingestion receives it (`tta_ingestion._upsert_leg`). Compliance, unloading, the
+  SDA derivation and vendor on-time count per delivery (`ops_kpis.deliveries`); cycle split, TAT and
+  route performance stay per truck trip. Trips loaded before 15 Oct keep their one stored leg until
+  re-pulled (zonal bounded backfill); the table starts empty.
+
+Verified 2026-10-15 against raw SQL (zonal, departures 1–30 Sep): 28 checks — unloading, TAT, vendors,
+route performance, SDA, compliance rows (Sanand, Bangalore City, Chandauli Majh, one consignee) and every
+cycle-split share match; one vendor-count difference is the app's deliberate case-folding of carrier names.
+
+---
+
+## KPI 10 — Hired vs owned vehicles
+
+**Asked for:** 2026-10-15, "a KPI for hired vs owned vehicles, exposed through the API".
+**Built:** `GET /api/v1/ops/fleet-mix` (`backend/app/api/ops.py`, `services/ops_kpis.fleet_mix`,
+`tests/test_ops_kpis.py`). Same filters as every Operations KPI: `consignor_id`, `trip_scope`
+(ZONAL default | LOCAL), `date_from`/`date_to` on the departure date. API only; no page.
+
+### Feasibility
+
+✅ for the zonal feed. The provider marks each trip's vehicle `Own` or `Market`
+(`tta_trip_metrics.s_service_provider`, mapped to `own_market` in `load_df`). Measured 2026-10-15 on
+the live DB: filled on **7,922 of 7,922** zonal trips (363 Own, 7,559 Market, 1 July–30 Sep), filled on
+**0 of 30,508** local trips, and **no vehicle is ever marked both** (0 of 3,326) — so it is a property of
+the vehicle, not of the trip.
+
+### Blockers
+
+- **B1 — LOCAL feed carries no mark.** `field_reported = false` and every value is null on LOCAL; the
+  response says so instead of showing 0% hired.
+- **B2 — The owned fleet is one company under two spellings.** `SAIZAR Enterprise Pvt. Ltd.`
+  (180 owned + 217 hired, Aug–Sep) and `SAIZAR ENTERPRISES PVT. LTD` (101 owned, 0 hired) are the only
+  rows with owned trips. `load_df` folds case and whitespace variants but not punctuation/plural ones
+  (needs the business-owned alias list, see KPI 3 / B3), so the API reports **"2 transporters"** with
+  owned vehicles and runs the like-for-like on the first spelling only (116 owned vs 137 hired trips on
+  24 shared lanes). Stated in the response `notes`. Until the alias list exists, read the two SAIZAR rows
+  as one company.
+- **B3 — Confounded headline.** The fleet-wide owned-vs-hired performance rows compare SAIZAR's own
+  trucks (long lanes: typical transit 84.6 h) with everyone else's hired trucks (32.8 h). That is a
+  lane-mix difference, not a fleet-type effect; the `like_for_like` block is the comparison to use.
+
+### Formula
+
+```
+kind(trip)        = Owned if s_service_provider = 'Own', Hired if 'Market', else unknown
+share_pct(kind)   = trips(kind) / trips with a mark × 100
+performance(kind) = over completed trips (arrived, transit > 0): on_time_pct (provider delivery status),
+                    typical / 9-in-10 transit, typical unloading wait, typical plant time, GPS uptime,
+                    speed violations per trip (trips that report telemetry only)
+like_for_like     = per transporter with ≥ 5 trips of each kind: the same performance set over the lanes
+                    where it ran both kinds
+by_transporter    = owned / hired trips, hired %, distinct vehicles of each kind
+by_lane           = owned / hired trips and, where both ran, on-time % and typical transit per kind
+weekly            = hired % by departure week (Mon–Sun)
+```
+
+### Verified 2026-10-15 (zonal, departures 1 Aug–30 Sep, raw SQL vs API)
+
+| Figure | SQL | API |
+|---|---|---|
+| Hired trips / vehicles / transporters | 5,507 / 2,715 / 49 | 5,507 / 2,715 / 49 |
+| Owned trips / vehicles / transporters | 281 / 199 / 2 | 281 / 199 / 2 |
+| On time, hired / owned (app rule: provider status, delta fallback — fallback used on 0 trips) | 87.7% / 96.5% | 87.7% / 96.5% |
+| SAIZAR (first spelling) like-for-like, owned vs hired on 24 shared lanes | — | 96.8% vs 93.8% on time; typical transit 98.6 h vs 98.8 h; unloading 8.3 h vs 6.7 h |
+
+First reading: on the same lanes SAIZAR's own trucks arrive on time a little more often and travel at
+the same speed, but wait 1.6 h longer to unload. Two months, one company — a pattern to watch, not a
+conclusion.
 
 ---
 

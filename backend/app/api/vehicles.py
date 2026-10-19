@@ -2,8 +2,9 @@ from fastapi import APIRouter, Depends, Query
 from typing import Optional
 from backend.app.core.database import get_db
 from backend.app.core.consignor import ConsignorScope, consignor_scope, base_clause, summary_clause
-from backend.app.core.sql import ZONAL_ONLY_NOTE, zonal_trip_scope
+from backend.app.core.sql import TRIP_SCOPE_NOTE, trip_scope_param, trips_from
 from backend.app.services.data_migration import all_trip_counts, summary_source
+from backend.app.api.drivers import detail_summary, trip_filter
 import math
 
 router = APIRouter(prefix="/vehicles", tags=["Vehicles"])
@@ -13,7 +14,7 @@ router = APIRouter(prefix="/vehicles", tags=["Vehicles"])
     "Vehicles with trip, ETA, speed and distance KPIs. All-time by default (stored "
     "summary); with date_from/date_to (YYYY-MM-DD) the same summary is computed live over "
     "trips departing in that window. `total_trips` counts trips with ETA data, `all_trips` "
-    "every trip. " + ZONAL_ONLY_NOTE))
+    "every trip. " + TRIP_SCOPE_NOTE))
 def list_vehicles(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
@@ -22,12 +23,12 @@ def list_vehicles(
     sort_order: str = "desc",
     date_from: str = "",
     date_to: str = "",
-    _zonal=Depends(zonal_trip_scope),
+    trip_scope: str = Depends(trip_scope_param),
     scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
     offset = (page - 1) * limit
-    allowed_sorts = {"total_trips", "avg_speed_kmph", "total_distance_km", "eta_success_rate", "asset_id"}
+    allowed_sorts = {"total_trips", "total_deliveries", "avg_speed_kmph", "total_distance_km", "eta_success_rate", "asset_id"}
     if sort_by not in allowed_sorts:
         sort_by = "total_trips"
     if sort_order not in ("asc", "desc"):
@@ -39,7 +40,7 @@ def list_vehicles(
         conditions.append("(asset_id LIKE %s OR asset_type LIKE %s)")
         params = params + [f"%{search}%", f"%{search}%"]
     where = "WHERE " + " AND ".join(conditions)
-    src, src_p = summary_source("vehicle_summary", scope, date_from, date_to)
+    src, src_p = summary_source("vehicle_summary", scope, date_from, date_to, trip_scope)
     params = src_p + params
 
     with conn.cursor() as cur:
@@ -48,7 +49,7 @@ def list_vehicles(
 
         cur.execute(
             f"""
-            SELECT vehicle_id, asset_id, asset_type, total_trips, drivers_used,
+            SELECT vehicle_id, asset_id, asset_type, total_trips, total_deliveries, drivers_used,
                    avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate
             FROM {src}
             {where}
@@ -60,7 +61,7 @@ def list_vehicles(
         rows = cur.fetchall()
 
     counts = all_trip_counts(conn, scope, "vehicle_id", [r["vehicle_id"] for r in rows],
-                             date_from, date_to)
+                             date_from, date_to, trip_scope)
     for r in rows:
         r["all_trips"] = counts.get(r["vehicle_id"], 0)
 
@@ -73,27 +74,36 @@ def list_vehicles(
     }
 
 
-@router.get("/{vehicle_id}")
-def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+@router.get("/{vehicle_id}", description=(
+    "One vehicle: summary, drivers, recent trips, top routes with lane benchmarks and monthly "
+    "trend. All-time by default; with date_from/date_to (YYYY-MM-DD) every part is computed "
+    "over trips departing in that window. " + TRIP_SCOPE_NOTE))
+def get_vehicle_detail(vehicle_id: int, date_from: str = "", date_to: str = "",
+                       trip_scope: str = Depends(trip_scope_param),
+                       scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
     cnr_sum, cnr_sum_p = summary_clause(scope)
-    tclause, tparams = base_clause(scope, "cnr_id", alias="t")
-    tfilter = f" AND {tclause}" if tclause else ""
+    tfilter, tparams = trip_filter(scope, date_from, date_to)
+    trips_src = trips_from(trip_scope)
+    bench_src, bench_p = summary_source("route_summary", scope, date_from, date_to, trip_scope)
     with conn.cursor() as cur:
         cur.execute(
             f"SELECT * FROM vehicle_summary WHERE vehicle_id = %s AND {cnr_sum}",
             [vehicle_id] + cnr_sum_p,
         )
         summary = cur.fetchone()
+        summary, _ = detail_summary(cur, "vehicle_summary", "vehicle_id", vehicle_id, summary,
+                                    scope, date_from, date_to, trip_scope)
         if not summary:
             return {"error": "Vehicle not found"}
         # total_trips counts trips with ETA data; all_trips counts every trip
-        summary["all_trips"] = all_trip_counts(conn, scope, "vehicle_id", [vehicle_id]).get(vehicle_id, 0)
+        summary["all_trips"] = all_trip_counts(conn, scope, "vehicle_id", [vehicle_id], date_from,
+                                               date_to, trip_scope).get(vehicle_id, 0)
 
         # Drivers who drove this vehicle
         cur.execute(
             f"""
-            SELECT d.id AS driver_id, d.name AS driver_name, COUNT(*) AS trip_count
-            FROM trips t
+            SELECT d.id AS driver_id, d.name AS driver_name, COUNT(DISTINCT trip_key) AS trip_count, COUNT(*) AS delivery_count
+            FROM {trips_src} t
             JOIN drivers d ON t.driver_id = d.id
             WHERE t.vehicle_id = %s{tfilter}
             GROUP BY d.id, d.name
@@ -110,7 +120,7 @@ def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consigno
             SELECT t.id, t.dispatch_entry_no, d.name AS driver_name,
                    lo.name AS origin_name, ld.name AS destination_name,
                    t.trip_start, t.trip_duration_minutes, t.eta_met, t.avg_speed_kmph
-            FROM trips t
+            FROM {trips_src} t
             LEFT JOIN drivers d ON t.driver_id = d.id
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
@@ -127,12 +137,12 @@ def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consigno
             f"""
             SELECT
                 lo.name AS origin, ld.name AS destination,
-                COUNT(*) AS trip_count,
+                COUNT(DISTINCT trip_key) AS trip_count, COUNT(*) AS delivery_count,
                 ROUND(AVG(t.trip_duration_minutes), 2) AS avg_duration_min,
                 ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed_kmph,
                 ROUND(AVG(t.trip_km), 2) AS avg_distance_km,
                 ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(t.eta_met), 0), 2) AS eta_success_rate
-            FROM trips t
+            FROM {trips_src} t
             JOIN locations lo ON t.origin_id = lo.id
             JOIN locations ld ON t.destination_id = ld.id
             WHERE t.vehicle_id = %s AND t.trip_duration_minutes > 0{tfilter}
@@ -151,10 +161,10 @@ def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consigno
             cur.execute(
                 f"""
                 SELECT avg_duration_min, avg_speed_kmph, avg_distance_km, eta_success_rate, trip_count
-                FROM route_summary
+                FROM {bench_src}
                 WHERE origin = %s AND destination = %s AND {cnr_sum}
                 """,
-                [origin, destination] + cnr_sum_p,
+                bench_p + [origin, destination] + cnr_sum_p,
             )
             bench = cur.fetchone()
             if bench:
@@ -165,11 +175,11 @@ def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consigno
             f"""
             SELECT
                 DATE_FORMAT(t.trip_start, '%%Y-%%m') AS month,
-                COUNT(*) AS trips,
+                COUNT(DISTINCT trip_key) AS trips, COUNT(*) AS deliveries,
                 ROUND(AVG(t.avg_speed_kmph), 2) AS avg_speed,
                 ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(t.eta_met), 0), 2) AS eta_rate,
                 ROUND(SUM(t.trip_km), 2) AS total_km
-            FROM trips t
+            FROM {trips_src} t
             WHERE t.vehicle_id = %s AND t.trip_start IS NOT NULL AND t.trip_duration_minutes > 0{tfilter}
             GROUP BY month
             ORDER BY month DESC
@@ -192,21 +202,26 @@ def get_vehicle_detail(vehicle_id: int, scope: ConsignorScope = Depends(consigno
     }
 
 
-@router.get("/{vehicle_id}/trips")
+@router.get("/{vehicle_id}/trips", description=(
+    "A vehicle's trips, newest first; date_from/date_to (YYYY-MM-DD) filter on departure. "
+    + TRIP_SCOPE_NOTE))
 def get_vehicle_trips(
     vehicle_id: int,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
+    date_from: str = "",
+    date_to: str = "",
+    trip_scope: str = Depends(trip_scope_param),
     scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
     offset = (page - 1) * limit
-    tclause, tparams = base_clause(scope, "cnr_id", alias="t")
-    tfilter = f" AND {tclause}" if tclause else ""
+    tfilter, tparams = trip_filter(scope, date_from, date_to)
+    trips_src = trips_from(trip_scope)
 
     with conn.cursor() as cur:
         cur.execute(
-            f"SELECT COUNT(*) AS cnt FROM trips t WHERE t.vehicle_id = %s{tfilter}",
+            f"SELECT COUNT(*) AS cnt FROM {trips_src} t WHERE t.vehicle_id = %s{tfilter}",
             [vehicle_id] + tparams,
         )
         total = cur.fetchone()["cnt"]
@@ -217,7 +232,7 @@ def get_vehicle_trips(
                    lo.name AS origin_name, ld.name AS destination_name,
                    t.trip_start, t.trip_duration_minutes, t.eta_met,
                    t.avg_speed_kmph, t.trip_km, t.trip_status
-            FROM trips t
+            FROM {trips_src} t
             LEFT JOIN drivers d ON t.driver_id = d.id
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id

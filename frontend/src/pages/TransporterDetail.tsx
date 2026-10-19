@@ -293,11 +293,12 @@ export default function TransporterDetail() {
             <div className="max-h-[320px] overflow-y-auto">
               <MiniTable
                 head={['#', 'Grade', 'Transporter', 'Score', 'Trips', 'On-Time', 'Transit', 'Alerts/trip']}
-                rows={data.peers.map((p, i) => ({
+                rows={data.peers.map((p) => ({
                   onClick: p.name === data.transporter ? undefined : () => navigate(`/transporters/${encodeURIComponent(p.name)}`),
                   highlight: p.name === data.transporter,
                   cells: [
-                    <span className="text-gray-500 text-xs">{i + 1}</span>,
+                    // the scorecard's rank (ties share one; unscored carriers have none) — not the row index
+                    <span className="text-gray-500 text-xs">{p.rank ?? '—'}</span>,
                     <GradePill grade={p.grade} />,
                     <span className={p.name === data.transporter ? 'text-blue-300 font-semibold' : 'text-gray-200'}>{p.name}</span>,
                     <span className="text-gray-200 font-medium">{p.score?.toFixed(1) ?? '—'}</span>,

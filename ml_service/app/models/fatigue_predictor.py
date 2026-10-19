@@ -55,7 +55,7 @@ def fetch_driver_activity_data(conn) -> pd.DataFrame:
                 t.eta_met,
                 t.eta_delay_minutes,
                 HOUR(t.trip_start) AS start_hour
-            FROM trips t
+            FROM (SELECT * FROM trips WHERE trip_scope = 'ZONAL') t
             JOIN drivers d ON t.driver_id = d.id
             WHERE t.trip_duration_minutes IS NOT NULL
               AND t.trip_duration_minutes > 0

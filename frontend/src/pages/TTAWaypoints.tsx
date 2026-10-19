@@ -16,7 +16,8 @@ import { formatNumber, formatDuration, formatDateTime } from '../lib/formatters'
 const getWaypoints = (page: number, search: string, sort: string) =>
   backendApi.get<any>('/tta/waypoints', { params: { page, page_size: 25, search, sort } });
 const getWaypointDetail = (id: number) => backendApi.get<any>(`/tta/waypoints/${id}`);
-const refreshRegistry = () => backendApi.post<any>('/tta/waypoints/refresh', null, { timeout: 300000 });
+const refreshRegistry = (force = false) =>
+  backendApi.post<any>('/tta/waypoints/refresh', null, { params: { force }, timeout: 300000 });
 
 export default function TTAWaypoints() {
   const [page, setPage] = useState(1);
@@ -38,7 +39,17 @@ export default function TTAWaypoints() {
 
   const doRefresh = async () => {
     setRefreshing(true);
-    try { await refreshRegistry(); refetch(); } finally { setRefreshing(false); }
+    try {
+      const r = (await refreshRegistry()).data?.result;
+      // the guard refuses when the GPS behind the stored patterns is no longer stored
+      if (r?.status === 'refused' && window.confirm(
+        `The stored patterns were built from ${formatNumber(r.stored_pings)} GPS pings, and the GPS behind them ` +
+        `is no longer fully stored (${formatNumber(r.available_pings)} pings on hand now). Rebuilding replaces every ` +
+        `stored pattern with one built only from the GPS on hand; the older history cannot be recovered.\n\nRebuild anyway?`)) {
+        await refreshRegistry(true);
+      }
+      refetch();
+    } finally { setRefreshing(false); }
   };
 
   const onSort = (col: string) => { setSort(col); setPage(1); };

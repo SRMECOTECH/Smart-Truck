@@ -3,13 +3,13 @@ from typing import Optional
 from backend.app.core.database import get_db
 from backend.app.core.consignor import (ConsignorScope, consignor_scope, base_clause,
                                         summary_clause)
-from backend.app.core.sql import ZONAL_ONLY_NOTE, date_frags, zonal_trip_scope
+from backend.app.core.sql import LEGACY_DELIVERY_JOIN, TRIP_SCOPE_NOTE, date_frags, trip_scope_param, trips_from
 import math
 
 router = APIRouter(prefix="/trips", tags=["Trips"])
 
 
-@router.get("", description="Paged trip list with filters. " + ZONAL_ONLY_NOTE)
+@router.get("", description="Paged trip list with filters. " + TRIP_SCOPE_NOTE)
 def list_trips(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
@@ -21,7 +21,7 @@ def list_trips(
     eta_met: Optional[bool] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    _zonal=Depends(zonal_trip_scope),
+    trip_scope: str = Depends(trip_scope_param),
     scope: ConsignorScope = Depends(consignor_scope),
     conn=Depends(get_db),
 ):
@@ -66,7 +66,7 @@ def list_trips(
         cur.execute(
             f"""
             SELECT COUNT(*) AS cnt
-            FROM trips t
+            FROM {trips_from(trip_scope)} t
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
             {where_clause}
@@ -77,7 +77,8 @@ def list_trips(
 
         cur.execute(
             f"""
-            SELECT t.id, t.dispatch_entry_no, d.name AS driver_name, v.asset_id,
+            SELECT t.id, t.dispatch_entry_no, t.trip_no, COALESCE(t.trip_seq, 1) AS trip_seq,
+                   d.name AS driver_name, v.asset_id,
                    lo.name AS origin_name, ld.name AS destination_name,
                    t.trip_start,
                    t.ata_in AS trip_end,
@@ -91,20 +92,15 @@ def list_trips(
                    m.s_delivery_status AS delivery_status,
                    t.trip_close_remark AS trip_closed_reason,
                    t.trip_closed_at
-            FROM trips t
+            FROM {trips_from(trip_scope)} t
             LEFT JOIN drivers d ON t.driver_id = d.id
             LEFT JOIN vehicles v ON t.vehicle_id = v.id
             LEFT JOIN locations lo ON t.origin_id = lo.id
             LEFT JOIN locations ld ON t.destination_id = ld.id
-            -- dispatch_entry_no holds the TTA i_trip_no; PK lookup per page row.
-            -- The `> 0` guard is required, not cosmetic: MySQL casts a
-            -- non-numeric dispatch number to 0 (warning, not error), which
-            -- would otherwise attach a stray trip 0's delivery status to it.
-            LEFT JOIN tta_trip_metrics m
-                   ON m.i_trip_no > 0
-                  AND m.i_trip_no = CAST(t.dispatch_entry_no AS UNSIGNED)
+            -- this row's own delivery status (one row per delivery)
+            {LEGACY_DELIVERY_JOIN}
             {where_clause}
-            ORDER BY t.trip_start DESC
+            ORDER BY t.trip_start DESC, t.id DESC
             LIMIT %s OFFSET %s
             """,
             params + [limit, offset],
@@ -124,20 +120,26 @@ def list_trips(
     }
 
 
-@router.get("/stats")
-def get_trip_stats(scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
-    cnr_clause, cnr_params = base_clause(scope, "cnr_id")
-    cnr_filter = f" AND {cnr_clause}" if cnr_clause else ""
+@router.get("/stats", description=(
+    "Trip totals over trips with both a start and an arrival. Optional date_from/date_to "
+    "(YYYY-MM-DD) keep trips departing in that window. " + TRIP_SCOPE_NOTE))
+def get_trip_stats(date_from: str = "", date_to: str = "",
+                   trip_scope: str = Depends(trip_scope_param),
+                   scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
+    frags = [f for f in (base_clause(scope, "cnr_id"), *date_frags("trip_start", date_from, date_to))
+             if f[0]]
+    cnr_filter = "".join(f" AND {c}" for c, _ in frags)
+    cnr_params = [x for _, p in frags for x in p]
     with conn.cursor() as cur:
         cur.execute(f"""
             SELECT
-                COUNT(*) AS total_trips,
+                COUNT(DISTINCT trip_key) AS total_trips, COUNT(*) AS total_deliveries,
                 SUM(CASE WHEN trip_status IN ('C', 'Close') THEN 1 ELSE 0 END) AS completed_trips,
                 SUM(CASE WHEN trip_status NOT IN ('C', 'Close') OR trip_status IS NULL THEN 1 ELSE 0 END) AS active_trips,
                 ROUND(AVG(TIMESTAMPDIFF(MINUTE, trip_start, ata_in)), 2) AS avg_duration_minutes,
                 ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
                 ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(eta_met), 0) * 100, 2) AS eta_success_rate
-            FROM trips
+            FROM {trips_from(trip_scope)} t
             WHERE trip_start IS NOT NULL AND ata_in IS NOT NULL{cnr_filter}
         """, cnr_params)
         row = cur.fetchone()
@@ -191,10 +193,10 @@ def get_trip_detail(trip_id: int, scope: ConsignorScope = Depends(consignor_scop
         waypoints = cur.fetchall()
 
         # Fallback: TTA-ingested trips keep their GPS in tta_trip_gps
-        # (dispatch_entry_no == TTA i_trip_no). Serve it in the same shape,
-        # evenly decimated so the page stays fast.
-        if not waypoints and str(trip.get("dispatch_entry_no", "")).isdigit():
-            tta_no = int(trip["dispatch_entry_no"])
+        # (trips.trip_no == TTA i_trip_no, for every drop). Serve it in the
+        # same shape, evenly decimated so the page stays fast.
+        if not waypoints and trip.get("trip_no"):
+            tta_no = int(trip["trip_no"])
             cur.execute("SELECT COUNT(*) AS cnt FROM tta_trip_gps WHERE i_trip_no = %s", (tta_no,))
             total = cur.fetchone()["cnt"]
             if total:
@@ -256,7 +258,7 @@ def get_trip_detail(trip_id: int, scope: ConsignorScope = Depends(consignor_scop
         if trip.get("driver_id") and origin_name and dest_name:
             cur.execute(
                 f"""
-                SELECT COUNT(*) AS route_trips,
+                SELECT COUNT(DISTINCT trip_key) AS route_trips, COUNT(*) AS route_deliveries,
                        ROUND(AVG(trip_duration_minutes), 2) AS avg_duration_min,
                        ROUND(AVG(avg_speed_kmph), 2) AS avg_speed_kmph,
                        ROUND(SUM(CASE WHEN eta_met = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(eta_met), 0), 2) AS eta_success_rate,

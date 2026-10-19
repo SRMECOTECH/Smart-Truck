@@ -32,6 +32,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from config.settings import settings
 from backend.app.services.trip_metrics import eta_outcome, journey_metrics
 
 logger = logging.getLogger(__name__)
@@ -111,13 +112,22 @@ def clean(val):
     return val
 
 
+_last_fmt = _DATE_FORMATS[0]
+
+
 def parse_dt(val):
+    global _last_fmt
     v = clean(val)
     if v is None or not isinstance(v, str):
         return v if isinstance(v, datetime) else None
-    for fmt in _DATE_FORMATS:
+    # A GPS trail is thousands of stamps in one format (the 3rd in the list):
+    # trying the last format that worked first skips two raised ValueErrors
+    # per ping — 30% of backfill CPU on 2026-10-19.
+    for fmt in (_last_fmt, *_DATE_FORMATS):
         try:
-            return datetime.strptime(v, fmt)
+            dt = datetime.strptime(v, fmt)
+            _last_fmt = fmt
+            return dt
         except ValueError:
             continue
     logger.warning("Unparseable datetime: %r", val)
@@ -565,8 +575,14 @@ def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> dict:
     duration, avg_speed = journey_metrics(trip_start, ata_in, trip_km)
     eta_met, eta_delay = eta_outcome(ata_in, trip_eta, trip_start)
 
+    # One legacy row per DELIVERY (eTrans record). Drop 1 keeps the bare trip
+    # number as its dispatch entry, so every existing link still resolves;
+    # drop n is "<trip_no>-<n>". trip_no ties a trip's drops together.
+    seq = metrics_row.get("i_trip_seq") or 1
     row = {
-        "dispatch_entry_no": str(trip_row["i_trip_no"]),
+        "dispatch_entry_no": (str(trip_row["i_trip_no"]) if seq == 1
+                              else f"{trip_row['i_trip_no']}-{seq}"),
+        "trip_no": trip_row["i_trip_no"],
         "driver_id": driver_id,
         "vehicle_id": vehicle_id,
         "origin_id": origin_id,
@@ -594,6 +610,7 @@ def _sync_legacy_trip(cur, trip_row: dict, metrics_row: dict) -> dict:
         "trip_seq": metrics_row.get("i_trip_seq"),
         "device_id": trip_row["s_device_id"],
         "cnr_id": trip_row["i_cnr_id"],
+        "trip_scope": trip_row.get("s_trip_scope") or "ZONAL",
         "created_by": trip_row["s_created_by"],
     }
     # Capture prior FKs BEFORE the upsert, so a re-sync that MOVES this trip
@@ -651,6 +668,78 @@ def _upsert(cur, table: str, row: dict, key: str):
         f"ON DUPLICATE KEY UPDATE {updates}"
     )
     cur.execute(sql, [row[c] for c in cols])
+
+
+LEG_TRIP_COLS = ("i_trip_no", "s_trip_scope", "s_shipment_id", "s_invoice", "s_cne_name",
+                 "s_dest_node_name", "dt_booking", "dt_trip_start", "dt_trip_eta", "dt_trip_ata",
+                 "dt_trip_end", "s_close_reason")
+LEG_METRIC_COLS = ("s_store_entry_no", "i_cne_pin", "dt_ata_out", "dt_delivery", "s_delivery_status",
+                   "i_delivery_delta_min", "i_transit_time_min", "i_detention_min", "i_moving_time_min",
+                   "i_stoppage_time_min", "i_plant_vivo_min", "i_speed_violation",
+                   "d_distance_travelled_km", "d_uptime_pct")
+
+
+def _upsert_leg(cur, trip_row: dict, metrics_row: dict) -> None:
+    """One tta_trip_legs row per delivery (trip_seq; 1 when the feed sends none).
+    Never fails the trip: the trip tables are the system of record."""
+    row = {c: trip_row.get(c) for c in LEG_TRIP_COLS}
+    row.update({c: metrics_row.get(c) for c in LEG_METRIC_COLS})
+    row["i_trip_seq"] = metrics_row.get("i_trip_seq") or 1
+    try:
+        _upsert(cur, "tta_trip_legs", row, key="i_trip_no")
+    except Exception:
+        logger.exception("Leg upsert failed for trip %s (trip rows unaffected)", row["i_trip_no"])
+
+
+HEADER_BOOKING_RULES = ("earliest", "first", "last")
+HEADER_CLOSE_RULES = ("latest", "first", "last")
+
+
+def pick_header_legs(legs: list[dict], booking_rule: str, close_rule: str):
+    """(booking_leg, close_leg) for a trip, per the configured rules.
+
+    `legs` are tta_trip_legs rows of ONE trip. first/last order by trip_seq;
+    earliest/latest compare the timestamps and ignore legs that lack one,
+    falling back to the last delivery if none has it. An unknown rule falls
+    back to the default rather than failing ingestion.
+    """
+    by_seq = sorted(legs, key=lambda r: r["i_trip_seq"])
+
+    def pick(rule, col, extreme):
+        if rule == "first":
+            return by_seq[0]
+        if rule == "last":
+            return by_seq[-1]
+        dated = [r for r in by_seq if r.get(col) is not None]
+        return extreme(dated, key=lambda r: r[col]) if dated else by_seq[-1]
+
+    booking = booking_rule if booking_rule in HEADER_BOOKING_RULES else "earliest"
+    close = close_rule if close_rule in HEADER_CLOSE_RULES else "latest"
+    return pick(booking, "dt_booking", min), pick(close, "dt_trip_end", max)
+
+
+def apply_trip_header_rule(cur, trip_no: int) -> bool:
+    """Set a multi-drop trip's booking / closing / close reason from its legs.
+
+    Without this the header was whichever delivery the feed sent last.
+    Single-delivery trips are left alone (nothing to choose).
+    Returns True when the trip had more than one leg.
+    """
+    cur.execute("SELECT i_trip_seq, dt_booking, dt_trip_end, s_close_reason "
+                "FROM tta_trip_legs WHERE i_trip_no = %s", (trip_no,))
+    legs = cur.fetchall()
+    if len(legs) < 2:
+        return False
+    b, c = pick_header_legs(legs, settings.TRIP_HEADER_BOOKING, settings.TRIP_HEADER_CLOSE)
+    # COALESCE: legs stored before dt_booking / s_close_reason existed carry
+    # NULL there; never overwrite a real header value with a missing one.
+    cur.execute("UPDATE tta_trips SET dt_booking = COALESCE(%s, dt_booking), "
+                "dt_trip_end = COALESCE(%s, dt_trip_end), "
+                "s_close_reason = COALESCE(%s, s_close_reason) WHERE i_trip_no = %s",
+                (b["dt_booking"], c["dt_trip_end"], c["s_close_reason"], trip_no))
+    # The legacy `trips` mirror is one row per delivery, each carrying its own
+    # closing stamp and reason, so there is no trip header to set there.
+    return True
 
 
 def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = True) -> dict:
@@ -717,6 +806,10 @@ def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = Tr
                 metrics_row = map_metrics_row(block["trip"], trip_no)
                 _upsert(cur, "tta_trip_metrics", metrics_row, key="i_trip_no")
 
+                # 3b. The delivery leg. A multi-drop trip arrives as one row per
+                #     leg; the two upserts above keep only the last, this keeps all.
+                _upsert_leg(cur, trip_row, metrics_row)
+
                 # 4. Legacy sync — the trip shows up in Trips/Routes/Drivers
                 #    exactly like the Excel/CSV migration path
                 try:
@@ -735,6 +828,16 @@ def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = Tr
                 except Exception as e:
                     summary["errors"].append(f"Legacy sync failed for trip {trip_no}: {e}")
                     logger.exception("Legacy sync failed for trip %s", trip_no)
+
+                # 4b. Multi-drop header: booking / closing / close reason from
+                #     the configured delivery, not whichever one arrived last.
+                #     After step 4, which writes the last delivery's values
+                #     into the legacy mirror.
+                try:
+                    apply_trip_header_rule(cur, trip_no)
+                except Exception as e:
+                    summary["errors"].append(f"Header rule failed for trip {trip_no}: {e}")
+                    logger.exception("Header rule failed for trip %s", trip_no)
 
                 # 5. GPS pings — batched INSERT IGNORE (re-upload safe)
                 gps_rows = [r for r in (map_gps_row(p, trip_no) for p in block["gps"]) if r]

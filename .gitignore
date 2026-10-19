@@ -97,3 +97,8 @@ driver-analysis/
 route-analysis/
 MCP/Local-MCP-Math-Server/
 MCP/Youtube-MCP-client/
+
+# local artefacts
+.env.bak*
+logs/
+graphify-out/

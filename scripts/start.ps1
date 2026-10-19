@@ -66,6 +66,21 @@ $FePort  = Get-EnvPort 'FRONTEND_PORT' '5175'
 
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
+# --- Refuse to start a second copy --------------------------------------------
+# uvicorn binds with SO_REUSEADDR, so on Windows a second backend starts fine on
+# a port that is already taken, and both run their schedulers. That happened on
+# 2026-10-18 (one copy left over from the day before). Stop the old one first.
+$busy = @()
+foreach ($p in @($ApiPort, $MlPort, $FePort)) {
+    $l = @(Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue)
+    if ($l) { $busy += ("{0} (pid {1})" -f $p, (($l | Select-Object -ExpandProperty OwningProcess) -join ',')) }
+}
+if ($busy) {
+    Write-Host ("Already running on port(s): {0}" -f ($busy -join ', ')) -ForegroundColor Red
+    Write-Host 'Run ./scripts/stop.ps1 first, then start again.' -ForegroundColor Red
+    exit 1
+}
+
 # --- Python virtualenv -------------------------------------------------------
 if (-not (Test-Path $VenvPy)) {
     Write-Step 'Creating Python virtualenv (.venv)'

@@ -32,13 +32,13 @@ interface Props {
 export default function PartnerProfile({ detail, partner }: Props) {
   const navigate = useNavigate();
   const k = detail.kpis;
-  // The cards come from `trips`, which holds ZONAL trips only, so the drill must
-  // too. A consignor is keyed by id (its master name is one plant, not all of
+  // The drill reads the same feed as the cards: the app-wide Zonal/Local filter
+  // adds trip_scope to both requests. A consignor is keyed by id (its master name is one plant, not all of
   // its trips); a consignee by name.
   const drill = useKpiDrill(
     partner.type === 'consignor' && partner.id != null
-      ? { trip_scopes: 'ZONAL', [CONSIGNOR_PARAM]: String(partner.id) }
-      : { trip_scopes: 'ZONAL' },
+      ? { [CONSIGNOR_PARAM]: String(partner.id) }
+      : {},
     partner.type === 'consignor' && partner.id != null ? undefined : { type: partner.type, id: partner.name });
 
   const delivery = detail.delivery.map(d => ({

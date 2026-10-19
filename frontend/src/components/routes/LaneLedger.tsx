@@ -45,7 +45,7 @@ export default function LaneLedger({ params, view, onClose }: {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={onClose}>
+    <div className="fixed inset-0 z-[2000] flex justify-end bg-black/50" onClick={onClose}>
       <div className="w-full max-w-5xl h-full bg-gray-950 border-l border-gray-800 flex flex-col" onClick={e => e.stopPropagation()}>
         <div className="px-5 py-4 border-b border-gray-800 flex items-start justify-between gap-4">
           <div>

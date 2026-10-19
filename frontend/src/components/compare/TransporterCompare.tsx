@@ -83,7 +83,7 @@ const METRICS: MetricDef[] = [
 
   { label: 'Avg transit', group: 'Time & speed', kpi: 'analytics.avg_transit_hours', fmt: c => hrs(c.kpis.avg_transit_hours), val: c => n(c.kpis.avg_transit_hours), better: 'low', fleet: f => hrs(f.median_transit_hours) },
   { label: 'Median transit', group: 'Time & speed', kpi: 'analytics.median_transit_hours', fmt: c => hrs(c.kpis.median_transit_hours), val: c => n(c.kpis.median_transit_hours), better: 'low' },
-  { label: 'Detention at plant', group: 'Time & speed', kpi: 'analytics.avg_detention_hours', fmt: c => hrs(c.kpis.avg_detention_hours), val: c => n(c.kpis.avg_detention_hours), better: 'low', fleet: f => hrs(f.median_detention_hours) },
+  { label: 'Detention at destination', group: 'Time & speed', kpi: 'analytics.avg_detention_hours', fmt: c => hrs(c.kpis.avg_detention_hours), val: c => n(c.kpis.avg_detention_hours), better: 'low', fleet: f => hrs(f.median_detention_hours) },
   { label: 'Plant-to-VIVO', group: 'Time & speed', kpi: 'analytics.avg_plant_vivo_hours', fmt: c => hrs(c.kpis.avg_plant_vivo_hours), val: c => n(c.kpis.avg_plant_vivo_hours), better: 'low' },
   { label: 'Dispatch lead', group: 'Time & speed', kpi: 'analytics.avg_dispatch_lead_hours', fmt: c => hrs(c.kpis.avg_dispatch_lead_hours), val: c => n(c.kpis.avg_dispatch_lead_hours), better: 'low', fleet: f => hrs(f.median_dispatch_lead_hours) },
   { label: 'Avg trip distance', group: 'Time & speed', kpi: 'analytics.avg_km_per_trip', fmt: c => formatDistance(c.kpis.avg_distance_km), hint: 'Context, not a score — it explains transit-hour gaps between carriers.' },

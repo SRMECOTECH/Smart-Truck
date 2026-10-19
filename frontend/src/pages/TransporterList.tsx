@@ -240,6 +240,8 @@ export default function TransporterList() {
               { key: 'avg_detention_hours', label: 'Detention', sortable: true, render: r => hrs(r.avg_detention_hours) },
               { key: 'violations_per_trip', label: 'Alerts/trip', sortable: true },
               { key: 'avg_gps_uptime', label: 'GPS %', sortable: true, render: r => formatPercent(r.avg_gps_uptime) },
+              { key: 'gps_compliance_pct', label: 'GPS compliance', sortable: true, render: r => (
+                  <span title={`${r.gps_trips_measured} trips with a GPS uptime reading; compliant = uptime 90%+`}>{formatPercent(r.gps_compliance_pct)}</span>) },
               { key: 'total_km', label: 'Distance', sortable: true, render: r => formatDistance(r.total_km) },
               { key: 'vehicles', label: 'Vehicles', sortable: true },
               { key: 'destinations', label: 'Dests', sortable: true },

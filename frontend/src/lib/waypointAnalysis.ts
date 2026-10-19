@@ -74,7 +74,9 @@ const NIGHT_HOURS = [22, 23, 0, 1, 2, 3, 4, 5];
 function sum(a: number[]): number { return a.reduce((s, n) => s + (Number(n) || 0), 0); }
 
 /** Detain threshold: a visit counts as "detained" if it stood ≥30 min AND ≥15%
- *  of the waypoint's total standstill — otherwise it just passed through. */
+ *  of `totalStopped` — the caller passes the stopped minutes summed over the
+ *  listed visits, not the waypoint's stored standstill — otherwise it just
+ *  passed through. */
 function splitVisits(visits: WaypointVisit[], totalStopped: number) {
   const floor = Math.max(30, totalStopped * 0.15);
   const detained: WaypointVisit[] = [];

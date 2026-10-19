@@ -47,7 +47,9 @@ def test_device_that_never_checks_in_is_not_counted_as_dark():
 def _halt(trip, vehicle, minutes, lat, lng, progress=50, carrier="A"):
     return {"i_trip_no": trip, "s_asset_id": vehicle, "transporter": carrier, "d_duration_min": float(minutes),
             "d_lat": lat, "d_long": lng, "progress_pct": float(progress),
-            "dt_start": DEPT + timedelta(hours=progress * 0.4), "halt_type": "Halt"}
+            "dt_start": DEPT + timedelta(hours=progress * 0.4), "halt_type": "Halt",
+            "dt_end": DEPT + timedelta(hours=progress * 0.4, minutes=minutes), "i_ping_count": 12,
+            "i_spread_m": 40, "d_max_gap_min": 5.0, "s_wpnt": "X", "i_wpnt_mt": 9000}
 
 
 def test_suspicious_stop_rule_keeps_only_lonely_long_stops_on_busy_roads(monkeypatch):

@@ -665,15 +665,20 @@ def migrate_waypoint_excel(conn, excel_path: str) -> dict:
 # Each entry: (table, insert_cols, select_exprs, from_join, base_where, group_dims)
 # {cnr} in select_exprs is the consignor expression; group dims get cnr appended
 # on the per-consignor pass.
+# Stored summaries are ZONAL: they are what a page shows by default, and the
+# numbers must not move now that local trips are mirrored into `trips` too.
+# Other scopes are built live (live_summary). See core.sql.trips_from.
+from backend.app.core.sql import trips_from  # noqa: E402
+_ZT = trips_from("ZONAL")
 SUMMARY_BASE_WHERE = ("t.eta_data_status = 'available' "
                       "AND t.trip_duration_minutes IS NOT NULL AND t.trip_duration_minutes > 0")
 SUMMARIES = [
     (
         "driver_summary",
-        "driver_id, driver_name, driver_mobile, total_trips, eta_met_count, "
+        "driver_id, driver_name, driver_mobile, total_trips, total_deliveries, eta_met_count, "
         "eta_known_count, eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
         "avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, avg_eta_delay_min, cnr_id",
-        "d.id, d.name, d.mobile1, COUNT(*), "
+        "d.id, d.name, d.mobile1, COUNT(DISTINCT t.trip_key), COUNT(*), "
         "SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END), "
         # Denominator of the rate below: trips with a KNOWN outcome.
         "COUNT(t.eta_met), "
@@ -682,41 +687,41 @@ SUMMARIES = [
         "ROUND(MIN(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
         "COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km), 2), "
         "ROUND(AVG(t.trip_km), 2), ROUND(AVG(t.eta_delay_minutes), 2)",
-        "FROM trips t JOIN drivers d ON t.driver_id = d.id",
+        f"FROM {_ZT} t JOIN drivers d ON t.driver_id = d.id",
         SUMMARY_BASE_WHERE,
         "d.id, d.name, d.mobile1",
     ),
     (
         "route_summary",
-        "origin, destination, route_name, trip_count, "
+        "origin, destination, route_name, trip_count, delivery_count, "
         "avg_duration_min, avg_speed_kmph, eta_success_rate, avg_distance_km, cnr_id",
-        "lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(*), "
+        "lo.name, ld.name, CONCAT(lo.name, ' -> ', ld.name), COUNT(DISTINCT t.trip_key), COUNT(*), "
         "ROUND(AVG(t.trip_duration_minutes), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
         "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
         "ROUND(AVG(t.trip_km), 2)",
-        "FROM trips t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id",
+        f"FROM {_ZT} t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id",
         SUMMARY_BASE_WHERE,
         "lo.name, ld.name",
     ),
     (
         "vehicle_summary",
-        "vehicle_id, asset_id, asset_type, total_trips, drivers_used, "
+        "vehicle_id, asset_id, asset_type, total_trips, total_deliveries, drivers_used, "
         "avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate, cnr_id",
-        "v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id), "
+        "v.id, v.asset_id, v.asset_type, COUNT(DISTINCT t.trip_key), COUNT(*), COUNT(DISTINCT t.driver_id), "
         "ROUND(AVG(t.avg_speed_kmph), 2), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.trip_km), 2), "
         "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)",
-        "FROM trips t JOIN vehicles v ON t.vehicle_id = v.id",
+        f"FROM {_ZT} t JOIN vehicles v ON t.vehicle_id = v.id",
         SUMMARY_BASE_WHERE,
         "v.id, v.asset_id, v.asset_type",
     ),
     (
         "daily_fleet_stats",
-        "stat_date, total_trips, total_distance_km, avg_speed, "
+        "stat_date, total_trips, total_deliveries, total_distance_km, avg_speed, "
         "eta_success_rate, active_drivers, active_vehicles, cnr_id",
-        "DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
+        "DATE(t.trip_start), COUNT(DISTINCT t.trip_key), COUNT(*), ROUND(SUM(t.trip_km), 2), ROUND(AVG(t.avg_speed_kmph), 2), "
         "ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2), "
         "COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)",
-        "FROM trips t",
+        f"FROM {_ZT} t",
         "t.trip_start IS NOT NULL AND t.eta_data_status = 'available' "
         "AND t.trip_duration_minutes IS NOT NULL",
         "DATE(t.trip_start)",
@@ -724,7 +729,8 @@ SUMMARIES = [
 ]
 
 
-def live_summary(table: str, cnr_value: int, trip_where: str = "", params=None) -> tuple[str, list]:
+def live_summary(table: str, cnr_value: int, trip_where: str = "", params=None,
+                 trip_scope: str = "ZONAL") -> tuple[str, list]:
     """One summary table computed live, as a derived table with the stored
     table's name and columns, so a query written for the stored table runs on it
     unchanged: ``FROM {sql}``. Same rules as refresh_all_summaries (one source),
@@ -732,6 +738,7 @@ def live_summary(table: str, cnr_value: int, trip_where: str = "", params=None) 
     `cnr_value` fills cnr_id (0 = rollup) — the caller filters the trips."""
     cols, exprs, from_join, base_where, dims = next(
         (c, e, f, b, d) for t, c, e, f, b, d in SUMMARIES if t == table)
+    from_join = from_join.replace(f"FROM {_ZT} t", f"FROM {trips_from(trip_scope)} t", 1)
     if table == "route_summary":
         # stored rows carry an id and a refresh stamp; keep the lane's id stable
         exprs = ("(SELECT rs.id FROM route_summary rs WHERE rs.origin = lo.name "
@@ -743,21 +750,23 @@ def live_summary(table: str, cnr_value: int, trip_where: str = "", params=None) 
     return sql, [cnr_value] + list(params or [])
 
 
-def summary_source(table: str, scope, date_from: str = "", date_to: str = "") -> tuple[str, list]:
+def summary_source(table: str, scope, date_from: str = "", date_to: str = "",
+                   trip_scope: str = "ZONAL") -> tuple[str, list]:
     """What a summary endpoint reads FROM: the stored table when no window is
     asked for (unchanged behaviour), else the same summary built live over the
     trips that departed in [date_from, date_to] within the consignor scope."""
-    if not (date_from or date_to):
+    if not (date_from or date_to) and trip_scope == "ZONAL":
         return table, []
     from backend.app.core.consignor import base_clause
     from backend.app.core.sql import date_frags
     frags = [base_clause(scope, "cnr_id", "t"), *date_frags("t.trip_start", date_from, date_to)]
     where = " AND ".join(c for c, _ in frags if c)
-    return live_summary(table, scope.summary_id, where, [x for c, p in frags if c for x in p])
+    return live_summary(table, scope.summary_id, where, [x for c, p in frags if c for x in p],
+                        trip_scope)
 
 
 def all_trip_counts(conn, scope, key: str, values: list, date_from: str = "",
-                    date_to: str = "") -> dict:
+                    date_to: str = "", trip_scope: str = "ZONAL") -> dict:
     """Every trip per driver_id / vehicle_id / (origin, destination) lane, same
     scope and window — the summaries' trip counts keep only trips with ETA data
     (SUMMARY_BASE_WHERE), so this is the plain "how many trips" next to them."""
@@ -778,7 +787,8 @@ def all_trip_counts(conn, scope, key: str, values: list, date_from: str = "",
     where, params = and_where(frag, base_clause(scope, "cnr_id", "t"),
                               *date_frags("t.trip_start", date_from, date_to))
     with conn.cursor() as cur:
-        cur.execute(f"SELECT {sel}, COUNT(*) AS n FROM trips t {join} {where} GROUP BY {grp}", params)
+        cur.execute(f"SELECT {sel}, COUNT(DISTINCT t.trip_key) AS n FROM {trips_from(trip_scope)} t {join} {where} "
+                    f"GROUP BY {grp}", params)
         rows = cur.fetchall()
     if key == "route":
         return {(r["o"], r["d"]): r["n"] for r in rows}
@@ -816,13 +826,13 @@ def refresh_all_summaries(conn) -> dict:
     # Route time patterns
     with conn.cursor() as cur:
         cur.execute("DELETE FROM route_time_patterns")
-        cur.execute("""
+        cur.execute(f"""
             INSERT INTO route_time_patterns (origin, destination, hour_of_day, day_of_week,
                                              avg_duration, trip_count, eta_success_rate)
             SELECT lo.name, ld.name, HOUR(t.trip_start), DAYOFWEEK(t.trip_start),
                    ROUND(AVG(t.trip_duration_minutes), 2), COUNT(*),
                    ROUND(SUM(CASE WHEN t.eta_met = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(t.eta_met), 0) * 100, 2)
-            FROM trips t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id
+            FROM {_ZT} t JOIN locations lo ON t.origin_id = lo.id JOIN locations ld ON t.destination_id = ld.id
             WHERE t.trip_start IS NOT NULL
               AND t.trip_duration_minutes IS NOT NULL
               AND t.eta_data_status = 'available'
@@ -869,11 +879,11 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
     # ---- driver_summary (PK: driver_id, cnr_id) ----
     if driver_ids:
         ph = ",".join(["%s"] * len(driver_ids))
-        cols = ("driver_id, driver_name, driver_mobile, total_trips, eta_met_count, "
+        cols = ("driver_id, driver_name, driver_mobile, total_trips, total_deliveries, eta_met_count, "
                 "eta_known_count, eta_success_rate, avg_duration_min, max_duration_min, min_duration_min, "
                 "avg_speed_kmph, vehicles_used, total_distance_km, avg_distance_km, "
                 "avg_eta_delay_min, cnr_id")
-        exprs = ("d.id, d.name, d.mobile1, COUNT(*), "
+        exprs = ("d.id, d.name, d.mobile1, COUNT(DISTINCT t.trip_key), COUNT(*), "
                  "SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END), "
                  "COUNT(t.eta_met), "
                  "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2), "
@@ -881,7 +891,7 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
                  "ROUND(MIN(t.trip_duration_minutes),2), ROUND(AVG(t.avg_speed_kmph),2), "
                  "COUNT(DISTINCT t.vehicle_id), ROUND(SUM(t.trip_km),2), "
                  "ROUND(AVG(t.trip_km),2), ROUND(AVG(t.eta_delay_minutes),2)")
-        join = "FROM trips t JOIN drivers d ON t.driver_id=d.id"
+        join = f"FROM {_ZT} t JOIN drivers d ON t.driver_id=d.id"
         with conn.cursor() as cur:
             cur.execute(f"DELETE FROM driver_summary WHERE driver_id IN ({ph})", driver_ids)
             cur.execute(f"INSERT INTO driver_summary ({cols}) SELECT {exprs}, 0 {join} "
@@ -896,12 +906,12 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
     # ---- vehicle_summary (PK: vehicle_id, cnr_id) ----
     if vehicle_ids:
         ph = ",".join(["%s"] * len(vehicle_ids))
-        cols = ("vehicle_id, asset_id, asset_type, total_trips, drivers_used, "
+        cols = ("vehicle_id, asset_id, asset_type, total_trips, total_deliveries, drivers_used, "
                 "avg_speed_kmph, total_distance_km, avg_distance_km, eta_success_rate, cnr_id")
-        exprs = ("v.id, v.asset_id, v.asset_type, COUNT(*), COUNT(DISTINCT t.driver_id), "
+        exprs = ("v.id, v.asset_id, v.asset_type, COUNT(DISTINCT t.trip_key), COUNT(*), COUNT(DISTINCT t.driver_id), "
                  "ROUND(AVG(t.avg_speed_kmph),2), ROUND(SUM(t.trip_km),2), ROUND(AVG(t.trip_km),2), "
                  "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2)")
-        join = "FROM trips t JOIN vehicles v ON t.vehicle_id=v.id"
+        join = f"FROM {_ZT} t JOIN vehicles v ON t.vehicle_id=v.id"
         with conn.cursor() as cur:
             cur.execute(f"DELETE FROM vehicle_summary WHERE vehicle_id IN ({ph})", vehicle_ids)
             cur.execute(f"INSERT INTO vehicle_summary ({cols}) SELECT {exprs}, 0 {join} "
@@ -917,11 +927,11 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
     if routes:
         pair_ph = ",".join(["(%s,%s)"] * len(routes))
         flat = [x for pair in routes for x in pair]
-        join = ("FROM trips t JOIN locations lo ON t.origin_id=lo.id "
+        join = (f"FROM {_ZT} t JOIN locations lo ON t.origin_id=lo.id "
                 "JOIN locations ld ON t.destination_id=ld.id")
-        rs_cols = ("origin, destination, route_name, trip_count, avg_duration_min, "
+        rs_cols = ("origin, destination, route_name, trip_count, delivery_count, avg_duration_min, "
                    "avg_speed_kmph, eta_success_rate, avg_distance_km, cnr_id")
-        rs_exprs = ("lo.name, ld.name, CONCAT(lo.name,' -> ',ld.name), COUNT(*), "
+        rs_exprs = ("lo.name, ld.name, CONCAT(lo.name,' -> ',ld.name), COUNT(DISTINCT t.trip_key), COUNT(*), "
                     "ROUND(AVG(t.trip_duration_minutes),2), ROUND(AVG(t.avg_speed_kmph),2), "
                     "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2), "
                     "ROUND(AVG(t.trip_km),2)")
@@ -958,19 +968,19 @@ def refresh_summaries_incremental(conn, affected: dict) -> dict:
     # ---- daily_fleet_stats (PK: stat_date, cnr_id) ----
     if dates:
         ph = ",".join(["%s"] * len(dates))
-        cols = ("stat_date, total_trips, total_distance_km, avg_speed, eta_success_rate, "
+        cols = ("stat_date, total_trips, total_deliveries, total_distance_km, avg_speed, eta_success_rate, "
                 "active_drivers, active_vehicles, cnr_id")
-        exprs = ("DATE(t.trip_start), COUNT(*), ROUND(SUM(t.trip_km),2), ROUND(AVG(t.avg_speed_kmph),2), "
+        exprs = ("DATE(t.trip_start), COUNT(DISTINCT t.trip_key), COUNT(*), ROUND(SUM(t.trip_km),2), ROUND(AVG(t.avg_speed_kmph),2), "
                  "ROUND(SUM(CASE WHEN t.eta_met=1 THEN 1 ELSE 0 END)/NULLIF(COUNT(t.eta_met),0)*100,2), "
                  "COUNT(DISTINCT t.driver_id), COUNT(DISTINCT t.vehicle_id)")
         where = ("t.trip_start IS NOT NULL AND t.eta_data_status='available' "
                  "AND t.trip_duration_minutes IS NOT NULL")
         with conn.cursor() as cur:
             cur.execute(f"DELETE FROM daily_fleet_stats WHERE stat_date IN ({ph})", dates)
-            cur.execute(f"INSERT INTO daily_fleet_stats ({cols}) SELECT {exprs}, 0 FROM trips t "
+            cur.execute(f"INSERT INTO daily_fleet_stats ({cols}) SELECT {exprs}, 0 FROM {_ZT} t "
                         f"WHERE {where} AND DATE(t.trip_start) IN ({ph}) GROUP BY DATE(t.trip_start)", dates)
             n = cur.rowcount
-            cur.execute(f"INSERT INTO daily_fleet_stats ({cols}) SELECT {exprs}, t.cnr_id FROM trips t "
+            cur.execute(f"INSERT INTO daily_fleet_stats ({cols}) SELECT {exprs}, t.cnr_id FROM {_ZT} t "
                         f"WHERE {where} AND t.cnr_id IS NOT NULL AND DATE(t.trip_start) IN ({ph}) "
                         f"GROUP BY DATE(t.trip_start), t.cnr_id", dates)
             results["daily_fleet_stats"] = n + cur.rowcount

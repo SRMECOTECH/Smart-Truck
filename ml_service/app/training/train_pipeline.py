@@ -399,7 +399,7 @@ def check_readiness() -> dict:
             # Specific checks
             cur.execute("""
                 SELECT COUNT(*) AS cnt FROM trips
-                WHERE trip_duration_minutes IS NOT NULL AND trip_duration_minutes > 0
+                WHERE trip_scope = 'ZONAL' AND trip_duration_minutes IS NOT NULL AND trip_duration_minutes > 0
             """)
             checks["trips_with_duration"] = cur.fetchone()["cnt"]
 

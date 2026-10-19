@@ -22,6 +22,7 @@ export default function VehicleList() {
     { key: 'asset_id', label: 'Asset ID' },
     { key: 'asset_type', label: 'Type' },
     { key: 'total_trips', label: 'Total Trips', sortable: true, render: (r: VehicleSummaryRow) => formatNumber(r.total_trips) },
+    { key: 'total_deliveries', label: 'Deliveries', sortable: true, render: (r: VehicleSummaryRow) => formatNumber(r.total_deliveries) },
     { key: 'drivers_used', label: 'Drivers', render: (r: VehicleSummaryRow) => formatNumber(r.drivers_used) },
     { key: 'avg_speed_kmph', label: 'Avg Speed', sortable: true, render: (r: VehicleSummaryRow) => formatSpeed(r.avg_speed_kmph) },
     { key: 'total_distance_km', label: 'Total Distance', sortable: true, render: (r: VehicleSummaryRow) => formatDistance(r.total_distance_km) },

@@ -17,12 +17,13 @@ const SEV_STYLES: Record<string, string> = {
 };
 
 const FEATURES = [
-  { name: 'Duration Ratio', description: 'Trip duration vs route average ratio', importance: 'high' as const },
-  { name: 'Speed Ratio', description: 'Average speed vs route average', importance: 'high' as const },
-  { name: 'Distance Ratio', description: 'Trip distance vs route average', importance: 'medium' as const },
-  { name: 'Time Pattern', description: 'Deviation from time-of-day norms', importance: 'medium' as const },
-  { name: 'Isolation Score', description: 'IsolationForest anomaly score', importance: 'high' as const },
-  { name: 'Route History', description: 'Comparison with historical trip data', importance: 'medium' as const },
+  // The six columns in ml_service/app/models/anomaly_detector.py ANOMALY_FEATURE_COLS.
+  { name: 'trip_duration_minutes', description: 'Trip duration in minutes', importance: 'high' as const },
+  { name: 'eta_delay_minutes', description: 'ETA delay in minutes (missing = 0)', importance: 'high' as const },
+  { name: 'duration_ratio', description: 'Duration ÷ lane average duration (1.0 if no lane average)', importance: 'high' as const },
+  { name: 'delay_ratio', description: 'Delay ÷ lane average duration', importance: 'medium' as const },
+  { name: 'hour_deviation', description: "Start hour's distance from midnight (0-12)", importance: 'medium' as const },
+  { name: 'is_night_trip', description: 'Starts 22:00-05:59', importance: 'low' as const },
 ];
 
 export default function AnomalyScanner() {
@@ -46,7 +47,7 @@ export default function AnomalyScanner() {
     <PageContainer title="">
       <ModelPageHeader
         title="Anomaly Scanner"
-        subtitle="Batch-scan recent trips to detect unusual patterns — extreme durations, impossible speeds, or route deviations. Auto-creates alerts for operations review."
+        subtitle="Batch-scan recent trips for unusual duration, delay and start time compared with their lane. Auto-creates alerts for operations review."
         icon={AlertTriangle} iconColor="text-amber-400"
         gradientFrom="from-amber-600/20" gradientTo="to-orange-600/20" accentBorder="border-amber-500/30"
       />
@@ -57,19 +58,23 @@ export default function AnomalyScanner() {
             <InfoCard title="How It Works" icon={BookOpen} iconColor="text-amber-400" defaultOpen={true}>
               <p className="mt-2">The anomaly scanner uses <strong className="text-gray-300">Isolation Forest</strong> to identify trips that deviate significantly from normal patterns:</p>
               <ol className="list-decimal list-inside space-y-1 mt-2">
-                <li>Scans all completed trips in the selected time window</li>
+                <li>Scans Zonal trips started in the selected window that have a duration and ETA data and no anomaly alert yet</li>
                 <li>Compares each trip against route-specific averages</li>
                 <li>Assigns an anomaly score (0-1, higher = more unusual)</li>
                 <li>Creates alerts for anomalous trips, categorized by severity</li>
               </ol>
             </InfoCard>
             <InfoCard title="What Gets Flagged" icon={HelpCircle} iconColor="text-red-400">
+              <p className="mt-2">There are no fixed rules. The model scores each trip on six values and flags the ones it finds most unusual (it was trained to treat about 5% of trips as outliers):</p>
               <ul className="space-y-2 mt-2">
-                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" /><span>Duration <strong className="text-gray-300">3x+ route average</strong> — unusually long trip</span></li>
-                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" /><span>Speed <strong className="text-gray-300">{'>'} 100 km/h</strong> or near-zero — data error or unsafe driving</span></li>
-                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Distance <strong className="text-gray-300">{'>'} 2x route avg</strong> — possible detour or GPS error</span></li>
-                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span>Trips arriving <strong className="text-gray-300">before they started</strong> — time-travel anomaly</span></li>
+                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Trip duration</strong> (minutes)</span></li>
+                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">ETA delay</strong> (minutes; missing counts as 0)</span></li>
+                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Duration ÷ lane average</strong> (1.0 when the lane has no average)</span></li>
+                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Delay ÷ lane average duration</strong></span></li>
+                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Start hour's distance from midnight</strong> (0-12)</span></li>
+                <li className="flex gap-2"><Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" /><span><strong className="text-gray-300">Night start</strong> (22:00-05:59)</span></li>
               </ul>
+              <p className="mt-2 text-[13px] text-gray-500">Severity: score 0.85+ high, 0.70+ medium, below that low.</p>
             </InfoCard>
           </div>
 
@@ -141,11 +146,11 @@ export default function AnomalyScanner() {
                       <div key={i} className={`px-4 py-3 animate-fade-in stagger-${Math.min(i + 1, 9)}`}>
                         <div className="flex items-start justify-between mb-1">
                           <div>
-                            <span className="text-sm font-medium text-white">{a.dispatch_entry_no || `Trip #${a.trip_id}`}</span>
+                            <span className="text-sm font-medium text-white">{a.dispatch_entry_no ? `Trip ${a.dispatch_entry_no}` : `Trip id ${a.trip_id} (internal)`}</span>
                             <span className="text-xs text-gray-500 ml-2">{a.driver_name}</span>
                           </div>
                           <Badge label={`Score: ${(a.anomaly_score * 100).toFixed(0)}%`}
-                            variant={a.anomaly_score >= 0.9 ? 'danger' : a.anomaly_score >= 0.7 ? 'warning' : 'info'} />
+                            variant={a.anomaly_score >= 0.85 ? 'danger' : a.anomaly_score >= 0.7 ? 'warning' : 'info'} />
                         </div>
                         <p className="text-xs text-gray-400">{a.route}</p>
                         <div className="flex gap-4 mt-1 text-[11px] text-gray-500">
