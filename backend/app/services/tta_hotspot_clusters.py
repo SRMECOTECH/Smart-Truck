@@ -199,36 +199,28 @@ class _SpatialGrid:
 # ============================================
 
 def refresh_facility_anchors(conn) -> dict:
-    """Learn plant/consignee coordinates from the ping trail.
+    """Learn plant/consignee coordinates from each trip's first/last GPS point.
 
     A trip's first ping is at its origin and its last ping is at its
     destination. Median those across every trip sharing a node name and the
     facility's position falls out — the feed itself never provides it.
     """
+    # First/last ping per trip come from gps_trip_summary (saved at ingest), so
+    # anchors keep every trip after its raw pings are purged — and it is one
+    # query instead of two ping lookups per trip.
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT i_trip_no, s_org_node_name, s_dest_node_name
-               FROM tta_trips WHERE i_gps_ping_count > 0"""
+            """SELECT t.s_org_node_name, t.s_dest_node_name, s.d_first_lat, s.d_first_lng,
+                      s.d_last_lat, s.d_last_lng
+               FROM tta_trips t JOIN gps_trip_summary s ON s.i_trip_no = t.i_trip_no"""
         )
-        trips = cur.fetchall()
-
         by_node: dict = {}
-        for t in trips:
-            for role, name in (("origin", t["s_org_node_name"]),
-                               ("destination", t["s_dest_node_name"])):
-                if not name:
-                    continue
-                order = "ASC" if role == "origin" else "DESC"
-                cur.execute(
-                    f"""SELECT d_lat, d_long FROM tta_trip_gps
-                        WHERE i_trip_no = %s ORDER BY dt_message {order} LIMIT 1""",
-                    (t["i_trip_no"],),
-                )
-                row = cur.fetchone()
-                if row:
-                    by_node.setdefault((name, role), []).append(
-                        (_f(row["d_lat"]), _f(row["d_long"]))
-                    )
+        for t in cur.fetchall():
+            for role, name, lat, lng in (
+                    ("origin", t["s_org_node_name"], t["d_first_lat"], t["d_first_lng"]),
+                    ("destination", t["s_dest_node_name"], t["d_last_lat"], t["d_last_lng"])):
+                if name and lat is not None and lng is not None:
+                    by_node.setdefault((name, role), []).append((_f(lat), _f(lng)))
 
     written = 0
     with conn.cursor() as cur:

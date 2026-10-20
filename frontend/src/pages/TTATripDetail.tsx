@@ -148,7 +148,7 @@ export default function TTATripDetail() {
         )}
         {gpsLoading ? <Spinner /> : gps && gps.points.length > 0 ? (
           <TrackPreview points={gps.points} />
-        ) : <p className="text-gray-500 text-sm">No GPS points stored for this trip</p>}
+        ) : <p className="text-gray-500 text-sm">{gps?.note ?? 'No GPS points stored for this trip'}</p>}
       </div>
 
       {/* GPS points sample */}

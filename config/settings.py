@@ -88,7 +88,7 @@ class Settings:
     # GPS pings older than this many days are archived to compressed files and
     # deleted from MySQL. At ~100 MB/day of pings this is the only thing that
     # bounds table growth, so keep it short unless the disk is generous.
-    GPS_RETENTION_DAYS: int = int(os.getenv("GPS_RETENTION_DAYS", "10"))
+    GPS_RETENTION_DAYS: int = int(os.getenv("GPS_RETENTION_DAYS", "30"))
     # How "older than" is measured:
     #   trip_end (default) — age of the parent trip's end. A trip's pings are
     #                        kept as one unit, so a surviving trip always has a

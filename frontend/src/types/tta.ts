@@ -121,6 +121,7 @@ export interface TTAGpsResponse {
   trip_no: number;
   total: number;
   returned: number;
+  note?: string | null;   // set when the trail was purged after GPS_RETENTION_DAYS
   points: TTAGpsPoint[];
 }
 

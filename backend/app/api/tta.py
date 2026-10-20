@@ -254,9 +254,9 @@ def list_tta_trips(
                        t.s_trans_name,
                        m.d_distance_travelled_km, m.s_delivery_status, m.i_speed_violation,
                        m.i_transit_time_min, m.i_moving_time_min, m.i_stoppage_time_min,
-                       -- live count: i_gps_ping_count is set when GPS loads and by the
-                       -- scheduled refresh; a purge leaves it stale until the next refresh
-                       (SELECT COUNT(*) FROM tta_trip_gps g WHERE g.i_trip_no = t.i_trip_no) AS gps_points
+                       -- pings loaded for the trip (set at ingest; kept after the
+                       -- GPS_RETENTION_DAYS purge, which only drops the raw trail)
+                       t.i_gps_ping_count AS gps_points
                 {delivery_from}
                 {dwhere}
                 ORDER BY m.dt_trip_start DESC, t.i_trip_no, m.i_trip_seq
@@ -295,19 +295,19 @@ def get_tta_trip(trip_no: int, scope: ConsignorScope = Depends(consignor_scope),
         if metrics:
             metrics.pop("raw_json", None)
 
+        # From the per-trip GPS facts (saved at ingest), so it survives the
+        # GPS_RETENTION_DAYS purge of the raw pings.
         cur.execute(
-            """SELECT COUNT(*) AS total_pings,
-                      SUM(is_moving) AS moving_pings,
-                      MIN(dt_message) AS first_ping,
-                      MAX(dt_message) AS last_ping,
-                      MAX(i_cdist) AS max_cdist_m,
-                      MAX(COALESCE(i_status_speed_kmph, i_speed)) AS max_speed_kmph,
-                      AVG(CASE WHEN is_moving = 1
-                          THEN COALESCE(i_status_speed_kmph, i_speed) END) AS avg_moving_speed_kmph
-               FROM tta_trip_gps WHERE i_trip_no = %s""",
+            """SELECT i_pings AS total_pings, i_moving_pings AS moving_pings,
+                      dt_first AS first_ping, dt_last AS last_ping,
+                      i_max_cdist AS max_cdist_m, i_max_speed AS max_speed_kmph,
+                      d_avg_moving_speed AS avg_moving_speed_kmph
+               FROM gps_trip_summary WHERE i_trip_no = %s""",
             (trip_no,),
         )
-        gps_summary = cur.fetchone()
+        gps_summary = cur.fetchone() or {
+            "total_pings": 0, "moving_pings": None, "first_ping": None, "last_ping": None,
+            "max_cdist_m": None, "max_speed_kmph": None, "avg_moving_speed_kmph": None}
 
     return {"trip": trip, "metrics": metrics, "gps_summary": gps_summary}
 
@@ -548,22 +548,15 @@ def analytics_states(scope: ConsignorScope = Depends(consignor_scope), conn=Depe
 
 @router.post("/analytics/refresh")
 def analytics_refresh():
-    """Rebuild the Network-Analytics aggregate tables (and reconcile per-trip GPS
-    ping counts) from tta_trip_gps. Scans the raw pings ONCE; after this the
-    /tta/analytics/* reads serve pre-aggregated rows. Also runs on the scheduled
-    waypoint-refresh cadence — call this to force an immediate rebuild.
-
-    Heavy batch op (can take minutes on a large GPS table): runs on a dedicated
-    long-timeout connection, not the request connection."""
+    """Rebuild the Network-Analytics aggregate tables from the per-trip GPS facts
+    (never raw pings). Also runs on the scheduled waypoint-refresh cadence — call
+    this to force an immediate rebuild. Runs on a dedicated long-timeout
+    connection, not the request connection."""
     from backend.app.core.database import get_connection
-    from backend.app.services.tta_network import (
-        refresh_gps_ping_counts, refresh_network_aggregates,
-    )
+    from backend.app.services.tta_network import refresh_network_aggregates
     conn = get_connection(read_timeout=3600, write_timeout=3600)
     try:
-        ping_counts = refresh_gps_ping_counts(conn)
-        net = refresh_network_aggregates(conn)
-        return {"ping_counts_reconciled": ping_counts, "network_aggregates": net}
+        return {"network_aggregates": refresh_network_aggregates(conn)}
     finally:
         conn.close()
 
@@ -636,7 +629,15 @@ def get_tta_trip_gps(trip_no: int, max_points: int = 2000,
         )
         total = cur.fetchone()["cnt"]
         if total == 0:
-            return {"trip_no": trip_no, "total": 0, "returned": 0, "points": []}
+            # Distinguish "never had GPS" from "trail purged after
+            # GPS_RETENTION_DAYS" — the trip's GPS KPIs are kept either way.
+            cur.execute("SELECT i_gps_ping_count AS n FROM tta_trips WHERE i_trip_no = %s", (trip_no,))
+            had = int((cur.fetchone() or {}).get("n") or 0)
+            return {"trip_no": trip_no, "total": 0, "returned": 0, "points": [],
+                    "retained": had == 0,
+                    "note": (f"GPS trail older than {settings.GPS_RETENTION_DAYS} days is not retained "
+                             f"({had:,} pings were loaded; this trip's GPS KPIs are kept)."
+                             if had else None)}
 
         step = max(total // max_points, 1)
         cur.execute(

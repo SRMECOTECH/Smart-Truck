@@ -21,6 +21,7 @@ Every step is idempotent and safe to run on each boot:
  12. migrations/schema_route_suspicion.sql       (GPS silences + place grid for suspicious stops)
  13. migrations/schema_trip_legs.sql             (one row per delivery leg of a multi-drop trip)
  14. migrations/schema_trip_deliveries.sql       (legacy trips one row per delivery; summary delivery counts)
+ 15. migrations/schema_gps_trip_facts.sql        (per-trip GPS facts; KPIs never read raw pings)
 
 Controlled by settings.AUTO_MIGRATE (env AUTO_MIGRATE, default on).
 """
@@ -156,6 +157,9 @@ def bootstrap_database() -> dict:
             # Legacy `trips` one row per delivery: trip_no / trip_key + the
             # summaries' delivery counts. After schema_tta.sql (joins tta_trips).
             _apply_sql_file(conn, "schema_trip_deliveries.sql"),
+            # Per-trip GPS facts: every GPS KPI reads these, never raw pings,
+            # so pings can be purged after GPS_RETENTION_DAYS.
+            _apply_sql_file(conn, "schema_gps_trip_facts.sql"),
         ]
     finally:
         conn.close()

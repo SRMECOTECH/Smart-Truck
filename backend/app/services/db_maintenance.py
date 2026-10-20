@@ -66,14 +66,17 @@ RETENTION_MODES = ("trip_end", "ping")
 #
 # The same holds for the other two ping-derived tables — stop events
 # (gps_stop_extract_log marks a trip as seen, even with zero stops) and the
-# route trace (tta_trip_route) — so the guard requires all three. Each writes a
-# row for a trip it could not answer, for the same no-outage reason above.
+# route trace (tta_trip_route) — so the guard requires those three. Since
+# 2026-10-20 it also requires gps_trip_summary: the per-trip GPS facts every
+# GPS KPI is built from (gps_trip_facts), so a purge can never shrink a KPI.
 FENCE_GUARD_SQL = ("(EXISTS (SELECT 1 FROM tta_trip_fence_metrics fm "
                    "WHERE fm.i_trip_no = {alias}.i_trip_no) "
                    "AND EXISTS (SELECT 1 FROM gps_stop_extract_log sl "
                    "WHERE sl.i_trip_no = {alias}.i_trip_no) "
                    "AND EXISTS (SELECT 1 FROM tta_trip_route tr "
-                   "WHERE tr.i_trip_no = {alias}.i_trip_no))")
+                   "WHERE tr.i_trip_no = {alias}.i_trip_no) "
+                   "AND EXISTS (SELECT 1 FROM gps_trip_summary gs "
+                   "WHERE gs.i_trip_no = {alias}.i_trip_no))")
 
 # OPTIMIZE TABLE writes a complete second copy of the table, and the rebuild also
 # burns undo, redo and binlog on top of that. `free >= size` is therefore the

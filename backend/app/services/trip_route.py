@@ -164,7 +164,16 @@ def build_trip_routes(conn, trip_nos) -> dict:
                 continue
             cur.execute("""SELECT dt_message, d_lat, d_long, s_wpnt1, i_wpnt1_mt FROM tta_trip_gps
                            WHERE i_trip_no=%s ORDER BY dt_message""", (trip_no,))
-            row = summarize_route(line_haul(cur.fetchall(), t)) or EMPTY_ROUTE
+            pings = cur.fetchall()
+            if not pings:
+                # Purged after GPS_RETENTION_DAYS (or never had GPS): keep any
+                # route already built rather than blank it — the rule fence
+                # metrics and stop extraction follow. Only a trip with no row
+                # yet gets the empty route the purge guard needs.
+                cur.execute("SELECT 1 FROM tta_trip_route WHERE i_trip_no=%s", (trip_no,))
+                if cur.fetchone():
+                    continue
+            row = summarize_route(line_haul(pings, t)) or EMPTY_ROUTE
             save_route(cur, trip_no, t["i_cnr_id"], row)
         conn.commit()
         built += 1

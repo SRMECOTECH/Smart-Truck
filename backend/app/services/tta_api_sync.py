@@ -75,6 +75,10 @@ class _SyncLock:
         try:
             conn = get_connection()
             with conn.cursor() as cur:
+                # The lock lives as long as this idle connection. MySQL's default
+                # wait_timeout (8 h) dropped it mid-way through a 9 h backfill on
+                # 2026-10-19, silently freeing the lock for the last hour.
+                cur.execute("SET SESSION wait_timeout = 86400")
                 cur.execute("SELECT GET_LOCK(%s, %s) AS got", (self.NAME, 10 if blocking else 0))
                 got = (cur.fetchone() or {}).get("got") == 1
         except Exception:  # noqa: BLE001 — no DB means no sync anyway
@@ -484,6 +488,17 @@ def ingest_and_derive(conn, blocks: list[dict], totals: dict) -> None:
         conn.rollback()
         logger.exception("Route trace build failed for a batch")
         totals["errors"].append(f"route trace: {e}")
+    # Per-trip GPS facts behind every GPS KPI (network, waypoints, driver
+    # pattern/alerts, anchors). Same one-chance rule: the purge refuses a
+    # trip's pings until its gps_trip_summary row exists.
+    try:
+        from backend.app.services.gps_trip_facts import derive_trip_facts
+        totals["facts_derived"] = (totals.get("facts_derived", 0)
+                                   + derive_trip_facts(conn, trip_nos)["trips"])
+    except Exception as e:  # noqa: BLE001
+        conn.rollback()
+        logger.exception("GPS fact derivation failed for a batch")
+        totals["errors"].append(f"gps facts: {e}")
 
 
 # ============================================================== #
@@ -990,26 +1005,25 @@ def run_waypoint_refresh(conn=None, force: bool = False) -> dict:
             # Batch aggregation over the whole GPS table can run for minutes —
             # use a generous timeout, not the 300s request-oriented default.
             conn = get_connection(read_timeout=3600, write_timeout=3600)
-        from backend.app.services.tta_waypoints import refresh_waypoints
-        res = refresh_waypoints(conn, force=force)
-        # Same "derived from all GPS" cadence: keep the per-trip ping counts and
-        # the Network-Analytics aggregates fresh so those reads never scan the
-        # billion-row tta_trip_gps live.
-        from backend.app.services.tta_network import (
-            refresh_gps_ping_counts, refresh_network_aggregates,
-        )
-        ping_counts = refresh_gps_ping_counts(conn)
-        net = refresh_network_aggregates(conn)
-        # One bounded catch-up pass for stops/routes the per-batch path missed.
-        # Stop extraction stalled for a month once because nothing scheduled it.
+        # 1. Catch-up first: per-trip work a load batch missed (a failed
+        #    derivation, or pings loaded before the step existed). Needs the
+        #    trip's raw pings, which are kept GPS_RETENTION_DAYS.
         from backend.app.services.tta_hotspots import run_stop_extraction
         from backend.app.services.trip_route import build_trip_routes, pending_route_trips
         from backend.app.services.route_suspicion import refresh_place_grid
-        catchup = {"stops": run_stop_extraction(conn),
-                   "routes": build_trip_routes(conn, pending_route_trips(conn)),
-                   # all-traffic grid behind the suspicious-stop rule; full rebuild
-                   # from durable tables, so safe on this cadence
-                   "place_grid": refresh_place_grid(conn)}
+        from backend.app.services.gps_trip_facts import derive_trip_facts, pending_fact_trips
+        catchup = {"facts": derive_trip_facts(conn, pending_fact_trips(conn)),
+                   "stops": run_stop_extraction(conn),
+                   "routes": build_trip_routes(conn, pending_route_trips(conn))}
+        # 2. Registry + network rollups, built from the per-trip facts (never
+        #    raw pings), so they keep full history after pings are purged.
+        from backend.app.services.tta_waypoints import refresh_waypoints
+        from backend.app.services.tta_network import refresh_network_aggregates
+        res = refresh_waypoints(conn, force=force)
+        net = refresh_network_aggregates(conn)
+        # all-traffic grid behind the suspicious-stop rule; full rebuild
+        # from durable tables, so safe on this cadence
+        catchup["place_grid"] = refresh_place_grid(conn)
         # Hotspot clusters (anchors -> masking -> clustering -> scoring), built
         # from gps_stop_events. Nothing scheduled this: it only ran from
         # scripts/build_hotspots.py, so after the 2026-10-18 reset the Hotspots
@@ -1026,8 +1040,7 @@ def run_waypoint_refresh(conn=None, force: bool = False) -> dict:
         logger.info("Waypoint + network refresh in %.1fs: registry=%s net=%s catchup=%s",
                     elapsed, res, net, catchup)
         return {"status": "ok", "elapsed_seconds": elapsed, "result": res,
-                "ping_counts_reconciled": ping_counts, "network_aggregates": net,
-                "catchup": catchup}
+                "network_aggregates": net, "catchup": catchup}
     except Exception as e:
         logger.exception("Waypoint refresh failed")
         return {"status": "error", "error": str(e)}

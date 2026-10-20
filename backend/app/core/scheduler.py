@@ -17,6 +17,7 @@ Overlap protection is defence-in-depth:
 import logging
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from config.settings import settings
@@ -27,6 +28,7 @@ _scheduler: BackgroundScheduler | None = None
 JOB_ID = "tms_api_sync"
 WP_JOB_ID = "tms_waypoint_refresh"
 LOCAL_JOB_ID = "tms_local_sync"
+PURGE_JOB_ID = "gps_retention_purge"
 
 
 def _job() -> None:
@@ -38,6 +40,27 @@ def _job() -> None:
 def _waypoint_job() -> None:
     from backend.app.services.tta_api_sync import run_waypoint_refresh
     run_waypoint_refresh()
+
+
+def _purge_job() -> None:
+    """Archive + delete pings of trips that ended > GPS_RETENTION_DAYS ago.
+    Takes the sync lock so it never runs alongside a load (a trip being loaded
+    needs its pings until its facts are derived; the purge guard checks that
+    too). Busy -> skipped, tomorrow catches up."""
+    from backend.app.core.database import get_connection
+    from backend.app.services.db_maintenance import run_gps_purge
+    from backend.app.services.tta_api_sync import _sync_lock
+    if not _sync_lock.acquire(blocking=False):
+        logger.info("GPS purge skipped: a sync is running")
+        return
+    try:
+        conn = get_connection(read_timeout=3600, write_timeout=3600)
+        try:
+            logger.info("GPS purge: %s", run_gps_purge(conn))
+        finally:
+            conn.close()
+    finally:
+        _sync_lock.release()
 
 
 def _local_job() -> None:
@@ -127,6 +150,17 @@ def apply_config(enabled: bool, interval_minutes: int) -> None:
     elif sched.get_job(WP_JOB_ID):
         sched.remove_job(WP_JOB_ID)
         logger.info("Waypoint registry refresh removed (no feed enabled)")
+
+    # Daily GPS retention purge (archived first), whenever a feed is loading.
+    # 21:00 UTC = 02:30 IST, outside the working day. Every GPS KPI is built
+    # from the per-trip facts, so deleting old pings shrinks nothing.
+    if enabled or local_on:
+        sched.add_job(_purge_job, trigger=CronTrigger(hour=21, minute=0), id=PURGE_JOB_ID,
+                      name="GPS retention purge", max_instances=1, coalesce=True,
+                      replace_existing=True)
+        logger.info("GPS retention purge scheduled daily (%s days)", settings.GPS_RETENTION_DAYS)
+    elif sched.get_job(PURGE_JOB_ID):
+        sched.remove_job(PURGE_JOB_ID)
 
     # The local feed is scheduled on its own terms, inside this call so there
     # is a single entry point, but NOT gated on the zonal `enabled` above.

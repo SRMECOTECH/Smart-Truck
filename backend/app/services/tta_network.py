@@ -129,79 +129,36 @@ def state_distribution(conn, cnr_id: int | None = None) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# REFRESH PATH — scan tta_trip_gps ONCE (scheduled) into the aggregate tables.
+# REFRESH PATH — fold the per-trip GPS facts (scheduled) into the aggregate tables.
 # ---------------------------------------------------------------------------
 
-# Gap-attribution as a derived table (window fn) joined to tta_trips for cnr_id.
-# A derived table (not a CTE) so it embeds cleanly inside INSERT ... SELECT.
-_GAP_SUBQ = f"""(
-    SELECT tt.i_cnr_id AS cnr_id, gp.s_wpnt1, gp.s_wpnt1_st_abbr, gp.is_moving,
-           gp.i_trip_no, gp.s_asset_id, gp.dt_message,
-           LEAST(COALESCE(TIMESTAMPDIFF(SECOND,
-                LAG(gp.dt_message) OVER (PARTITION BY gp.i_trip_no ORDER BY gp.dt_message),
-                gp.dt_message), 0) / 60.0, {GAP_CAP_MIN}) AS gap_min
-    FROM tta_trip_gps gp JOIN tta_trips tt ON tt.i_trip_no = gp.i_trip_no
-) g"""
-
-
-def refresh_gps_ping_counts(conn) -> int:
-    """Reconcile tta_trips.i_gps_ping_count from tta_trip_gps in one set-based
-    pass. Ingest maintains it incrementally; this is a safety-net rebuild."""
-    with conn.cursor() as cur:
-        cur.execute(
-            """UPDATE tta_trips t
-               LEFT JOIN (SELECT i_trip_no, COUNT(*) AS c
-                          FROM tta_trip_gps GROUP BY i_trip_no) g
-                 ON g.i_trip_no = t.i_trip_no
-               SET t.i_gps_ping_count = COALESCE(g.c, 0)"""
-        )
-        n = cur.rowcount
-    conn.commit()
-    logger.info("Reconciled gps_ping_count on %d trips", n)
-    return n
-
-
 def refresh_network_aggregates(conn) -> dict:
-    """Rebuild all Network-Analytics aggregate tables from tta_trip_gps.
+    """Rebuild all Network-Analytics aggregate tables from the per-trip GPS facts
+    (gps_trip_waypoint_hour / gps_trip_grid, written at ingest by gps_trip_facts).
 
-    Per-consignor rows are computed directly from GPS; the cnr_id=0 rollup row is
-    then folded from those per-consignor rows (trips/pings/hours are additive and
-    exact; distinct 'vehicles' at the rollup is a slight over-count when a vehicle
-    serves multiple consignors — acceptable for these leaderboards). The KPI
-    rollup is computed directly for correct distinct counts.
-
-    Refuses (returns {"status": "refused", ...}) when every ping behind the
-    stored rollup has since been purged by retention: the DELETE+INSERT below
-    would silently replace that history with whatever pings remain, and the
-    rollups are then the only record of it.
-    ponytail: only catches total loss (oldest ping newer than the last build);
-    partial loss needs additive per-day aggregates.
+    Never reads raw pings: those are purged after GPS_RETENTION_DAYS, and this
+    used to re-scan all of them (35M on 2026-10-20, timed out after an hour) and
+    shrink with every purge. The facts outlive the pings, so the DELETE+INSERT
+    below always rebuilds the full history. Per-consignor rows are computed
+    directly; the cnr_id=0 rollup is folded from them (trips/pings/hours are
+    additive and exact; distinct 'vehicles' at the rollup is a slight over-count
+    when a vehicle serves multiple consignors — acceptable for leaderboards). The
+    KPI rollup is computed directly for correct distinct counts.
+    ponytail: per-trip gap minutes are stored to 2 dp, so hour totals can differ
+    from a raw-ping rebuild in the last rounding digit.
     """
-    with conn.cursor() as cur:
-        cur.execute("SELECT MAX(dt_refreshed) AS built FROM gps_network_kpi")
-        built = (cur.fetchone() or {}).get("built")
-        if built is not None:
-            cur.execute("SELECT MIN(dt_message) AS oldest FROM tta_trip_gps")
-            oldest = (cur.fetchone() or {}).get("oldest")
-            if oldest is not None and oldest > built:
-                logger.warning("Network aggregate rebuild refused: rollups built %s, "
-                               "oldest raw ping %s — rebuilding would erase that history",
-                               built, oldest)
-                return {"status": "refused", "rollups_built": str(built),
-                        "oldest_ping": str(oldest)}
     out = {}
+    f = "gps_trip_waypoint_hour"
     with conn.cursor() as cur:
         # ---- 1. Dwell leaders (gps_waypoint_agg) ----
         cur.execute("DELETE FROM gps_waypoint_agg")
         cur.execute(f"""
             INSERT INTO gps_waypoint_agg (cnr_id, waypoint, state, trips, vehicles, pings, stopped_hours, moving_hours)
-            SELECT cnr_id, s_wpnt1, MAX(s_wpnt1_st_abbr),
-                   COUNT(DISTINCT i_trip_no), COUNT(DISTINCT s_asset_id), COUNT(*),
-                   ROUND(SUM(CASE WHEN is_moving = 0 THEN gap_min ELSE 0 END) / 60, 1),
-                   ROUND(SUM(CASE WHEN is_moving = 1 THEN gap_min ELSE 0 END) / 60, 1)
-            FROM {_GAP_SUBQ}
-            WHERE s_wpnt1 IS NOT NULL
-            GROUP BY cnr_id, s_wpnt1
+            SELECT cnr_id, s_wpnt, MAX(NULLIF(s_state, '')),
+                   COUNT(DISTINCT i_trip_no), COUNT(DISTINCT s_asset_id), SUM(i_pings),
+                   ROUND(SUM(d_stopped_min) / 60, 1), ROUND(SUM(d_moving_min) / 60, 1)
+            FROM {f} WHERE s_wpnt <> ''
+            GROUP BY cnr_id, s_wpnt
         """)
         cur.execute("""
             INSERT INTO gps_waypoint_agg (cnr_id, waypoint, state, trips, vehicles, pings, stopped_hours, moving_hours)
@@ -213,30 +170,24 @@ def refresh_network_aggregates(conn) -> dict:
 
         # ---- 2. Headline KPIs (gps_network_kpi) ----
         cur.execute("DELETE FROM gps_network_kpi")
-        cur.execute("""
+        kpi = f"""COUNT(DISTINCT NULLIF(s_wpnt, '')), COUNT(DISTINCT NULLIF(s_state, '')),
+                  COUNT(DISTINCT i_trip_no), COUNT(DISTINCT s_asset_id), SUM(i_pings)"""
+        cur.execute(f"""
             INSERT INTO gps_network_kpi (cnr_id, waypoints, states, trips, vehicles, pings)
-            SELECT tt.i_cnr_id, COUNT(DISTINCT gp.s_wpnt1), COUNT(DISTINCT gp.s_wpnt1_st_abbr),
-                   COUNT(DISTINCT gp.i_trip_no), COUNT(DISTINCT gp.s_asset_id), COUNT(*)
-            FROM tta_trip_gps gp JOIN tta_trips tt ON tt.i_trip_no = gp.i_trip_no
-            GROUP BY tt.i_cnr_id
+            SELECT cnr_id, {kpi} FROM {f} GROUP BY cnr_id
         """)
-        cur.execute("""
+        cur.execute(f"""
             INSERT INTO gps_network_kpi (cnr_id, waypoints, states, trips, vehicles, pings)
-            SELECT 0, COUNT(DISTINCT s_wpnt1), COUNT(DISTINCT s_wpnt1_st_abbr),
-                   COUNT(DISTINCT i_trip_no), COUNT(DISTINCT s_asset_id), COUNT(*)
-            FROM tta_trip_gps
+            SELECT 0, {kpi} FROM {f}
         """)
 
         # ---- 3. Density grid (gps_grid_agg) — mode 'all' + 'stops' ----
         cur.execute("DELETE FROM gps_grid_agg")
-        for mode, where in (("all", ""), ("stops", "AND gp.is_moving = 0")):
-            cur.execute(f"""
-                INSERT INTO gps_grid_agg (cnr_id, mode, lat, lng, weight)
-                SELECT tt.i_cnr_id, '{mode}', ROUND(gp.d_lat, 2), ROUND(gp.d_long, 2), COUNT(*)
-                FROM tta_trip_gps gp JOIN tta_trips tt ON tt.i_trip_no = gp.i_trip_no
-                WHERE gp.d_lat IS NOT NULL {where}
-                GROUP BY tt.i_cnr_id, ROUND(gp.d_lat, 2), ROUND(gp.d_long, 2)
-            """)
+        cur.execute("""
+            INSERT INTO gps_grid_agg (cnr_id, mode, lat, lng, weight)
+            SELECT cnr_id, s_mode, d_lat, d_lng, SUM(i_weight)
+            FROM gps_trip_grid GROUP BY cnr_id, s_mode, d_lat, d_lng
+        """)
         cur.execute("""
             INSERT INTO gps_grid_agg (cnr_id, mode, lat, lng, weight)
             SELECT 0, mode, lat, lng, SUM(weight)
@@ -248,11 +199,9 @@ def refresh_network_aggregates(conn) -> dict:
         cur.execute("DELETE FROM gps_waypoint_hour_agg")
         cur.execute(f"""
             INSERT INTO gps_waypoint_hour_agg (cnr_id, waypoint, hour, stopped_min)
-            SELECT cnr_id, s_wpnt1, HOUR(dt_message),
-                   ROUND(SUM(CASE WHEN is_moving = 0 THEN gap_min ELSE 0 END), 0)
-            FROM {_GAP_SUBQ}
-            WHERE s_wpnt1 IS NOT NULL
-            GROUP BY cnr_id, s_wpnt1, HOUR(dt_message)
+            SELECT cnr_id, s_wpnt, i_hour, ROUND(SUM(d_stopped_min), 0)
+            FROM {f} WHERE s_wpnt <> ''
+            GROUP BY cnr_id, s_wpnt, i_hour
         """)
         cur.execute("""
             INSERT INTO gps_waypoint_hour_agg (cnr_id, waypoint, hour, stopped_min)
@@ -264,13 +213,11 @@ def refresh_network_aggregates(conn) -> dict:
         cur.execute("DELETE FROM gps_state_agg")
         cur.execute(f"""
             INSERT INTO gps_state_agg (cnr_id, state, trips, vehicles, pings, moving_hours, stopped_hours)
-            SELECT cnr_id, s_wpnt1_st_abbr,
-                   COUNT(DISTINCT i_trip_no), COUNT(DISTINCT s_asset_id), COUNT(*),
-                   ROUND(SUM(CASE WHEN is_moving = 1 THEN gap_min ELSE 0 END) / 60, 1),
-                   ROUND(SUM(CASE WHEN is_moving = 0 THEN gap_min ELSE 0 END) / 60, 1)
-            FROM {_GAP_SUBQ}
-            WHERE s_wpnt1_st_abbr IS NOT NULL
-            GROUP BY cnr_id, s_wpnt1_st_abbr
+            SELECT cnr_id, s_state,
+                   COUNT(DISTINCT i_trip_no), COUNT(DISTINCT s_asset_id), SUM(i_pings),
+                   ROUND(SUM(d_moving_min) / 60, 1), ROUND(SUM(d_stopped_min) / 60, 1)
+            FROM {f} WHERE s_state <> ''
+            GROUP BY cnr_id, s_state
         """)
         cur.execute("""
             INSERT INTO gps_state_agg (cnr_id, state, trips, vehicles, pings, moving_hours, stopped_hours)
