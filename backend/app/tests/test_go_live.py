@@ -175,7 +175,7 @@ def test_backup_dump_is_restorable_with_the_mysql_client():
     """The image's mysqldump is MariaDB's; its output did not restore into MySQL 8
     (found 2026-10-21): sandbox line, values for generated columns, view DEFINER."""
     from backend.app.services.db_maintenance import mysql_compat
-    dump = [b"/*M!999999\- enable the sandbox mode */ \n",
+    dump = [rb"/*M!999999\- enable the sandbox mode */ " + b"\n",
             b"CREATE TABLE `trips` (\n",
             b"  `trip_no` bigint DEFAULT NULL,\n",
             b"  `trip_key` varchar(64) GENERATED ALWAYS AS (coalesce(`trip_no`,`x`)) STORED,\n",

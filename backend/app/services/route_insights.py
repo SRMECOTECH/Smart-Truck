@@ -570,6 +570,13 @@ DRIVER_FACTORS = [   # (column, plain name used in "more <name> goes with ...")
 DRIVER_MIN_TRIPS = 20
 
 
+def _spearman(a: pd.Series, b: pd.Series) -> float:
+    """Spearman rho = Pearson on average ranks. pandas' method="spearman" needs
+    scipy, which the production image does not ship (ModuleNotFoundError on the
+    VM, 2026-10-22); same result for pairwise-complete input."""
+    return float(a.rank().corr(b.rank()))
+
+
 def delay_drivers(win: pd.DataFrame) -> list[dict]:
     """Which trip factors move with transit time on this lane (Spearman rank
     correlation: -1..+1, robust to outliers). Correlation, not proof of cause."""
@@ -585,7 +592,7 @@ def delay_drivers(win: pd.DataFrame) -> list[dict]:
         x = v[[col, "transit_hours"]].dropna()
         if len(x) < DRIVER_MIN_TRIPS or x[col].nunique() < 2:
             continue
-        rho = float(x[col].corr(x["transit_hours"], method="spearman"))
+        rho = _spearman(x[col], x["transit_hours"])
         strength = ("strong" if abs(rho) >= 0.5 else "moderate" if abs(rho) >= 0.3
                     else "weak" if abs(rho) >= 0.1 else "no")
         direction = "longer" if rho > 0 else "shorter"

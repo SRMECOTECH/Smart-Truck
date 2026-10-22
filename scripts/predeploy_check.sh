@@ -55,6 +55,13 @@ if command -v docker >/dev/null 2>&1; then
     docker build -q -f docker/Dockerfile.backend  -t smart-truck-backend:gate  .
     docker build -q -f docker/Dockerfile.frontend -t smart-truck-frontend:gate --build-arg VITE_ENABLE_ML=0 .
     docker build -q -f docker/Dockerfile.chatbot  -t smart-truck-chatbot:gate  .
+    # The same tests INSIDE the image: only requirements.txt is installed there,
+    # so a package the dev venv happens to have (scipy, 2026-10-22) fails here
+    # instead of on the VM.
+    step "Backend tests inside the image (production packages only)"
+    docker run --rm -e DB_HOST=127.0.0.1 -e DB_PORT=1 -e TMS_SYNC_ENABLED=0 -e TMS_LOCAL_SYNC_ENABLED=0 \
+      smart-truck-backend:gate sh -c \
+      'pip install --user -q --disable-pip-version-check pytest httpx && python -m pytest backend/app/tests -q -p no:cacheprovider'
   fi
 else
   echo "(docker not found - skipped compose config and image builds)"

@@ -228,3 +228,19 @@ def test_baseline_reads_exactly_route_std_days_before_the_window(monkeypatch):
     b = lane_baseline(lane, grade_from=datetime(2026, 9, 1))
     assert b["baseline_from"] == "2026-08-02"
     assert b["trips"] == 12 and b["baseline_hours"] == 50.0
+
+
+def test_spearman_needs_no_scipy_and_matches_pandas(monkeypatch):
+    """The VM image has no scipy; pandas' method="spearman" crashed the lane page
+    (2026-10-22). _spearman must give pandas' answer, ties included."""
+    import sys
+    import pandas as pd
+    import pytest
+    from backend.app.services.route_insights import _spearman
+    a = pd.Series([1, 2, 2, 3, 5, 8, 8, 8, 13, 21], dtype=float)
+    b = pd.Series([10, 9, 9, 7, 7, 4, 6, 2, 1, 1], dtype=float)
+    stats = pytest.importorskip("scipy.stats")
+    expected = float(stats.spearmanr(a, b).statistic)
+    monkeypatch.setitem(sys.modules, "scipy", None)          # as in the image
+    monkeypatch.setitem(sys.modules, "scipy.stats", None)
+    assert abs(_spearman(a, b) - expected) < 1e-12
