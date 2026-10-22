@@ -449,7 +449,7 @@ class TestLocalSyncGuards:
                             property(lambda self: False))
         assert ls.run_local_sync()["status"] == "not_configured"
 
-    def test_skips_when_another_sync_holds_the_shared_lock(self, monkeypatch):
+    def test_skips_when_another_sync_holds_the_shared_lock(self, monkeypatch, db_available):
         """Local and zonal share _sync_lock on purpose — same GPS worker pool,
         same upstream — so they serialise instead of competing."""
         from backend.app.services import tta_local_sync as ls

@@ -20,7 +20,7 @@ def _legs(conn):
 
 
 @pytest.fixture(scope="module")
-def frame_and_legs():
+def frame_and_legs(db_available):
     from backend.app.core.database import get_connection
     conn = get_connection()
     try:

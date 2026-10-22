@@ -23,7 +23,7 @@ from backend.app.core.database import get_db
 from backend.app.core.scheduler import (apply_config, apply_local_config,
                                         get_local_next_run_time, get_next_run_time)
 from backend.app.services.tta_api_sync import (
-    run_sync, run_backfill, get_sync_status, get_backfill_status, get_recent_runs, is_running,
+    run_sync, run_backfill, sync_busy, get_sync_status, get_backfill_status, get_recent_runs, is_running,
     LOCAL_WATERMARK_KEY, get_watermark,
 )
 from backend.app.services.tta_local_sync import (
@@ -53,7 +53,7 @@ def trigger_sync(background_tasks: BackgroundTasks):
             "status": "not_configured",
             "message": "Set TMS_AUTH_URL, TMS_API_BASE_URL, TMS_USERNAME, TMS_AUTH_KEY in .env",
         }
-    if is_running():
+    if sync_busy():
         return {"status": "already_running",
                 "message": "A sync is in progress. Poll GET /api/v1/tta/sync/status"}
 
@@ -143,7 +143,7 @@ def trigger_backfill(body: BackfillBody, background_tasks: BackgroundTasks):
     """Backfill a historical date range in day-sized chunks (background)."""
     if not settings.TMS_SYNC_READY:
         return {"status": "not_configured"}
-    if is_running():
+    if sync_busy():
         return {"status": "already_running",
                 "message": "A sync/backfill is in progress. Poll GET /api/v1/tta/sync/backfill/status"}
     frm = _parse_date(body.from_date)
@@ -204,7 +204,7 @@ def trigger_local_sync(background_tasks: BackgroundTasks):
         return {"status": "not_configured",
                 "message": "Set TMS_AUTH_URL, TMS_API_BASE_URL, TMS_USERNAME, "
                            "TMS_AUTH_KEY in .env"}
-    if is_running() or is_local_running():
+    if sync_busy():
         return {"status": "already_running",
                 "message": "A sync is in progress. Poll GET /api/v1/tta/sync/local/status"}
     background_tasks.add_task(run_local_sync, None, "manual")
@@ -252,7 +252,7 @@ def trigger_local_backfill(body: LocalBackfillBody, background_tasks: Background
     """
     if not settings.TMS_LOCAL_SYNC_READY:
         return {"status": "not_configured"}
-    if is_running() or is_local_running():
+    if sync_busy():
         return {"status": "already_running",
                 "message": "A sync is in progress. Poll "
                            "GET /api/v1/tta/sync/local/backfill/status"}

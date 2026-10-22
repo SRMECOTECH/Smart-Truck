@@ -16,11 +16,9 @@ ALTER TABLE trips ADD COLUMN trip_key VARCHAR(64)
     AS (COALESCE(CAST(trip_no AS CHAR), dispatch_entry_no)) STORED AFTER trip_no;
 ALTER TABLE trips ADD INDEX idx_trips_trip_key (trip_key);
 
--- Rows written before trip_no existed: a numeric dispatch entry that is an
--- eTrans trip number is that trip's drop. Idempotent (NULLs only).
-UPDATE trips t JOIN tta_trips tt ON tt.i_trip_no = CAST(t.dispatch_entry_no AS UNSIGNED)
-SET t.trip_no = tt.i_trip_no
-WHERE t.trip_no IS NULL AND t.dispatch_entry_no REGEXP '^[0-9]+$';
+-- (A one-off UPDATE here set trip_no on legacy rows written before the column
+-- existed; applied 2026-10-19 and removed — ingestion sets trip_no, and the
+-- per-boot CAST join scanned all of `trips`.)
 
 -- Summaries count both: total_trips = distinct trips, total_deliveries = rows.
 ALTER TABLE driver_summary ADD COLUMN total_deliveries INT NULL AFTER total_trips;

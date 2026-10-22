@@ -1,5 +1,5 @@
-# Smart-Truck Frontend (Vite/React) — built to static files, served by nginx,
-# which also reverse-proxies /api -> backend and /ml-api -> ml service so the
+# Smart-Truck Frontend (Vite/React) - built to static files, served by nginx,
+# which also reverse-proxies /api -> backend and /chat -> chatbot so the
 # browser only ever talks to one origin (host-agnostic, no CORS, no baked host).
 # Build context = repo root:  docker build -f docker/Dockerfile.frontend .
 
@@ -7,25 +7,40 @@
 FROM node:20-alpine AS build
 WORKDIR /app/frontend
 
-# The API base is baked in at BUILD time. Relative paths (/api/v1, /ml-api) keep
-# the bundle portable — nginx (below) routes them to the right container.
+# The API base is baked in at BUILD time. Relative paths keep the bundle
+# portable - nginx (below) routes them to the right container.
 ARG VITE_API_URL=/api/v1
 ARG VITE_ML_URL=/ml-api
+# 0 hides the ML pages (the ML service is not deployed in this release).
+ARG VITE_ENABLE_ML=0
+# Map basemap - read at BUILD time by vite.config.ts; empty = built-in default.
+ARG VITE_MAP_TILE_URL=
+ARG VITE_MAP_TILE_ATTRIBUTION=
 
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/ ./
-# vite.config.ts reads env from the parent dir (repo root) — write it there so
-# loadEnv() picks up the relative API URLs regardless of process.env quirks.
-RUN printf 'VITE_API_URL=%s\nVITE_ML_URL=%s\n' "$VITE_API_URL" "$VITE_ML_URL" > /app/.env \
+# vite.config.ts reads env from the parent dir (repo root) - write it there so
+# loadEnv() picks these up regardless of process.env quirks.
+RUN printf 'VITE_API_URL=%s\nVITE_ML_URL=%s\nVITE_ENABLE_ML=%s\nVITE_MAP_TILE_URL=%s\nVITE_MAP_TILE_ATTRIBUTION=%s\n' \
+      "$VITE_API_URL" "$VITE_ML_URL" "$VITE_ENABLE_ML" "$VITE_MAP_TILE_URL" "$VITE_MAP_TILE_ATTRIBUTION" \
+      > /app/.env \
  && npm run build
 
 # ---- Stage 2: serve with nginx ----
 FROM nginx:1.27-alpine
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY docker/backend_proxy.inc /etc/nginx/backend_proxy.inc
+# Writes /etc/nginx/admin_allow.geo from ADMIN_ALLOW_CIDRS before nginx starts.
+# CRLF stripped: a Windows checkout would otherwise break /bin/sh and nginx.
+COPY docker/nginx-admin-allow.sh /docker-entrypoint.d/40-admin-allow.sh
+RUN sed -i 's/\r$//' /docker-entrypoint.d/40-admin-allow.sh \
+        /etc/nginx/conf.d/default.conf /etc/nginx/backend_proxy.inc \
+ && chmod +x /docker-entrypoint.d/40-admin-allow.sh \
+ && touch /etc/nginx/admin_allow.geo
 COPY --from=build /app/frontend/dist /usr/share/nginx/html
 
 EXPOSE 80
 HEALTHCHECK --interval=30s --timeout=4s --start-period=5s --retries=3 \
-  CMD wget -q -O /dev/null http://localhost/ || exit 1
+  CMD wget -q -O /dev/null http://127.0.0.1/ || exit 1

@@ -312,7 +312,8 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
                 since += timedelta(hours=24)
             recheck = recheck_late_closures(
                 conn, windows, lambda s, u: _collect_local_trips(s, u, status),
-                _build_local_batch, totals)
+                _build_local_batch, totals,
+                has_gps_window=lambda t: bool(clean(t.get("vehicle_no"))) and all(local_gps_window(t)))
         blocks_fetched = totals["blocks_fetched"]
 
         # Bounded hold, not an unconditional one. At ~529 trips a day a
@@ -483,12 +484,24 @@ def run_local_backfill(from_date: datetime, to_date: datetime,
         # run zero chunks and return {"status": "ok"}, which reads as "no data
         # that day" rather than "nothing was attempted".
         cursor = from_date
+        chunk_errors: list = []
         while cursor < to_date:
             chunk_end = min(cursor + step, to_date)
             logger.info("Local backfill chunk %s .. %s", cursor, chunk_end)
-            for blocks, failed in iter_local_block_batches(cursor, chunk_end, status):
-                gps_failures.extend(failed)
-                ingest_and_derive(conn, blocks, totals)
+            # One bad chunk (an eTrans error, a dropped connection) must not
+            # abort a multi-day load: record it and carry on, like the zonal
+            # backfill. Re-running the range later is safe (idempotent).
+            try:
+                for blocks, failed in iter_local_block_batches(cursor, chunk_end, status):
+                    gps_failures.extend(failed)
+                    ingest_and_derive(conn, blocks, totals)
+            except Exception as e:  # noqa: BLE001
+                logger.exception("Local backfill chunk failed (%s .. %s)", cursor, chunk_end)
+                chunk_errors.append(f"{cursor:%Y-%m-%d %H:%M}..{chunk_end:%Y-%m-%d %H:%M}: {e}")
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    conn = get_connection(read_timeout=3600, write_timeout=3600)
             chunks += 1
             with _local_state_lock:
                 _backfill_state.update({
@@ -499,7 +512,9 @@ def run_local_backfill(from_date: datetime, to_date: datetime,
             cursor = chunk_end
 
         elapsed = round((datetime.now() - started).total_seconds(), 1)
-        result = {"status": "ok", "scope": LOCAL_SCOPE, "trigger": "backfill",
+        run_status = "partial" if (gps_failures or chunk_errors) else "ok"
+        totals["errors"] = chunk_errors + totals["errors"]
+        result = {"status": run_status, "scope": LOCAL_SCOPE, "trigger": "backfill",
                   "chunks": chunks, "elapsed_seconds": elapsed,
                   "gps_failed": len(gps_failures),
                   "watermark_advanced": False, **totals}
@@ -507,7 +522,7 @@ def run_local_backfill(from_date: datetime, to_date: datetime,
         logger.info("Local backfill done: %d chunk(s), %d trip(s), %d ping(s) in %.1fs",
                     chunks, totals["trips_upserted"], totals["gps_inserted"], elapsed)
         _record_run(conn, {
-            "trigger": "backfill", "status": "ok", "trip_scope": LOCAL_SCOPE,
+            "trigger": "backfill", "status": run_status, "trip_scope": LOCAL_SCOPE,
             "window_start": from_date, "window_end": to_date,
             "blocks_fetched": chunks,
             "trips_upserted": totals["trips_upserted"],
@@ -520,7 +535,7 @@ def run_local_backfill(from_date: datetime, to_date: datetime,
             "elapsed_seconds": elapsed,
         })
         with _local_state_lock:
-            _backfill_state.update({"running": False, "status": "ok", **result})
+            _backfill_state.update({"running": False, **result})
         return result
     except Exception as e:  # noqa: BLE001
         logger.exception("Local backfill failed")

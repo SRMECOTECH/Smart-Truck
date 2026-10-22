@@ -10,6 +10,7 @@ import { useApi } from '../hooks/useApi';
 import { useKpiDrill } from '../hooks/useKpiDrill';
 import { getDriverDetail, getDriverTrend, getDriverDrivingPattern, getDriverAlerts } from '../services/drivers';
 import { getDriverScore } from '../services/ml';
+import { ML_ENABLED } from '../lib/features';
 import { CHART_COLORS } from '../lib/colors';
 import { formatNumber, formatPercent, formatSpeed, formatDuration, formatDistance, formatDateTime, rateKpiColor } from '../lib/formatters';
 import type { DriverDetail as DriverDetailType, DriverTrend, DrivingPattern, DriverAlerts } from '../types/driver';
@@ -112,6 +113,7 @@ export default function DriverDetail() {
   // ML Score
   const [scoreData, setScoreData] = useState<any>(null);
   useEffect(() => {
+    if (!ML_ENABLED) return;   // ML service not deployed
     getDriverScore(driverId)
       .then(res => setScoreData(res.data))
       .catch(() => {});

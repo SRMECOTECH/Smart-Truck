@@ -21,5 +21,8 @@ data
 scripts/.pids.json
 # Docs / dev-only
 docs
-MCP
+# MCP is needed by the chatbot image; only its local envs and the dev builder are excluded.
+MCP/**/.venv
+MCP/**/__pycache__
+MCP/Build-local-server
 trip-dispatch-analysis

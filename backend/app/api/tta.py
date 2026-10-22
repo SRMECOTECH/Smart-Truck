@@ -4,7 +4,6 @@ TTA Trip + GPS API endpoints.
 Workflow:
     1. POST /api/v1/tta/schema            -> Create TTA tables (idempotent)
     2. POST /api/v1/tta/upload            -> Upload a TTA export file (json/txt) and ingest
-    3. POST /api/v1/tta/ingest-path       -> Ingest a file already on the server
     4. GET  /api/v1/tta/progress          -> Poll ingestion progress
     5. GET  /api/v1/tta/status            -> Row counts for TTA tables
     6. GET  /api/v1/tta/trips             -> Paginated trips (with GPS ping counts)
@@ -100,25 +99,6 @@ async def upload_tta_file(file: UploadFile = File(...), conn=Depends(get_db)):
                 (str(e)[:500], upload_id),
             )
         conn.commit()
-        raise HTTPException(422, f"Ingestion failed: {e}")
-
-
-class IngestPathBody(BaseModel):
-    path: str
-
-
-@router.post("/ingest-path")
-def ingest_from_path(body: IngestPathBody, conn=Depends(get_db)):
-    """Ingest a TTA export file already present on the server (dev helper)."""
-    p = Path(body.path)
-    if not p.exists():
-        raise HTTPException(404, f"File not found: {p}")
-    try:
-        result = ingest_tta_file(conn, str(p))
-        from backend.app.services.tta_dashboard import invalidate_cache
-        invalidate_cache()
-        return result
-    except Exception as e:
         raise HTTPException(422, f"Ingestion failed: {e}")
 
 

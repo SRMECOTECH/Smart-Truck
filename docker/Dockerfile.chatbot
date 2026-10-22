@@ -1,0 +1,35 @@
+# Smart-Truck chatbot: Streamlit UI (Groq LLM) + the MCP backend-tools server,
+# which the UI starts itself over stdio. Served by nginx at /chat/.
+# Build context = repo root:  docker build -f docker/Dockerfile.chatbot .
+FROM python:3.13-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PATH=uv \
+    MCP_ENABLE_ML=0 \
+    MCP_READ_ONLY=1
+
+RUN pip install uv==0.5.11 \
+ && useradd --create-home --uid 10001 app
+WORKDIR /app
+
+# Install both projects from their lock files at build time, so a chat
+# session never downloads packages at runtime.
+COPY MCP/smart-truck-servers/pyproject.toml MCP/smart-truck-servers/uv.lock ./smart-truck-servers/
+COPY MCP/smart-truck-client/pyproject.toml MCP/smart-truck-client/uv.lock ./smart-truck-client/
+RUN cd smart-truck-servers && uv sync --frozen --no-install-project \
+ && cd ../smart-truck-client && uv sync --frozen --no-install-project
+COPY MCP/smart-truck-servers/ ./smart-truck-servers/
+COPY MCP/smart-truck-client/ ./smart-truck-client/
+RUN chown -R app:app /app
+USER app
+
+EXPOSE 8501
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8501/chat/_stcore/health',timeout=4).status==200 else 1)" || exit 1
+
+CMD ["uv", "run", "--frozen", "--directory", "/app/smart-truck-client", "streamlit", "run", "app.py", \
+     "--server.port", "8501", "--server.address", "0.0.0.0", "--server.baseUrlPath", "chat", \
+     "--server.headless", "true", "--browser.gatherUsageStats", "false"]

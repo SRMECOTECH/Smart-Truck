@@ -63,7 +63,9 @@ class _SyncLock:
     Same interface as threading.Lock (acquire(blocking=False) / release()), so
     every caller is unchanged.
     """
-    NAME = "smart_truck_tms_sync"
+    # GET_LOCK names are server-wide: scope by database so a staging copy on
+    # the same MySQL does not block production (and vice versa).
+    NAME = f"smart_truck_tms_sync:{settings.DB_NAME}"[:64]
 
     def __init__(self):
         self._local = threading.Lock()
@@ -104,6 +106,24 @@ class _SyncLock:
             logger.warning("Sync lock release failed; connection drop frees it", exc_info=True)
         finally:
             self._local.release()
+
+
+def sync_busy() -> bool:
+    """True when any sync/backfill/purge holds the lock — here or in another
+    process (an initial-load CLI, a second backend). The trigger endpoints check
+    this so they never report "started" for a run that would silently skip."""
+    if _sync_lock._local.locked():
+        return True
+    try:
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT IS_USED_LOCK(%s) AS h", (_SyncLock.NAME,))
+                return (cur.fetchone() or {}).get("h") is not None
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — DB down: the run itself will report it
+        return False
 
 
 # ---- run state (single in-flight run; mirrors tta_ingestion's tracker) ----
@@ -203,6 +223,14 @@ def _fetch_gps_resilient(vehicle: str, frm: datetime, to: datetime) -> list[dict
             if attempt < settings.TMS_GPS_RETRIES:
                 time.sleep(settings.TMS_GPS_RETRY_BACKOFF * attempt)
     raise last if last else RuntimeError("GPS fetch failed")
+
+
+def zonal_gps_window_ok(trip: dict) -> bool:
+    """A GPS trail can be asked for: vehicle + start + end (as below)."""
+    return bool(clean(trip.get("vehicle_no"))
+                and (parse_dt(trip.get("booking_date")) or parse_dt(trip.get("dept_date")))
+                and (parse_dt(trip.get("ata_out")) or parse_dt(trip.get("ata"))
+                     or parse_dt(trip.get("trip_closing_dt"))))
 
 
 def _build_block_safe(trip: dict) -> tuple[dict, object]:
@@ -595,7 +623,22 @@ def recheck_start(conn, scope: str, wanted: datetime):
     return max(wanted, first)
 
 
-def recheck_late_closures(conn, windows, collect, build_batch, totals: dict) -> dict:
+def gps_missing(conn, trip_nos) -> set:
+    """Trips stored with no GPS pings at all (a GPS fetch that failed every
+    retry, then the watermark gave up after MAX_HOLD_RUNS)."""
+    ids = sorted({int(t) for t in trip_nos})
+    out: set = set()
+    with conn.cursor() as cur:
+        for i in range(0, len(ids), 1000):
+            chunk = ids[i:i + 1000]
+            cur.execute("SELECT i_trip_no FROM tta_trips WHERE i_gps_ping_count = 0 AND i_trip_no IN ("
+                        + ",".join(["%s"] * len(chunk)) + ")", chunk)
+            out.update(int(r["i_trip_no"]) for r in cur.fetchall())
+    return out
+
+
+def recheck_late_closures(conn, windows, collect, build_batch, totals: dict,
+                          has_gps_window=None) -> dict:
     """Ingest trips that closed after their departure left the sync window.
 
     Both eTrans feeds filter on departure time and return closed trips only,
@@ -613,6 +656,12 @@ def recheck_late_closures(conn, windows, collect, build_batch, totals: dict) -> 
     store it with an empty trail and mark it as known, so no later run would
     retry its GPS. Left out, the next run's recheck picks it up again. The
     watermark is never held for a recheck — the window is re-asked every run.
+
+    GPS gaps are repaired the same way: a stored leg whose trip has no pings
+    but whose record has a resolvable GPS window (`has_gps_window`) is
+    re-fetched. Without this, a trip whose GPS failed every retry was stored
+    with an empty trail and never fetched again. Trips with no possible window
+    (most of the ~14% GPS-less LOCAL trips) are not retried.
     """
     found = new = failed_n = updated = 0
     size = max(1, settings.TMS_GPS_BATCH_SIZE)
@@ -624,6 +673,10 @@ def recheck_late_closures(conn, windows, collect, build_batch, totals: dict) -> 
         # detention etc. arrive after closing). Their GPS is re-requested too;
         # duplicate pings are ignored, so that only costs the request.
         changed = changed_legs(conn, [t for t, k in zip(trips, keys) if k in known])
+        if has_gps_window is not None:
+            no_gps = gps_missing(conn, [k[0] for k in known])
+            changed |= {k for t, k in zip(trips, keys)
+                        if k in known and k[0] in no_gps and has_gps_window(t)}
         updated += len(changed)
         fresh = [t for t, k in zip(trips, keys) if k and (k not in known or k in changed)]
         found += len(trips)
@@ -865,7 +918,8 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
                     for i in range((window_start.date() - first).days + 1)]
             recheck = recheck_late_closures(
                 conn, [(d, d) for d in days],
-                lambda s, u: _collect_trips(s, u, entity_ids), _build_batch, totals)
+                lambda s, u: _collect_trips(s, u, entity_ids), _build_batch, totals,
+                has_gps_window=zonal_gps_window_ok)
 
         summary = totals
         fence = {"processed": totals["fence_metrics_derived"],
@@ -1149,7 +1203,8 @@ def run_backfill(from_date: datetime, to_date: datetime,
                   gps_skipped=0, errors=[], error=None)
     try:
         if own_conn:
-            conn = get_connection()
+            # A day of ingest + derivation can outlast the 300 s request default.
+            conn = get_connection(read_timeout=3600, write_timeout=3600)
 
         from backend.app.services.tta_sync_config import get_sync_config, effective_entity_ids
         entity_ids = effective_entity_ids(get_sync_config(conn))
@@ -1203,6 +1258,18 @@ def run_backfill(from_date: datetime, to_date: datetime,
             "elapsed_seconds": round((datetime.now() - started).total_seconds(), 1),
         }
         _set_backfill(**result, percent=100.0)
+        if _backfill_state["errors"] and result["status"] == "ok":
+            result["status"] = "partial"
+        # Visible in the run history like every other run (it wasn't before).
+        _record_run(conn, {
+            "trigger": "backfill", "status": result["status"], "trip_scope": "ZONAL",
+            "window_start": from_date, "window_end": to_date,
+            "blocks_fetched": total_chunks, "trips_upserted": totals["trips"],
+            "gps_inserted": totals["gps_ins"], "gps_skipped": totals["gps_skip"],
+            "gps_failed": totals["gps_fail"],
+            "error": "; ".join(_backfill_state["errors"][:5]) or None,
+            "started_at": started, "finished_at": datetime.now(),
+            "elapsed_seconds": result["elapsed_seconds"]})
         logger.info("Backfill done: %d chunks, %d trips, %d gps (+%d dup skipped) in %.0fs",
                     total_chunks, totals["trips"], totals["gps_ins"], totals["gps_skip"],
                     result["elapsed_seconds"])

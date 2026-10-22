@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from config.logging_config import setup_logging
 from config.settings import settings
-from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, transporters, tta_sync, hotspots, drilldown, geofences, ops
+from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, transporters, tta_sync, hotspots, drilldown, geofences, ops, health
 
 # --- Logging ---
 setup_logging(service_name="backend")
@@ -62,21 +62,29 @@ async def lifespan(app: FastAPI):
         logger.exception("TMS sync scheduler failed to stop cleanly")
 
 
+_PROD = settings.ENV == "production"
 app = FastAPI(
     title="Smart-Truck API",
     description="Fleet management platform - Backend API",
     version="1.0.0",
-    docs_url="/docs",
+    # The API is public with no login (go-live 2026-10): don't publish its map.
+    docs_url=None if _PROD else "/docs",
+    redoc_url=None if _PROD else "/redoc",
+    openapi_url=None if _PROD else "/openapi.json",
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Production: the UI and API share one origin via nginx, so no CORS is needed.
+# Dev (Vite on another port) sets CORS_ORIGINS, or "*". No credentials: there
+# are no cookies to send, and "*" with credentials is unsafe.
+if settings.CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 # --- Database-availability handler: 503 instead of a bare 500 ---
@@ -156,6 +164,7 @@ app.include_router(hotspots.router, prefix="/api/v1")
 app.include_router(drilldown.router, prefix="/api/v1")
 app.include_router(geofences.router, prefix="/api/v1")
 app.include_router(ops.router, prefix="/api/v1")
+app.include_router(health.router, prefix="/api/v1")   # /api/v1/health/data status page
 app.include_router(locations.router)
 
 logger.info("Backend API ready  routes=%d", len(app.routes))

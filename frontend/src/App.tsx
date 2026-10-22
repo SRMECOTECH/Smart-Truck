@@ -1,5 +1,6 @@
 import { Fragment, lazy, Suspense, type ReactNode } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { ML_ENABLED } from './lib/features';
 import Sidebar from './components/layout/Sidebar';
 import Spinner from './components/ui/Spinner';
 import { ConsignorProvider } from './context/ConsignorContext';
@@ -121,7 +122,8 @@ export default function App() {
                 <Route path="explorer" element={<AnalyticsExplorer />} />
               </Route>
 
-              {/* ML Pages */}
+              {/* ML Pages — need the ML service; hidden when VITE_ENABLE_ML=0 */}
+              {ML_ENABLED && <>
               <Route path="/ml" element={<MLHub />} />
               <Route path="/ml/eta" element={<ETAPredictor />} />
               <Route path="/ml/sla" element={<SLAPredictor />} />
@@ -133,6 +135,7 @@ export default function App() {
               <Route path="/ml/route-optimizer" element={<RouteOptimizer />} />
               <Route path="/ml/client-forecast" element={<ClientForecast />} />
               <Route path="/ml/models" element={<ModelRegistry />} />
+              </>}
             </Routes>
             </FilterKeyed>
           </Suspense>

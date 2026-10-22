@@ -10,7 +10,8 @@ import { useApi } from '../hooks/useApi';
 import { formatNumber } from '../lib/formatters';
 import {
   getSyncStatus, getSyncSettings, updateSyncSettings, runSyncNow, startBackfill, getSyncRuns,
-  getSyncLogs, type SyncSettings, type SyncStatus, type SyncRun, type EtlLog, type EtlLogEvent,
+  getSyncLogs, getDataHealth, type SyncSettings, type SyncStatus, type SyncRun, type EtlLog,
+  type EtlLogEvent, type DataHealth, type FeedHealth,
 } from '../services/etlSync';
 
 const KIND_STYLE: Record<string, string> = {
@@ -71,6 +72,73 @@ function Stat({ label, value, tone = 'text-gray-200' }: { label: string; value: 
     <div>
       <span className="text-gray-500 block text-xs">{label}</span>
       <span className={`${tone} text-sm font-medium`}>{value}</span>
+    </div>
+  );
+}
+
+const HEALTH_TONE: Record<string, string> = {
+  ok: 'bg-emerald-900/40 text-emerald-400 border-emerald-800',
+  stale: 'bg-amber-900/30 text-amber-300 border-amber-800',
+  failing: 'bg-red-900/30 text-red-400 border-red-800',
+  off: 'bg-gray-800 text-gray-400 border-gray-700',
+};
+
+function age(min: number | null) {
+  if (min == null) return 'no data yet';
+  if (min < 90) return `${min} min old`;
+  if (min < 48 * 60) return `${Math.round(min / 60)} h old`;
+  return `${Math.round(min / 1440)} days old`;
+}
+
+function FeedLine({ name, f }: { name: string; f: FeedHealth }) {
+  return (
+    <div className="flex items-start gap-3 text-sm">
+      <span className={`px-2 py-0.5 rounded-full text-xs border ${HEALTH_TONE[f.state]}`}>{f.state}</span>
+      <div className="min-w-0">
+        <span className="text-gray-200 font-medium">{name}</span>
+        {f.enabled ? (
+          <span className="text-gray-400"> · data {age(f.data_age_minutes)} · every {f.interval_minutes} min
+            {f.consecutive_failed_runs > 0 && <span className="text-red-400"> · {f.consecutive_failed_runs} failed runs in a row</span>}
+            {!!f.last_run?.gps_deferred && <span> · {f.last_run.gps_deferred} GPS fetches deferred</span>}
+          </span>
+        ) : <span className="text-gray-500"> · schedule off</span>}
+        {f.last_run?.error && f.state !== 'ok' && (
+          <div className="text-xs text-red-400/90 truncate" title={f.last_run.error}>{f.last_run.error}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Go-live status page (/api/v1/health/data): is the ETL keeping the dashboards current? */
+function DataHealthCard() {
+  const h = usePolling<DataHealth>(() => getDataHealth(), 30000, true);
+  if (!h) return null;
+  const failed = h.schema?.failed || [];
+  return (
+    <div className={`rounded-xl border p-4 mb-5 ${HEALTH_TONE[h.status]}`}>
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2">
+          {h.status === 'ok' ? <CheckCircle className="w-5 h-5" /> : <AlertCircle className="w-5 h-5" />}
+          <h2 className="text-base font-semibold text-white">Data health: {h.status}</h2>
+        </div>
+        <span className="text-xs text-gray-400">checked {fmtDt(h.checked_at)}</span>
+      </div>
+      <div className="space-y-2">
+        <FeedLine name="Zonal" f={h.feeds.zonal} />
+        <FeedLine name="Local" f={h.feeds.local} />
+      </div>
+      <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-xs text-gray-400">
+        <span>Trips waiting for GPS KPIs (2 days): <b className={h.trips_missing_gps_kpis_2d ? 'text-amber-300' : 'text-gray-200'}>{formatNumber(h.trips_missing_gps_kpis_2d)}</b></span>
+        <span>Last GPS purge: <b className="text-gray-200">{h.last_gps_purge ? `${fmtDt(h.last_gps_purge.at)}${h.last_gps_purge.error ? ' (error)' : ''}` : 'not yet'}</b></span>
+        <span>Last backup: <b className="text-gray-200">{h.last_backup ? `${fmtDt(h.last_backup.at)}${h.last_backup.error ? ' (error)' : ''}` : 'not yet'}</b></span>
+        <span>Schema: <b className={failed.length ? 'text-red-400' : 'text-gray-200'}>{h.schema?.status || 'unknown'}</b></span>
+      </div>
+      {failed.length > 0 && (
+        <div className="mt-2 text-xs text-red-400">
+          {failed.map(f => <div key={f.file} className="truncate" title={f.error}>{f.file}: {f.error}</div>)}
+        </div>
+      )}
     </div>
   );
 }
@@ -143,6 +211,8 @@ export default function EtlSync() {
           <code> TMS_USERNAME</code>, <code>TMS_AUTH_KEY</code> and <code>TMS_ENTITY_IDS</code> in <code>.env</code>.
         </div>
       )}
+
+      <DataHealthCard />
 
       {/* ---- Live status ---- */}
       <div className="bg-gray-900 rounded-xl border border-gray-800 p-5 mb-5">

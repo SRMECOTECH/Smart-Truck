@@ -84,6 +84,15 @@ class Settings:
     def WAYPOINT_DIR(self) -> Path:
         return Path(self.DATA_DIR)
 
+    # --- Deployment ---
+    # "production" turns off /docs + /openapi.json. The site is public with no
+    # login (accepted risk, go-live 2026-10); nginx restricts writes/admin routes.
+    ENV: str = os.getenv("ENV", "development").strip().lower()
+    # Browser origins allowed to call the API cross-origin, comma-separated.
+    # Production serves the UI and API from ONE origin through nginx, so the
+    # default allows none; "*" restores the old open dev behaviour.
+    CORS_ORIGINS: list = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+
     # --- Data lifecycle (scale: ~3000 trips/day) ---
     # GPS pings older than this many days are archived to compressed files and
     # deleted from MySQL. At ~100 MB/day of pings this is the only thing that
@@ -108,6 +117,10 @@ class Settings:
     ROUTE_STD_LOW_CONF_TRIPS: int = int(os.getenv("ROUTE_STD_LOW_CONF_TRIPS", "10"))
     BACKUP_DIR: str = os.getenv("BACKUP_DIR", str(PROJECT_ROOT / "backups"))
     BACKUP_KEEP: int = int(os.getenv("BACKUP_KEEP", "14"))
+    # Daily maintenance, "HH:MM" in IST (Asia/Kolkata). Keep the purge first:
+    # the backup then dumps the trimmed database.
+    GPS_PURGE_TIME: str = os.getenv("GPS_PURGE_TIME", "02:30")
+    BACKUP_TIME: str = os.getenv("BACKUP_TIME", "03:00")
     MYSQL_BIN_DIR: str = os.getenv(
         "MYSQL_BIN_DIR", r"C:\Program Files\MySQL\MySQL Server 8.0\bin"
     )

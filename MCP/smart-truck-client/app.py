@@ -20,10 +20,8 @@ load_dotenv()
 
 # ── MCP Server Configuration ────────────────────────────────────────────────
 
-UV_PATH = os.getenv(
-    "UV_PATH",
-    "C:/Users/Sanjoy Chattopadhyay/AppData/Local/Programs/Python/Python313/Scripts/uv.exe",
-)
+# `uv` on PATH (container / any dev box); set UV_PATH for a non-PATH install.
+UV_PATH = os.getenv("UV_PATH", "uv")
 
 SERVERS_DIR = os.path.join(os.path.dirname(__file__), "..", "smart-truck-servers")
 SERVERS_DIR = os.path.normpath(SERVERS_DIR)
@@ -46,6 +44,11 @@ SERVERS = {
         ],
     },
 }
+
+# The ML service is not deployed in production (MCP_ENABLE_ML=0): drop its
+# server so the assistant isn't offered tools that can only fail.
+if os.getenv("MCP_ENABLE_ML", "1") == "0":
+    SERVERS.pop("ml", None)
 
 SYSTEM_PROMPT = """You are the Smart-Truck Fleet Assistant. You help fleet managers query data, analyze performance, and run ML predictions.
 

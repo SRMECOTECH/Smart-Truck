@@ -1,82 +1,154 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Deploy Smart-Truck on the VM. Run in the folder holding the transferred
-# tar + docker-compose.yml + .env.deploy.example:
+# Deploy (or roll back) Smart-Truck on the VM. Run in the folder holding the
+# transferred bundle + docker-compose.yml + .env.deploy.example:
 #
-#     ./deploy.sh                          # load newest bundle, start backend+frontend
-#     ./deploy.sh --file smart-truck-v1.2.0.tar.gz
-#     ./deploy.sh --with-ml                # also start the ML service (needs the ml image)
+#     ./deploy.sh                                   # newest bundle in this folder
+#     ./deploy.sh --file smart-truck-f98747c.tar.gz # a specific bundle
+#     ./deploy.sh --tag a1b2c3d                     # ROLLBACK to an already-loaded tag
+#     ./deploy.sh --clean-db                        # upgrade an old VM: WIPE the data,
+#                                                   # rebuild the schema, reload history
 #
-# Prereqs on the VM: docker + docker compose, and MySQL already running.
-# First run: it creates .env from the template and stops so you can set the DB
-# password — edit .env, then run ./deploy.sh again.
+# --clean-db options:
+#     --keep-geofences    keep hand-made geofences (everything else is wiped)
+#     --history-days N    days of history to reload afterwards (default 44, 0 = none)
+#     --yes               don't ask to type the database name
+# The wipe backs up the old database first (backups/pre_clean_*.sql.gz in the
+# st_backups volume, never rotated out). See DEPLOY.md section 7.
+#
+# Before switching versions it backs up the database (if the stack is up), then
+# starts the new images and waits for health. The previous images stay loaded,
+# so rolling back is `./deploy.sh --tag <previous>` (+ restore the backup if a
+# migration must be undone - see DEPLOY.md).
+#
+# Prereqs on the VM: docker + docker compose, MySQL running (see DEPLOY.md for
+# the MySQL settings). First run creates .env from the template and stops.
 # ============================================================================
 set -euo pipefail
 cd "$(dirname "$0")"
 
 TARFILE=""
-WITH_ML=0
+TAG=""
+CLEAN_DB=0
+KEEP_GEOFENCES=0
+HISTORY_DAYS=44
+YES=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --file)     TARFILE="${2:?--file needs a path}"; shift 2 ;;
-    --with-ml)  WITH_ML=1; shift ;;
+    --file) TARFILE="${2:?--file needs a path}"; shift 2 ;;
+    --tag)  TAG="${2:?--tag needs a value}"; shift 2 ;;
+    --clean-db) CLEAN_DB=1; shift ;;
+    --keep-geofences) KEEP_GEOFENCES=1; shift ;;
+    --history-days) HISTORY_DAYS="${2:?--history-days needs a number}"; shift 2 ;;
+    --yes) YES=1; shift ;;
     -h|--help)  grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 command -v docker >/dev/null || { echo "ERROR: docker not installed." >&2; exit 1; }
-# docker compose v2 (plugin) preferred; fall back to legacy docker-compose.
 if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
 elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose)
 else echo "ERROR: docker compose not available." >&2; exit 1; fi
 
-# 1. First-run config guard -------------------------------------------------
+# 1. Config guard ------------------------------------------------------------
 if [[ ! -f .env ]]; then
-  if [[ -f .env.deploy.example ]]; then
-    cp .env.deploy.example .env
-    echo "Created .env from template. EDIT IT (set DB_PASSWORD and DB_HOST), then re-run ./deploy.sh"
-    exit 1
-  fi
-  echo "ERROR: no .env and no .env.deploy.example to copy from." >&2; exit 1
-fi
-if grep -q '^DB_PASSWORD=CHANGE_ME' .env; then
-  echo "ERROR: DB_PASSWORD is still CHANGE_ME in .env — set your real MySQL password first." >&2
+  [[ -f .env.deploy.example ]] || { echo "ERROR: no .env and no .env.deploy.example." >&2; exit 1; }
+  cp .env.deploy.example .env
+  echo "Created .env from the template. EDIT IT (DB_*, TMS_*, ADMIN_ALLOW_CIDRS, GROQ_API_KEY), then re-run."
   exit 1
 fi
+grep -q '^DB_PASSWORD=CHANGE_ME' .env && { echo "ERROR: DB_PASSWORD is still CHANGE_ME in .env." >&2; exit 1; }
+grep -qE '^TMS_AUTH_KEY=.+' .env || echo "WARNING: TMS_AUTH_KEY is empty - the ETL cannot log in to eTrans."
+grep -qE '^ADMIN_ALLOW_CIDRS=.+' .env || echo "NOTE: ADMIN_ALLOW_CIDRS is empty - ETL/admin screens work only from this VM."
+grep -qE '^GROQ_API_KEY=.+' .env || echo "WARNING: GROQ_API_KEY is empty - the chatbot cannot answer."
 
-# 2. Load the image bundle --------------------------------------------------
-if [[ -z "$TARFILE" ]]; then
-  TARFILE="$(ls -t dist/smart-truck-*.tar.gz smart-truck-*.tar.gz 2>/dev/null | head -n1 || true)"
+# 2. Images -------------------------------------------------------------------
+if [[ -z "$TAG" ]]; then
+  if [[ -z "$TARFILE" ]]; then
+    TARFILE="$(ls -t dist/smart-truck-*.tar.gz smart-truck-*.tar.gz 2>/dev/null | head -n1 || true)"
+  fi
+  [[ -n "$TARFILE" && -f "$TARFILE" ]] || { echo "ERROR: no bundle found (pass --file)." >&2; exit 1; }
+  TAG="$(basename "$TARFILE" .tar.gz)"; TAG="${TAG#smart-truck-}"
+  echo "==> Loading images ($TAG) from $TARFILE"
+  docker load -i "$TARFILE"
 fi
-[[ -n "$TARFILE" && -f "$TARFILE" ]] || { echo "ERROR: no image tar found (pass --file <tar.gz>)." >&2; exit 1; }
-echo "==> Loading images from $TARFILE"
-docker load -i "$TARFILE"
+docker image inspect "smart-truck-backend:${TAG}" >/dev/null 2>&1 \
+  || { echo "ERROR: image smart-truck-backend:${TAG} is not loaded." >&2; exit 1; }
+PREV="$(grep -E '^IMAGE_TAG=' .env | cut -d= -f2 || true)"
 
-# 3. Bring the stack up ------------------------------------------------------
-PROFILE_ARGS=()
-[[ "$WITH_ML" == "1" ]] && PROFILE_ARGS=(--profile ml)
+DB_NAME="$(grep -E '^DB_NAME=' .env | cut -d= -f2 | tr -d '[:space:]' || true)"; DB_NAME="${DB_NAME:-smart_truck}"
+if [[ "$CLEAN_DB" == 1 && "$YES" != 1 ]]; then
+  echo ""
+  echo "!! --clean-db DELETES ALL DATA in database '${DB_NAME}' and reloads it from eTrans."
+  echo "   (A backup is taken first.) Type the database name to continue:"
+  read -r ANSWER
+  [[ "$ANSWER" == "$DB_NAME" ]] || { echo "Aborted." >&2; exit 1; }
+fi
 
-echo "==> Starting containers"
-"${COMPOSE[@]}" "${PROFILE_ARGS[@]}" up -d --remove-orphans
+# 3. Backup before switching (only if the stack is running) -------------------
+# With --clean-db the clean step makes its own backup using the NEW image, so an
+# old backend that lacks run_backup cannot block the upgrade.
+if [[ "$CLEAN_DB" != 1 ]] && "${COMPOSE[@]}" ps --status running --services 2>/dev/null | grep -qx backend; then
+  echo "==> Backing up the database before deploying"
+  "${COMPOSE[@]}" exec -T backend python -c \
+    "from backend.app.services.db_maintenance import run_backup; print(run_backup())" \
+    || { echo "ERROR: pre-deploy backup failed - not deploying. Fix it or back up manually." >&2; exit 1; }
+fi
 
-echo "==> Status"
+# 4. Switch -------------------------------------------------------------------
+if grep -qE '^IMAGE_TAG=' .env; then sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=${TAG}/" .env
+else echo "IMAGE_TAG=${TAG}" >> .env; fi
+
+# The backend runs as uid 10001; volumes created by an older image that ran as
+# root stay root-owned (docker only sets ownership on an EMPTY volume), so
+# backups/uploads/logs would fail with "permission denied". Idempotent.
+echo "==> Fixing volume ownership for the app user"
+"${COMPOSE[@]}" run --rm --no-deps -T --user 0 --entrypoint chown backend \
+  -R 10001:10001 /app/uploads /app/backups /app/logs /app/ml_models
+
+if [[ "$CLEAN_DB" == 1 ]]; then
+  echo "==> Stopping the old stack"
+  "${COMPOSE[@]}" stop || true
+  echo "==> Wiping '${DB_NAME}' and rebuilding the schema with ${TAG}"
+  CLEAN_ARGS=(--yes --confirm-db "$DB_NAME")
+  [[ "$KEEP_GEOFENCES" == 1 ]] && CLEAN_ARGS+=(--keep-geofences)
+  "${COMPOSE[@]}" run --rm --no-deps -T backend python scripts/clean_database.py "${CLEAN_ARGS[@]}" || {
+    echo "ERROR: clean step failed. The stack is stopped." >&2
+    echo "  If it refused because of open sessions, stop the old app and re-run ./deploy.sh --clean-db." >&2
+    echo "  To go back: ./deploy.sh --tag ${PREV:-<previous-tag>} (restore backups/pre_clean_*.sql.gz if tables were dropped)." >&2
+    exit 1
+  }
+fi
+
+echo "==> Starting ${TAG} (previous: ${PREV:-none})"
+"${COMPOSE[@]}" up -d --remove-orphans
 "${COMPOSE[@]}" ps
 
-# 4. Wait for the backend to answer -----------------------------------------
-BACKEND_PORT="$(grep -E '^BACKEND_PORT=' .env | cut -d= -f2 | tr -d '[:space:]')"; BACKEND_PORT="${BACKEND_PORT:-8090}"
+# 5. Health -------------------------------------------------------------------
 WEB_PORT="$(grep -E '^WEB_PORT=' .env | cut -d= -f2 | tr -d '[:space:]')"; WEB_PORT="${WEB_PORT:-8080}"
-echo "==> Waiting for backend health on :$BACKEND_PORT"
-for i in $(seq 1 30); do
-  if curl -fsS "http://localhost:${BACKEND_PORT}/health" >/dev/null 2>&1; then
-    echo "backend healthy."
+echo "==> Waiting for health on :${WEB_PORT}"
+for i in $(seq 1 60); do
+  if curl -fsS "http://127.0.0.1:${WEB_PORT}/health" >/dev/null 2>&1; then
+    echo "healthy."
     echo ""
-    echo "Dashboard:  http://<VM-IP>:${WEB_PORT}"
-    echo "API:        http://<VM-IP>:${BACKEND_PORT}/api/v1   (docs: /docs)"
-    echo "If data endpoints 503: MySQL isn't reachable — check DB_HOST/DB_PASSWORD in .env."
+    echo "Dashboard:    http://<VM-IP>:${WEB_PORT}"
+    echo "Chatbot:      http://<VM-IP>:${WEB_PORT}/chat/"
+    echo "Data status:  http://<VM-IP>:${WEB_PORT}/api/v1/health/data"
+    echo "Rollback:     ./deploy.sh --tag ${PREV:-<previous-tag>}"
+    if [[ "$CLEAN_DB" == 1 && "$HISTORY_DAYS" -gt 0 ]]; then
+      echo ""
+      echo "==> Loading ${HISTORY_DAYS} days of history in the background (takes hours, resumable)"
+      nohup "${COMPOSE[@]}" exec -T backend \
+        python -m backend.app.services.initial_load --days "$HISTORY_DAYS" > initial_load.log 2>&1 &
+      echo "Progress:     tail -f initial_load.log"
+      echo "Status:       ${COMPOSE[*]} exec backend python -m backend.app.services.initial_load --status"
+      echo "If it stops, run the same command again; it continues from the next day."
+    fi
     exit 0
   fi
-  sleep 2
+  sleep 3
 done
-echo "WARNING: backend didn't pass /health in time. Check logs:  ${COMPOSE[*]} logs backend"
+echo "ERROR: not healthy in time. Logs: ${COMPOSE[*]} logs backend frontend" >&2
+echo "Rollback: ./deploy.sh --tag ${PREV:-<previous-tag>}" >&2
 exit 1

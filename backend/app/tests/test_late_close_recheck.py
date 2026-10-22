@@ -180,6 +180,7 @@ class TestRecheckStart:
         assert zs.recheck_start(_FakeConn(None), "ZONAL", datetime(2026, 10, 14)) is None
 
 
+@pytest.mark.usefixtures("db_available")   # GET_LOCK needs a real MySQL
 class TestCrossProcessSyncLock:
     """Two backends on one database must not sync at once (2026-10-18)."""
 

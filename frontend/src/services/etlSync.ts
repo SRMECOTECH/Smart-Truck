@@ -103,3 +103,26 @@ export const runSyncNow = () => backendApi.post('/tta/sync/run');
 export const startBackfill = (from_date: string, to_date: string, chunk_days: number) =>
   backendApi.post('/tta/sync/backfill', { from_date, to_date, chunk_days });
 export const getBackfillStatus = () => backendApi.get<BackfillState>('/tta/sync/backfill/status');
+
+// GET /api/v1/health/data — the go-live status page (public, no business data).
+export interface FeedHealth {
+  enabled: boolean;
+  state: 'ok' | 'stale' | 'failing' | 'off';
+  interval_minutes: number;
+  data_age_minutes: number | null;
+  watermark: string | null;
+  last_run: { status?: string | null; finished_at?: string | null; error?: string | null; gps_deferred?: number | null };
+  consecutive_failed_runs: number;
+}
+
+export interface DataHealth {
+  status: 'ok' | 'stale' | 'failing';
+  checked_at: string;
+  feeds: { zonal: FeedHealth; local: FeedHealth };
+  trips_missing_gps_kpis_2d: number;
+  last_gps_purge: Record<string, any> | null;
+  last_backup: Record<string, any> | null;
+  schema: { status?: string; failed?: { file: string; error: string }[] } & Record<string, any>;
+}
+
+export const getDataHealth = () => backendApi.get<DataHealth>('/health/data');

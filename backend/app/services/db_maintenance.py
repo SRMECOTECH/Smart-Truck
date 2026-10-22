@@ -29,6 +29,7 @@ import gzip
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 from datetime import datetime, timedelta
@@ -101,25 +102,87 @@ def _archive_dir() -> Path:
 # 1. BACKUP (mysqldump + gzip + rotation)
 # ============================================
 
+# \r?: mysqldump.exe on Windows writes CRLF (an export of the dev DB lost the
+# comma after trip_key, 2026-10-22).
+_GENERATED = re.compile(rb"^  `(\w+)` (.+?) GENERATED ALWAYS AS (\(.*\)) (STORED|VIRTUAL)(.*?)(,?)(\r?\n)$")
+
+
+def mysql_compat(lines):
+    r"""Make the image's mysqldump output restorable with the MySQL 8 client.
+
+    The image's mysqldump is MariaDB's (Debian default-mysql-client). Two of its
+    habits break a restore into MySQL 8 (found 2026-10-21):
+      - line 1 "/*M!999999\- enable the sandbox mode */" aborts the mysql client;
+      - it writes VALUES for generated columns (trips.trip_key), which MySQL
+        refuses (ERROR 3105).
+    So: drop the sandbox line, declare stored generated columns as plain columns
+    while the data loads, and turn them back into generated columns at the end
+    (MySQL recomputes the values).
+    """
+    table, restore = None, []
+    for i, line in enumerate(lines):
+        if i == 0 and line.startswith(b"/*M!999999"):
+            continue
+        if line.startswith(b"/*!50013 DEFINER="):
+            continue   # views then belong to whoever restores (no SET_USER_ID needed)
+        if line.startswith(b"CREATE TABLE `"):
+            table = line.split(b"`")[1]
+        m = _GENERATED.match(line)
+        if m:
+            col, typ, expr, kind, rest, comma, eol = m.groups()
+            if kind != b"STORED":
+                raise RuntimeError(f"backup: VIRTUAL column {table}.{col} is not handled")
+            restore.append(b"ALTER TABLE `%s` MODIFY `%s` %s GENERATED ALWAYS AS %s STORED%s;\n"
+                           % (table, col, typ, expr, rest))
+            line = b"  `%s` %s DEFAULT NULL%s%s" % (col, typ, comma, eol)
+        yield line
+    if restore:
+        yield b"\n-- generated columns, loaded as plain columns above\n"
+        yield from restore
+
+
 def run_backup() -> dict:
-    dump_exe = Path(settings.MYSQL_BIN_DIR) / "mysqldump.exe"
-    if not dump_exe.exists():
-        dump_exe = Path("mysqldump")  # hope it's on PATH
+    """mysqldump the database, gzipped, keeping the newest BACKUP_KEEP.
+
+    BACKUP_EXCLUDE_TABLES (default tta_trip_gps) are left out: raw pings are
+    the bulk of the database, every KPI built from them lives in the gps_trip_*
+    fact tables, and the pings themselves are archived on purge and can be
+    re-fetched from eTrans. Set it empty to back them up too.
+    """
+    import os
+    import shutil
+    exe = Path(settings.MYSQL_BIN_DIR) / "mysqldump.exe"
+    dump_exe = str(exe) if exe.exists() else shutil.which("mysqldump")
+    if not dump_exe:
+        raise RuntimeError("mysqldump not found (install default-mysql-client in the image, "
+                           "or set MYSQL_BIN_DIR)")
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_path = _backup_dir() / f"smart_truck_{ts}.sql.gz"
 
-    cmd = [str(dump_exe), f"-h{settings.DB_HOST}", f"-P{settings.DB_PORT}",
-           f"-u{settings.DB_USER}", f"-p{settings.DB_PASSWORD}",
-           "--single-transaction", "--quick", "--routines", settings.DB_NAME]
-    logger.info("Backing up %s -> %s", settings.DB_NAME, out_path.name)
+    excluded = [t.strip() for t in os.getenv("BACKUP_EXCLUDE_TABLES", "tta_trip_gps").split(",") if t.strip()]
+    # Password via MYSQL_PWD, not -p: a command-line password shows in `ps`.
+    base = [dump_exe, f"-h{settings.DB_HOST}", f"-P{settings.DB_PORT}", f"-u{settings.DB_USER}",
+            "--single-transaction", "--quick", "--no-tablespaces"]
+    passes = [
+        # Excluded tables: structure only, written FIRST - the view
+        # v_fence_metrics_stale references tta_trip_gps, so a restore without
+        # the table fails (found 2026-10-21).
+        *([base + ["--no-data", settings.DB_NAME, *excluded]] if excluded else []),
+        base + ["--routines", *[f"--ignore-table={settings.DB_NAME}.{t}" for t in excluded],
+                settings.DB_NAME],
+    ]
+    logger.info("Backing up %s -> %s (excluding %s)", settings.DB_NAME, out_path.name, excluded)
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    env = {**os.environ, "MYSQL_PWD": settings.DB_PASSWORD}
     with gzip.open(out_path, "wb") as gz:
-        assert proc.stdout is not None
-        for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
-            gz.write(chunk)
-    _, err = proc.communicate()
+        for cmd in passes:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            assert proc.stdout is not None
+            gz.writelines(mysql_compat(proc.stdout))
+            _, err = proc.communicate()
+            if proc.returncode != 0:
+                break
     if proc.returncode != 0:
         out_path.unlink(missing_ok=True)
         raise RuntimeError(f"mysqldump failed: {err.decode(errors='replace')[:400]}")
@@ -132,13 +195,41 @@ def run_backup() -> dict:
         old.unlink()
         removed.append(old.name)
 
+    # GPS archives written by the purge: keep GPS_ARCHIVE_KEEP_DAYS (they
+    # otherwise grow forever on the same disk as MySQL).
+    keep_days = int(os.getenv("GPS_ARCHIVE_KEEP_DAYS", "90"))
+    cutoff = datetime.now().timestamp() - keep_days * 86400
+    for old in _archive_dir().glob("gps_*.jsonl.gz"):
+        if old.stat().st_mtime < cutoff:
+            old.unlink()
+            removed.append(old.name)
+
     return {
         "status": "ok",
         "backup_file": out_path.name,
         "size_mb": round(out_path.stat().st_size / 1e6, 2),
         "kept": min(len(backups), settings.BACKUP_KEEP),
+        "excluded_tables": excluded,
         "rotated_out": removed,
     }
+
+
+def record_maintenance(key: str, result: dict) -> None:
+    """Save a scheduled job's outcome (maint_last_purge / maint_last_backup)
+    for the /health/data status page."""
+    import json as _json
+    from config.database import get_connection as _gc
+    conn = _gc()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO app_settings (s_key, s_value) VALUES (%s, %s) "
+                        "ON DUPLICATE KEY UPDATE s_value=VALUES(s_value)",
+                        (key, _json.dumps({"at": datetime.now().isoformat(timespec="seconds"),
+                                           **{k: v for k, v in result.items()
+                                              if isinstance(v, (str, int, float, bool, type(None)))}})))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # ============================================

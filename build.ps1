@@ -33,7 +33,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Tag = 'latest',
+    [string]$Tag = '',
     [switch]$WithMl,
     [switch]$BackendOnly,
     [switch]$NoGzip,
@@ -52,9 +52,19 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     throw "docker not found on PATH. Start Docker Desktop and retry."
 }
 
+# Default tag = git commit, so every release keeps its own images and the
+# previous one stays available for rollback on the VM (see DEPLOY.md).
+if (-not $Tag) {
+    $Tag = (git rev-parse --short HEAD 2>$null)
+    if (-not $Tag) { $Tag = Get-Date -Format 'yyyyMMddHHmm' }
+}
+if (git status --porcelain --untracked-files=no 2>$null) {
+    Write-Warning "Uncommitted changes - the image tag ($Tag) won't match the code exactly."
+}
 $BackendImg  = "smart-truck-backend:$Tag"
 $FrontendImg = "smart-truck-frontend:$Tag"
 $MlImg       = "smart-truck-ml:$Tag"
+$ChatbotImg  = "smart-truck-chatbot:$Tag"
 
 Write-Step "Building backend image  ($BackendImg)"
 docker build -f docker/Dockerfile.backend -t $BackendImg .
@@ -65,7 +75,10 @@ if (-not $BackendOnly) {
     Write-Step "Building frontend image ($FrontendImg)"
     docker build -f docker/Dockerfile.frontend -t $FrontendImg .
     Assert-LastExit 'frontend build'
-    $images += $FrontendImg
+    Write-Step "Building chatbot image ($ChatbotImg)"
+    docker build -f docker/Dockerfile.chatbot -t $ChatbotImg .
+    Assert-LastExit 'chatbot build'
+    $images += $FrontendImg, $ChatbotImg
 } else {
     Write-Step "Skipping frontend image (-BackendOnly)"
 }

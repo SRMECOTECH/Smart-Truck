@@ -38,6 +38,8 @@ export default defineConfig(({ mode }) => {
       // Map basemap (src/lib/mapTiles.ts). Empty = the built-in default.
       'import.meta.env.VITE_MAP_TILE_URL': JSON.stringify(pick('VITE_MAP_TILE_URL', '')),
       'import.meta.env.VITE_MAP_TILE_ATTRIBUTION': JSON.stringify(pick('VITE_MAP_TILE_ATTRIBUTION', '')),
+      // '0' hides the ML pages (src/lib/features.ts) when the ML service isn't deployed.
+      'import.meta.env.VITE_ENABLE_ML': JSON.stringify(pick('VITE_ENABLE_ML', '1')),
     },
   }
 })

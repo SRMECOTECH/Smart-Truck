@@ -1,13 +1,20 @@
-# Smart-Truck Backend API (FastAPI / uvicorn) — connects to an EXTERNAL MySQL.
+# Smart-Truck Backend API (FastAPI / uvicorn) - connects to an EXTERNAL MySQL.
 # Build context = repo root:  docker build -f docker/Dockerfile.backend .
 FROM python:3.12-slim AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    TZ=Asia/Kolkata
 
 WORKDIR /app
+
+# mysqldump for the daily backup job; tzdata so TZ applies (the sync windows
+# use local time and eTrans works in IST - on UTC they ran 5.5 h behind).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends default-mysql-client tzdata \
+ && rm -rf /var/lib/apt/lists/*
 
 # Deps first (better layer caching). pymysql is pure-Python; pandas/numpy and
 # cryptography (abi3) ship manylinux wheels, so no build toolchain is needed on
@@ -16,20 +23,28 @@ WORKDIR /app
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --upgrade pip && pip install -r backend/requirements.txt
 
-# App code needed at runtime: the backend, shared config, and the migration
-# SQL files (bootstrap.py auto-applies them from /app/migrations on startup).
+# App code needed at runtime: the backend, shared config, the migration SQL
+# (bootstrap.py auto-applies it on startup) and the operator scripts the
+# runbook uses (initial load, compare_etrans, catch-up tools).
 COPY backend/ ./backend/
 COPY config/ ./config/
 COPY migrations/ ./migrations/
+COPY scripts/ ./scripts/
 
-# Writable runtime dirs (also mounted as volumes in compose).
-RUN mkdir -p /app/uploads /app/backups /app/logs /app/ml_models /app/data
+# Writable runtime dirs (also mounted as named volumes in compose, which take
+# this ownership on first use). Runs as a non-root user.
+RUN useradd --create-home --uid 10001 app \
+ && mkdir -p /app/uploads /app/backups/archive /app/logs /app/ml_models /app/data \
+ && chown -R app:app /app/uploads /app/backups /app/logs /app/ml_models /app/data
+USER app
 
 EXPOSE 8090
 
 # Liveness: /health does no DB work, so it stays 200 even if MySQL is down
-# (the app's own 503 handler distinguishes DB-down on data endpoints).
+# (data freshness is /api/v1/health/data, for monitors).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8090/health',timeout=4).status==200 else 1)" || exit 1
 
-CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8090"]
+# ONE process on purpose: the in-process scheduler runs the syncs and nightly
+# jobs; extra workers would each start a scheduler.
+CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8090", "--proxy-headers"]

@@ -15,12 +15,33 @@ Overlap protection is defence-in-depth:
 """
 
 import logging
+from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from config.settings import settings
+
+# First tick soon after (re)scheduling instead of one full interval later:
+# otherwise every deploy/restart froze zonal data for up to an hour. Zonal and
+# local are staggered so they don't meet at the shared sync lock.
+FIRST_RUN_DELAY_MIN = {"zonal": 2, "local": 5}
+# APScheduler's default misfire_grace_time is 1 s: a tick that fires even 1 s
+# late (busy process, host asleep) is DROPPED. Seen in the staging rehearsal
+# (2026-10-20: local runs missed by 1.1 s and 3.6 s, skipped). Every job below
+# gets a grace of its own interval; coalesce=True folds a backlog into one run.
+
+
+def _first_run(feed: str) -> datetime:
+    return datetime.now(timezone.utc) + timedelta(minutes=FIRST_RUN_DELAY_MIN[feed])
+
+
+def _daily_ist(hhmm: str) -> CronTrigger:
+    """Daily trigger at "HH:MM" India time (GPS_PURGE_TIME / BACKUP_TIME).
+    A bad value fails at startup, where it is seen, not silently at 3 am."""
+    h, m = (int(x) for x in hhmm.strip().split(":"))
+    return CronTrigger(hour=h, minute=m, timezone="Asia/Kolkata")
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +50,7 @@ JOB_ID = "tms_api_sync"
 WP_JOB_ID = "tms_waypoint_refresh"
 LOCAL_JOB_ID = "tms_local_sync"
 PURGE_JOB_ID = "gps_retention_purge"
+BACKUP_JOB_ID = "daily_backup"
 
 
 def _job() -> None:
@@ -53,14 +75,39 @@ def _purge_job() -> None:
     if not _sync_lock.acquire(blocking=False):
         logger.info("GPS purge skipped: a sync is running")
         return
+    from backend.app.services.db_maintenance import record_maintenance
     try:
         conn = get_connection(read_timeout=3600, write_timeout=3600)
         try:
-            logger.info("GPS purge: %s", run_gps_purge(conn))
+            result = run_gps_purge(conn)
+            logger.info("GPS purge: %s", result)
         finally:
             conn.close()
+    except Exception as e:  # noqa: BLE001
+        logger.exception("GPS purge failed")
+        result = {"status": "error", "error": str(e)[:300]}
     finally:
         _sync_lock.release()
+    record_maintenance("maint_last_purge", result)
+
+
+def _backup_job() -> None:
+    """Daily mysqldump (raw pings excluded, see run_backup) + binlog trim.
+    Runs after the purge so the dump is of the trimmed database."""
+    from backend.app.core.database import get_connection
+    from backend.app.services.db_maintenance import record_maintenance, run_backup, run_binlog_purge
+    try:
+        result = run_backup()
+        conn = get_connection()
+        try:
+            result["binlog"] = str(run_binlog_purge(conn).get("status"))
+        finally:
+            conn.close()
+        logger.info("Backup: %s", result)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Backup failed")
+        result = {"status": "error", "error": str(e)[:300]}
+    record_maintenance("maint_last_backup", result)
 
 
 def _local_job() -> None:
@@ -89,6 +136,8 @@ def apply_local_config() -> None:
             trigger=IntervalTrigger(minutes=minutes),
             id=LOCAL_JOB_ID,
             name="TMS LOCAL trip+GPS API sync",
+            next_run_time=_first_run("local"),
+            misfire_grace_time=minutes * 60,
             max_instances=1,      # never run two ticks concurrently
             coalesce=True,        # collapse missed ticks into one
             replace_existing=True,
@@ -120,6 +169,8 @@ def apply_config(enabled: bool, interval_minutes: int) -> None:
             trigger=IntervalTrigger(minutes=max(1, int(interval_minutes))),
             id=JOB_ID,
             name="TMS trip+GPS API sync",
+            next_run_time=_first_run("zonal"),
+            misfire_grace_time=max(1, int(interval_minutes)) * 60,
             max_instances=1,      # never run two ticks concurrently
             coalesce=True,        # collapse missed ticks into one
             replace_existing=True,
@@ -141,6 +192,7 @@ def apply_config(enabled: bool, interval_minutes: int) -> None:
             _waypoint_job,
             trigger=IntervalTrigger(hours=wp_hours),
             id=WP_JOB_ID,
+            misfire_grace_time=int(wp_hours * 3600),
             name="TMS waypoint registry refresh",
             max_instances=1,
             coalesce=True,
@@ -152,15 +204,22 @@ def apply_config(enabled: bool, interval_minutes: int) -> None:
         logger.info("Waypoint registry refresh removed (no feed enabled)")
 
     # Daily GPS retention purge (archived first), whenever a feed is loading.
-    # 21:00 UTC = 02:30 IST, outside the working day. Every GPS KPI is built
+    # GPS_PURGE_TIME (default 02:30 IST), outside the working day. Every GPS KPI is built
     # from the per-trip facts, so deleting old pings shrinks nothing.
     if enabled or local_on:
-        sched.add_job(_purge_job, trigger=CronTrigger(hour=21, minute=0), id=PURGE_JOB_ID,
+        sched.add_job(_purge_job, trigger=_daily_ist(settings.GPS_PURGE_TIME), id=PURGE_JOB_ID,
+                      misfire_grace_time=3 * 3600,
                       name="GPS retention purge", max_instances=1, coalesce=True,
                       replace_existing=True)
         logger.info("GPS retention purge scheduled daily (%s days)", settings.GPS_RETENTION_DAYS)
-    elif sched.get_job(PURGE_JOB_ID):
-        sched.remove_job(PURGE_JOB_ID)
+        sched.add_job(_backup_job, trigger=_daily_ist(settings.BACKUP_TIME), id=BACKUP_JOB_ID,
+                      misfire_grace_time=3 * 3600,
+                      name="Daily database backup", max_instances=1, coalesce=True,
+                      replace_existing=True)
+    else:
+        for jid in (PURGE_JOB_ID, BACKUP_JOB_ID):
+            if sched.get_job(jid):
+                sched.remove_job(jid)
 
     # The local feed is scheduled on its own terms, inside this call so there
     # is a single entry point, but NOT gated on the zonal `enabled` above.

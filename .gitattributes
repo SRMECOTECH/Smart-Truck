@@ -1,0 +1,4 @@
+# Run on the Linux VM / inside containers: CRLF breaks /bin/sh.
+*.sh text eol=lf
+docker/*.conf text eol=lf
+docker/*.inc text eol=lf

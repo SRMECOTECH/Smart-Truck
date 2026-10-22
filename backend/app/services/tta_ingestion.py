@@ -21,7 +21,6 @@ Supported input shapes (dynamic — all can repeat in one file):
 
 Called from:
   1. API: POST /api/v1/tta/upload  (file upload)
-  2. API: POST /api/v1/tta/ingest-path  (server-side path)
   3. CLI: python -m backend.app.services.tta_ingestion <file>
 """
 

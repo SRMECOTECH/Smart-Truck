@@ -1,0 +1,18 @@
+# MySQL 8 settings for the Smart-Truck VM (16 GB RAM, MySQL + the app containers).
+# Install: copy to /etc/mysql/conf.d/ (native) or mount into the MySQL container
+# at /etc/mysql/conf.d/smarttruck.cnf, then restart MySQL. See DEPLOY.md.
+#
+# Why: on the dev box the default 128 MB buffer pool made GPS ingest/derivation
+# crawl (every insert read index pages from disk; 2026-10-19). The app
+# containers are capped at ~5.3 GB (backend 4g, chatbot 1g, frontend 256m),
+# leaving ~6 GB for MySQL's pool plus the OS.
+[mysqld]
+innodb_buffer_pool_size        = 6G
+innodb_redo_log_capacity       = 1G
+innodb_flush_log_at_trx_commit = 2        # ~1 s of commits at risk on an OS crash; GPS bulk loads x10 faster
+innodb_flush_method            = O_DIRECT
+max_connections                = 200      # app opens a connection per request/job
+wait_timeout                   = 28800    # the sync lock raises its own session to 24 h
+default_time_zone              = '+05:30' # NOW() in IST, same as the app containers (TZ=Asia/Kolkata)
+binlog_expire_logs_seconds     = 259200   # 3 days; daily dumps cover older points in time
+max_allowed_packet             = 64M      # GPS batch inserts

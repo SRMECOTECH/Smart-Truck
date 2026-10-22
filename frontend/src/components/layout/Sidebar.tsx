@@ -6,6 +6,7 @@ import {
   BarChart3, Search, Grid3X3,
 } from 'lucide-react';
 import { NAV_ITEMS } from '../../lib/constants';
+import { ML_ENABLED } from '../../lib/features';
 import ConsignorSwitcher from './ConsignorSwitcher';
 
 const ANALYTICS_SUBNAV = [
@@ -54,7 +55,7 @@ export default function Sidebar() {
       </div>
       <ConsignorSwitcher />
       <nav className="flex-1 py-4 px-3 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.map(item => {
+        {NAV_ITEMS.filter(i => ML_ENABLED || !i.path.startsWith('/ml')).map(item => {
           // Collapsible TTA Analytics group
           if (item.path === '/analytics') {
             return (

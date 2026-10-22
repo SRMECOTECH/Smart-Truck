@@ -11,6 +11,7 @@ import { useDateRange } from '../hooks/useDateRange';
 import { useDateKpiDrill } from '../hooks/useKpiDrill';
 import { getFleetSummary, getDailyTrend, getTopDrivers } from '../services/dashboard';
 import { predictEta, recommendDrivers } from '../services/ml';
+import { ML_ENABLED } from '../lib/features';
 import { CHART_COLORS } from '../lib/colors';
 import { KPI_INFO } from '../lib/kpiInfo';
 import { formatNumber, formatDistance, formatSpeed, formatPercent, rateTextClass } from '../lib/formatters';
@@ -244,8 +245,8 @@ export default function Dashboard() {
           ) : <Spinner />}
         </div>
 
-        {/* ML Quick Actions + Query */}
-        <div className="bg-gray-900 rounded-xl border border-gray-800 p-5">
+        {/* ML Quick Actions + Query — needs the ML service */}
+        {ML_ENABLED && <div className="bg-gray-900 rounded-xl border border-gray-800 p-5">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-lg font-semibold text-white flex items-center gap-2">
               <Sparkles className="w-5 h-5 text-blue-400" /> ML Quick Actions
@@ -274,7 +275,7 @@ export default function Dashboard() {
             </h3>
             <QuickQuery />
           </div>
-        </div>
+        </div>}
       </div>
     </PageContainer>
   );

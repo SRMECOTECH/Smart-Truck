@@ -564,6 +564,10 @@ async def get_migration_status() -> dict:
 @mcp.tool()
 async def refresh_summaries() -> dict:
     """Refresh all summary tables (driver, route, vehicle, daily, time patterns). Idempotent POST. Global admin — not consignor-scoped."""
+    # Production chatbot is public with no login and reaches the backend
+    # directly (not via nginx's admin rule), so it must not trigger writes.
+    if os.getenv("MCP_READ_ONLY", "0") == "1":
+        return {"status": "refused", "reason": "admin actions are disabled in the public chatbot"}
     async with httpx.AsyncClient(timeout=120) as client:
         r = await client.post(f"{BACKEND_URL}/migrate/refresh-summaries")
         r.raise_for_status()

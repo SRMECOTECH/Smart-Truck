@@ -1,7 +1,16 @@
-# Smart-Truck — VM deployment (connects to an EXTERNAL MySQL already on the VM).
+# Smart-Truck - VM deployment (connects to an EXTERNAL MySQL on the same VM).
 # Images are prebuilt & transferred as a tar (see build.sh / deploy.sh); this
 # file only RUNS them, it does not build. Config comes from ./.env.
+#
+# Public surface = the frontend's nginx on WEB_PORT (8080) ONLY. nginx serves
+# the dashboards, proxies /api (writes + admin routes need an ADMIN_ALLOW_CIDRS
+# IP) and /chat. The backend API is published on the VM's loopback only, for
+# the operator (initial load, curl). See DEPLOY.md.
 name: smart-truck
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
 
 services:
   backend:
@@ -15,9 +24,9 @@ services:
       UPLOAD_DIR: /app/uploads
       BACKUP_DIR: /app/backups
       ML_MODELS_DIR: /app/ml_models
-    # Lets DB_HOST=host.docker.internal reach a MySQL that publishes 3306 on the
-    # VM host. If your MySQL is only on a docker network, use the `networks`
-    # block at the bottom instead and set DB_HOST=<mysql-container-name>.
+      TZ: Asia/Kolkata
+      ENV: production
+    # Lets DB_HOST=host.docker.internal reach the MySQL on the VM host.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -25,33 +34,51 @@ services:
       - st_backups:/app/backups
       - st_logs:/app/logs
       - st_models:/app/ml_models
-      - ./data:/app/data          # drop trip_data.csv / Waypoint_*.xls here for CSV migration
+      - ./data:/app/data
     ports:
-      - "${BACKEND_PORT:-8090}:8090"   # direct API access (chatbot/MCP); frontend also proxies it
+      - "127.0.0.1:${BACKEND_PORT:-8090}:8090"   # loopback only - never public
+    mem_limit: 4g          # GPS ingest is the heavy part; MySQL needs the rest of 16 GB
+    logging: *logging
     networks: [st_net]
 
-  # frontend:
-  #   image: smart-truck-frontend:${IMAGE_TAG:-latest}
-  #   restart: unless-stopped
-  #   depends_on: [backend]
-  #   ports:
-  #     - "${WEB_PORT:-8080}:80"
-  #   networks: [st_net]
+  frontend:
+    image: smart-truck-frontend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      backend: { condition: service_healthy }
+    environment:
+      TZ: Asia/Kolkata
+      # Who may write / use admin screens (ETL sync, maintenance), comma-separated
+      # CIDRs, e.g. 203.0.113.10/32. Empty = only from the VM itself.
+      ADMIN_ALLOW_CIDRS: ${ADMIN_ALLOW_CIDRS:-}
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    mem_limit: 256m
+    logging: *logging
+    networks: [st_net]
 
-  # # Optional, heavy (torch/xgboost/...). Enable with:  --profile ml
+  chatbot:
+    image: smart-truck-chatbot:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      backend: { condition: service_healthy }
+    environment:
+      TZ: Asia/Kolkata
+      BACKEND_URL: http://backend:8090/api/v1
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      MCP_ENABLE_ML: "0"
+      MCP_READ_ONLY: "1"
+    # No published port: reachable only through nginx at /chat/.
+    mem_limit: 1g
+    logging: *logging
+    networks: [st_net]
+
+  # ML service: not part of this release (VITE_ENABLE_ML=0 hides its pages).
   # ml:
   #   image: smart-truck-ml:${IMAGE_TAG:-latest}
   #   restart: unless-stopped
   #   profiles: ["ml"]
   #   env_file: [.env]
-  #   environment:
-  #     ML_SERVICE_PORT: "8001"
-  #     ML_MODELS_DIR: /app/ml_models
-  #   extra_hosts:
-  #     - "host.docker.internal:host-gateway"
-  #   volumes:
-  #     - st_models:/app/ml_models
-  #     - st_logs:/app/logs
   #   networks: [st_net]
 
 volumes:
@@ -63,11 +90,3 @@ volumes:
 networks:
   st_net:
     driver: bridge
-  # --- Alternative MySQL connectivity (container-to-container) ---------------
-  # If your MySQL is NOT published on the host but lives on its own docker
-  # network, uncomment below, set DB_HOST=<mysql-container-name> in .env, and
-  # add `mysql_net` to each service's `networks:` list above.
-  #
-  # mysql_net:
-  #   external: true
-  #   name: <the-network-your-mysql-container-is-on>

@@ -62,7 +62,7 @@ def test_purge_is_scheduled_with_any_feed(monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def conn():
+def conn(db_available):
     from backend.app.core.database import get_connection
     c = get_connection(read_timeout=3600, write_timeout=3600)
     yield c

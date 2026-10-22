@@ -92,77 +92,111 @@ def _apply_sql_file(conn, filename: str) -> dict:
     return {"file": filename, "applied": applied, "skipped": skipped}
 
 
+# Outcome of the last bootstrap, for the /health/data status page.
+BOOTSTRAP_STATE: dict = {"status": "not_run", "failed": []}
+
+
 def bootstrap_database() -> dict:
     """Ensure the database and all tables exist. Idempotent; safe on every boot."""
     if not settings.AUTO_MIGRATE:
         logger.info("Bootstrap: AUTO_MIGRATE disabled, skipping schema setup.")
+        BOOTSTRAP_STATE.update({"status": "disabled"})
         return {"status": "disabled"}
 
     # 1. Create the database itself if the server is empty.
     init_database()
 
     # 2-4. Apply schema files (order matters: base tables before the ALTERs).
-    conn = get_connection()
+    # Each file on its own: a failure is recorded and the rest still apply,
+    # and the outcome is kept for /health/data so a partial schema is visible
+    # instead of silently half-working. Long timeout: the backfill UPDATEs in
+    # schema_trip_legs / schema_trip_deliveries scan whole tables on a big DB.
+    files = [
+        "schema.sql",
+        "schema_tta.sql",
+        "add_consignor_dimension.sql",
+        "schema_plant_delay_cache.sql",
+        "add_gps_ping_count.sql",
+        # Splits the administrative closure off trips.trip_end, which now
+        # means the arrival only. Must be applied before any request is
+        # served: /trips selects trip_closed_at.
+        "add_trip_closed_at.sql",
+        # Denominator of driver_summary.eta_success_rate, so consumers can
+        # tell "100% of 10" from "100% of the 2 we know about".
+        "add_eta_known_count.sql",
+        # Pilferage-hotspot tables. Without this a fresh deploy would 500 on
+        # GET /hotspots ("table doesn't exist") instead of returning an empty
+        # queue — the extract/refresh endpoints create the schema themselves,
+        # but a read must not depend on a write having run first.
+        "schema_hotspots.sql",
+        # Geofence master + the fence-crossing metrics derived from it.
+        # Must come after schema_tta.sql (FKs to tta_trips) and after
+        # schema_hotspots.sql (the derive path seeds fences from
+        # gps_facility_anchors). db_maintenance's purge guard reads
+        # tta_trip_fence_metrics, so a boot that skipped this file would
+        # make the purge refuse everything.
+        "schema_geofence.sql",
+        # Fence PURPOSE as its own table, plus boundary versioning. Additive
+        # only: s_role and uq_fence are untouched, so resolve_fence and every
+        # existing metric keep working. Swapping the unique key is phase 1b and
+        # collides on JAMSHEDPUR -- see
+        # docs/superpowers/decisions/2026-09-05-geofence-model.md.
+        "schema_geofence_purposes.sql",
+        # s_role is VARCHAR(12) and the purpose vocabulary it draws from is
+        # VARCHAR(32); LOADING_PLANT is 13 characters and raises 1406 under
+        # STRICT_TRANS_TABLES, or truncates silently without it. Pure
+        # widening, after the purposes file that introduces the vocabulary.
+        "widen_fence_role.sql",
+        # Trip scope (ZONAL/LOCAL) + the local feed's own columns. Must run
+        # after schema_tta.sql. The DEFAULT marks every existing row as
+        # ZONAL as it applies, so no backfill step exists to be skipped.
+        "add_trip_scope.sql",
+        # trips.trip_scope: local trips are mirrored into `trips` too; every
+        # reader filters through core.sql.trips_from() (ZONAL by default).
+        "add_trips_scope.sql",
+        # Per-trip route trace for Route Analysis. db_maintenance's purge
+        # guard reads it, so like schema_geofence.sql it must exist on boot.
+        "schema_trip_route.sql",
+        # GPS silences + the place grid behind the suspicious-stop rule.
+        "schema_route_suspicion.sql",
+        # One row per delivery leg; the trip tables keep one leg per trip number.
+        "schema_trip_legs.sql",
+        # Legacy `trips` one row per delivery: trip_no / trip_key + the
+        # summaries' delivery counts. After schema_tta.sql (joins tta_trips).
+        "schema_trip_deliveries.sql",
+        # Per-trip GPS facts: every GPS KPI reads these, never raw pings,
+        # so pings can be purged after GPS_RETENTION_DAYS.
+        "schema_gps_trip_facts.sql",
+    ]
+    results, failed = [], []
+    conn = get_connection(read_timeout=3600, write_timeout=3600)
     try:
-        results = [
-            _apply_sql_file(conn, "schema.sql"),
-            _apply_sql_file(conn, "schema_tta.sql"),
-            _apply_sql_file(conn, "add_consignor_dimension.sql"),
-            _apply_sql_file(conn, "schema_plant_delay_cache.sql"),
-            _apply_sql_file(conn, "add_gps_ping_count.sql"),
-            # Splits the administrative closure off trips.trip_end, which now
-            # means the arrival only. Must be applied before any request is
-            # served: /trips selects trip_closed_at.
-            _apply_sql_file(conn, "add_trip_closed_at.sql"),
-            # Denominator of driver_summary.eta_success_rate, so consumers can
-            # tell "100% of 10" from "100% of the 2 we know about".
-            _apply_sql_file(conn, "add_eta_known_count.sql"),
-            # Pilferage-hotspot tables. Without this a fresh deploy would 500 on
-            # GET /hotspots ("table doesn't exist") instead of returning an empty
-            # queue — the extract/refresh endpoints create the schema themselves,
-            # but a read must not depend on a write having run first.
-            _apply_sql_file(conn, "schema_hotspots.sql"),
-            # Geofence master + the fence-crossing metrics derived from it.
-            # Must come after schema_tta.sql (FKs to tta_trips) and after
-            # schema_hotspots.sql (the derive path seeds fences from
-            # gps_facility_anchors). db_maintenance's purge guard reads
-            # tta_trip_fence_metrics, so a boot that skipped this file would
-            # make the purge refuse everything.
-            _apply_sql_file(conn, "schema_geofence.sql"),
-            # Fence PURPOSE as its own table, plus boundary versioning. Additive
-            # only: s_role and uq_fence are untouched, so resolve_fence and every
-            # existing metric keep working. Swapping the unique key is phase 1b and
-            # collides on JAMSHEDPUR -- see
-            # docs/superpowers/decisions/2026-09-05-geofence-model.md.
-            _apply_sql_file(conn, "schema_geofence_purposes.sql"),
-            # s_role is VARCHAR(12) and the purpose vocabulary it draws from is
-            # VARCHAR(32); LOADING_PLANT is 13 characters and raises 1406 under
-            # STRICT_TRANS_TABLES, or truncates silently without it. Pure
-            # widening, after the purposes file that introduces the vocabulary.
-            _apply_sql_file(conn, "widen_fence_role.sql"),
-            # Trip scope (ZONAL/LOCAL) + the local feed's own columns. Must run
-            # after schema_tta.sql. The DEFAULT marks every existing row as
-            # ZONAL as it applies, so no backfill step exists to be skipped.
-            _apply_sql_file(conn, "add_trip_scope.sql"),
-            # trips.trip_scope: local trips are mirrored into `trips` too; every
-            # reader filters through core.sql.trips_from() (ZONAL by default).
-            _apply_sql_file(conn, "add_trips_scope.sql"),
-            # Per-trip route trace for Route Analysis. db_maintenance's purge
-            # guard reads it, so like schema_geofence.sql it must exist on boot.
-            _apply_sql_file(conn, "schema_trip_route.sql"),
-            # GPS silences + the place grid behind the suspicious-stop rule.
-            _apply_sql_file(conn, "schema_route_suspicion.sql"),
-            # One row per delivery leg; the trip tables keep one leg per trip number.
-            _apply_sql_file(conn, "schema_trip_legs.sql"),
-            # Legacy `trips` one row per delivery: trip_no / trip_key + the
-            # summaries' delivery counts. After schema_tta.sql (joins tta_trips).
-            _apply_sql_file(conn, "schema_trip_deliveries.sql"),
-            # Per-trip GPS facts: every GPS KPI reads these, never raw pings,
-            # so pings can be purged after GPS_RETENTION_DAYS.
-            _apply_sql_file(conn, "schema_gps_trip_facts.sql"),
-        ]
+        for f in files:
+            try:
+                results.append(_apply_sql_file(conn, f))
+            except Exception as e:  # noqa: BLE001
+                conn.rollback()
+                logger.exception("Bootstrap: migration %s FAILED", f)
+                failed.append({"file": f, "error": str(e)[:300]})
+                results.append({"file": f, "error": str(e)[:300]})
+        # The sync-run log is defined inline (tta_api_sync._RUNS_DDL), not in
+        # migrations/. Create it now: on a fresh install the status page reads
+        # it before the first sync has finished.
+        try:
+            from backend.app.services.tta_api_sync import _bootstrap_runs
+            _bootstrap_runs(conn)
+        except Exception as e:  # noqa: BLE001
+            conn.rollback()
+            logger.exception("Bootstrap: tta_sync_runs FAILED")
+            failed.append({"file": "tta_sync_runs (inline DDL)", "error": str(e)[:300]})
     finally:
         conn.close()
 
-    logger.info("Bootstrap: database '%s' ready.", settings.DB_NAME)
-    return {"status": "ok", "database": settings.DB_NAME, "migrations": results}
+    status = "ok" if not failed else "partial"
+    BOOTSTRAP_STATE.update({"status": status, "failed": failed})
+    if failed:
+        logger.error("Bootstrap: %d migration file(s) failed: %s", len(failed),
+                     [x["file"] for x in failed])
+    else:
+        logger.info("Bootstrap: database '%s' ready.", settings.DB_NAME)
+    return {"status": status, "database": settings.DB_NAME, "migrations": results}
