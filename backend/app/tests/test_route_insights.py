@@ -244,3 +244,19 @@ def test_spearman_needs_no_scipy_and_matches_pandas(monkeypatch):
     monkeypatch.setitem(sys.modules, "scipy", None)          # as in the image
     monkeypatch.setitem(sys.modules, "scipy.stats", None)
     assert abs(_spearman(a, b) - expected) < 1e-12
+
+
+def test_long_evidence_windows_are_thinned_not_refused():
+    """A 41 h long halt answered 400 (12 h cap, 2026-10-22). Any window is served;
+    over the point cap it is thinned evenly, first and last point kept."""
+    from backend.app.api.routes_analysis import EVIDENCE_MAX_POINTS, _thin
+    pts = list(range(4213))
+    out = _thin(pts)
+    assert len(out) <= EVIDENCE_MAX_POINTS
+    assert out[0] == 0 and out[-1] == 4212
+    assert out == sorted(set(out)), "evenly spaced, no duplicates"
+    assert _thin(list(range(10))) == list(range(10))
+    just_over = _thin(list(range(EVIDENCE_MAX_POINTS + 1)))
+    assert len(just_over) == EVIDENCE_MAX_POINTS, "the cap is used, not half of it"
+    assert just_over[0] == 0 and just_over[-1] == EVIDENCE_MAX_POINTS
+    assert len(set(just_over)) == len(just_over)

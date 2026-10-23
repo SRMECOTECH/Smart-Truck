@@ -72,27 +72,40 @@ def get_lane(origin: str, destination: str, date_from: str = "", date_to: str = 
     return res
 
 
-EVIDENCE_MAX_HOURS = 12      # longest window of raw GPS points returned in one call
+# Most raw GPS points one proof returns. Long halts and GPS-dark gaps run for
+# days, so the WINDOW is not capped (a 12 h cap answered 400 to exactly those,
+# 2026-10-22); a longer event is thinned evenly, first and last point kept.
+EVIDENCE_MAX_POINTS = 1000
+
+
+def _thin(points: list, limit: int = EVIDENCE_MAX_POINTS) -> list:
+    """`limit` evenly spaced points, first and last included. (A fixed stride
+    kept only ~half the cap just above it: 1001 points -> 501.)"""
+    n = len(points)
+    if n <= limit:
+        return points
+    if limit < 2:
+        return points[-1:]
+    return [points[round(i * (n - 1) / (limit - 1))] for i in range(limit)]
 
 
 @router.get("/evidence", description=(
     "Proof for a flagged event: the trip's own record and every raw GPS point the "
     "tracking device sent between `from` and `to` (YYYY-MM-DD HH:MM[:SS]), straight from "
     "tta_trip_gps — time, position, speed, moving flag, device status and the feed's "
-    "nearest named place. Raw points are kept GPS_RETENTION_DAYS; after that `retained` "
+    "nearest named place. Any window length; more than 1000 points are thinned evenly "
+    "(`total_points` = how many there were). Raw points are kept GPS_RETENTION_DAYS; after that `retained` "
     "is false and only the stored event record is left. 404 if the trip is outside the "
     "consignor scope."))
 def get_evidence(trip_id: int, from_: str = Query(..., alias="from"), to: str = Query(...),
                  scope: ConsignorScope = Depends(consignor_scope), conn=Depends(get_db)):
-    from datetime import datetime, timedelta
+    from datetime import datetime
     try:
         t0, t1 = datetime.fromisoformat(from_), datetime.fromisoformat(to)
     except ValueError:
         raise HTTPException(400, "from / to must be YYYY-MM-DD HH:MM[:SS]")
     if t1 < t0:
         t0, t1 = t1, t0
-    if t1 - t0 > timedelta(hours=EVIDENCE_MAX_HOURS):
-        raise HTTPException(400, f"window longer than {EVIDENCE_MAX_HOURS} h")
     with conn.cursor() as cur:
         cur.execute("""SELECT t.i_trip_no, t.i_cnr_id, t.s_trans_name, t.s_asset_id, t.s_device_id,
                               t.s_driver_name, t.s_org_node_name, t.s_dest_node_name, t.s_trip_scope,
@@ -108,6 +121,8 @@ def get_evidence(trip_id: int, from_: str = Query(..., alias="from"), to: str = 
         pings = cur.fetchall()
         cur.execute("SELECT COUNT(*) AS n FROM tta_trip_gps WHERE i_trip_no = %s", (trip_id,))
         retained = cur.fetchone()["n"] > 0
+    total = len(pings)
+    pings = _thin(pings)
     fmt = lambda d: d.strftime("%Y-%m-%d %H:%M:%S") if d else None  # noqa: E731
     return {
         "trip": {"trip_id": trip["i_trip_no"], "transporter": trip["s_trans_name"], "vehicle": trip["s_asset_id"],
@@ -117,9 +132,12 @@ def get_evidence(trip_id: int, from_: str = Query(..., alias="from"), to: str = 
                  "arrived": fmt(trip["dt_trip_ata"]), "close_reason": trip["s_close_reason"]},
         "window": {"from": fmt(t0), "to": fmt(t1)},
         "retained": retained,
-        "note": None if retained else (
-            "The raw GPS points for this trip were cleared after the retention period. "
-            "The stored event record (times, position, distances) is what remains as proof."),
+        "total_points": total,
+        "note": (("The raw GPS points for this trip were cleared after the retention period. "
+                  "The stored event record (times, position, distances) is what remains as proof.")
+                 if not retained else
+                 (f"Long event: showing {len(pings)} of {total} GPS points, evenly spaced "
+                  "(first and last included).") if len(pings) < total else None),
         "pings": [{"time": fmt(p["dt_message"]), "lat": float(p["d_lat"]), "lng": float(p["d_long"]),
                    "speed_kmph": p["i_speed"], "moving": bool(p["is_moving"]) if p["is_moving"] is not None else None,
                    "status": p["s_status"], "nearest_place": p["s_wpnt1"], "nearest_place_m": p["i_wpnt1_mt"],

@@ -55,7 +55,7 @@ def test_purge_is_scheduled_with_any_feed(monkeypatch):
 
     fake = _Fake()
     monkeypatch.setattr(sc, "_ensure_scheduler", lambda: fake)
-    monkeypatch.setattr(type(sc.settings), "TMS_LOCAL_SYNC_ENABLED", True)
+    monkeypatch.setattr(sc, "_local_cfg", lambda: {"enabled": True, "paused": False, "interval_minutes": 15})
     monkeypatch.setattr(type(sc.settings), "TMS_LOCAL_SYNC_READY", property(lambda s: True))
     sc.apply_config(False, 30)
     assert sc.PURGE_JOB_ID in fake.jobs

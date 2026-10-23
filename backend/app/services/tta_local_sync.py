@@ -38,14 +38,18 @@ from config.database import get_connection
 from config.settings import settings
 from backend.app.services.tta_ingestion import clean, parse_dt, parse_duration_min
 from backend.app.services.tta_local_adapter import normalize_local_trip
-from backend.app.services.tta_api_sync import (LOCAL_WATERMARK_KEY, _fetch_gps_resilient,
-                                               _new_totals, _record_run, _request,
+from backend.app.services.tta_api_sync import (LOCAL_WATERMARK_KEY, _end_early,
+                                               _fetch_gps_resilient,
+                                               _new_totals, _record_run, _request_retrying,
                                                _sync_lock, _url, cap_window,
                                                get_watermark, ingest_and_derive,
                                                recheck_late_closures, recheck_start,
                                                set_watermark, should_hold,
                                                MAX_HOLD_RUNS)
 from backend.app.services.etl_log import log_event
+from backend.app.services import etl_control
+from backend.app.services.etl_control import StopRequested
+from backend.app.services.etl_reconcile import RunRecon, log_run_recon, merge_recon
 
 logger = logging.getLogger(__name__)
 
@@ -97,8 +101,8 @@ def fetch_local_trips(from_dt: datetime, to_dt: datetime,
         "toDate": to_dt.strftime(fmt),
         "tripStatus": status,
     }
-    data = _request("POST", _url(settings.TMS_LOCAL_TRIP_ENDPOINT),
-                    kind="trips_local", json=payload)
+    data = _request_retrying("POST", _url(settings.TMS_LOCAL_TRIP_ENDPOINT),
+                             kind="trips_local", json=payload)
     return data if isinstance(data, list) else []
 
 
@@ -167,6 +171,8 @@ def _build_local_block_safe(trip: dict) -> tuple[dict, object]:
     try:
         gps = _fetch_gps_resilient(vehicle, frm, to)
         return {"vehicle": vehicle, "trip": trip, "gps": gps}, None
+    except StopRequested:
+        raise
     except Exception as e:  # noqa: BLE001
         logger.error("Local GPS fetch permanently failed for trip %s (%s) after %d tries: %s",
                      trip_no, vehicle, settings.TMS_GPS_RETRIES, e)
@@ -174,7 +180,7 @@ def _build_local_block_safe(trip: dict) -> tuple[dict, object]:
 
 
 def _collect_local_trips(since: datetime, until: datetime,
-                         status: str = CLOSED) -> list[dict]:
+                         status: str = CLOSED, sink: RunRecon | None = None) -> list[dict]:
     """Trip headers only (one cheap POST) — no GPS yet, already normalised.
 
     Normalisation happens HERE rather than at ingest because the GPS window is
@@ -183,12 +189,24 @@ def _collect_local_trips(since: datetime, until: datetime,
     every trip windowless and every trail empty.
     """
     raw = fetch_local_trips(since, until, status)
-    trips = []
+    trips, unkeyed = [], []
     for rec in raw:
         if rec.get("trip_no") is None and rec.get("i_trip_no") is None:
+            unkeyed.append(rec)
             continue
-        trips.append(normalize_local_trip(rec, status=status,
-                                          cnr_id=settings.TMS_LOCAL_CNR_ID))
+        # One unreadable record used to abort the whole fetch (and so the
+        # whole window); now it is listed as missing with the error.
+        try:
+            trips.append(normalize_local_trip(rec, status=status,
+                                              cnr_id=settings.TMS_LOCAL_CNR_ID))
+        except Exception as e:  # noqa: BLE001
+            logger.exception("Local record %s could not be read", rec.get("trip_no"))
+            if sink is not None:
+                sink.bad_record(rec, "could not read record", f"{type(e).__name__}: {e}"[:500])
+    if sink is not None:
+        sink.seen(trips)
+        sink.raw += len(unkeyed)
+        sink.unkeyed.extend(unkeyed)
     logger.info("Local feed: %d trip(s) [%s .. %s] status=%s",
                 len(trips), since, until, status)
     return trips
@@ -217,7 +235,8 @@ def _build_local_batch(trips: list[dict]) -> tuple[list[dict], list]:
 
 
 def iter_local_block_batches(since: datetime, until: datetime,
-                             status: str = CLOSED, batch_size: int | None = None):
+                             status: str = CLOSED, batch_size: int | None = None,
+                             sink: RunRecon | None = None):
     """Yield (blocks, failed) in bounded batches. The ONLY fetch path here.
 
     There is deliberately no "whole window" variant: at 529 trips/day with p90
@@ -225,10 +244,11 @@ def iter_local_block_batches(since: datetime, until: datetime,
     exhausted the box on 2026-08-26.
     """
     size = batch_size or max(1, settings.TMS_GPS_BATCH_SIZE)
-    trips = _collect_local_trips(since, until, status)
+    trips = _collect_local_trips(since, until, status, sink=sink)
     n_blocks = n_gps = n_failed = 0
 
     for i in range(0, len(trips), size):
+        etl_control.progress(phase="GPS + store", records_done=i, records_total=len(trips))
         blocks, failed = _build_local_batch(trips[i:i + size])
         n_blocks += len(blocks)
         n_gps += sum(len(b["gps"]) for b in blocks)
@@ -268,12 +288,17 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
     own_conn = conn is None
     started = datetime.now()
     _set_local_running(True)
+    etl_control.begin("LOCAL", "sync", trigger)
+    recon = RunRecon(LOCAL_SCOPE)
+    totals = _new_totals()
+    window_start = window_end = None
     try:
         if own_conn:
             conn = get_connection(read_timeout=3600, write_timeout=3600)
 
+        from backend.app.services.tta_sync_config import get_local_config
         window_end = datetime.now()
-        lookback = timedelta(minutes=settings.TMS_LOCAL_SYNC_LOOKBACK_MINUTES)
+        lookback = timedelta(minutes=get_local_config(conn)["lookback_minutes"])
         watermark = get_watermark(conn, key=LOCAL_WATERMARK_KEY)
         # Always re-fetch a lookback overlap so nothing slips between runs; the
         # DB dedup absorbs the re-fetched rows.
@@ -292,12 +317,14 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
                   window_start=window_start.isoformat(),
                   window_end=window_end.isoformat())
 
-        totals = _new_totals()
+        etl_control.progress(phase="fetching trip list", window_start=window_start.isoformat(),
+                             window_end=window_end.isoformat())
         gps_failures: list = []
 
-        for blocks, failed in iter_local_block_batches(window_start, window_end, status):
+        for blocks, failed in iter_local_block_batches(window_start, window_end, status, sink=recon):
             gps_failures.extend(failed)
             ingest_and_derive(conn, blocks, totals)
+            etl_control.checkpoint()
 
         # Trips that departed before this window and have closed since. 24 h
         # chunks keep each request the size the backfill already uses.
@@ -315,6 +342,11 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
                 _build_local_batch, totals,
                 has_gps_window=lambda t: bool(clean(t.get("vehicle_no"))) and all(local_gps_window(t)))
         blocks_fetched = totals["blocks_fetched"]
+
+        # Every record eTrans returned for the window, against tta_trip_legs.
+        etl_control.progress(phase="reconciling")
+        rec = recon.finish(conn, totals.get("failed_keys"))
+        log_run_recon(LOCAL_SCOPE, window_start, window_end, rec)
 
         # Bounded hold, not an unconditional one. At ~529 trips a day a
         # permanently-unfetchable GPS trail is close to inevitable, and with
@@ -343,11 +375,14 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
 
         # A scope conflict is a trip that was SKIPPED — its row and its GPS were
         # dropped. Reporting "ok" would bury that behind a log line.
-        run_status = "partial" if (gps_failures or totals["scope_conflicts"]) else "ok"
+        run_status = ("partial" if (gps_failures or totals["scope_conflicts"] or rec["missing_records"]
+                                   or rec.get("error"))
+                      else "ok")
         elapsed = round((datetime.now() - started).total_seconds(), 1)
         result = {
             "status": run_status,
             "scope": LOCAL_SCOPE,
+            "reconciliation": rec,
             "trigger": trigger,
             "window_start": window_start.isoformat(),
             "window_end": window_end.isoformat(),
@@ -385,11 +420,12 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
             "gps_skipped": totals["gps_skipped"],
             "gps_failed": len(gps_failures),
             "legacy_trips_synced": totals["legacy_trips_synced"],
-            "error": ("; ".join(totals["errors"][:5]) if totals["errors"]
-                      else (f"{len(gps_failures)} trip(s) GPS deferred for retry"
-                            if gps_failures else None)),
+            "error": "; ".join(filter(None, [
+                f"{rec['missing_records']} record(s) not stored" if rec["missing_records"] else None,
+                f"{len(gps_failures)} trip(s) GPS deferred for retry" if gps_failures else None])) or None,
             "started_at": started, "finished_at": datetime.now(),
             "elapsed_seconds": elapsed,
+            "recon": rec, "errors": totals["errors"][:20],
         })
         log_event("run", status=run_status, detail=f"local:{trigger}",
                   elapsed_ms=round(elapsed * 1000),
@@ -405,28 +441,24 @@ def run_local_sync(conn=None, trigger: str = "scheduled",
             _local_last_run.update(result)
         return result
 
+    except StopRequested as s:
+        out = _end_early(conn, LOCAL_SCOPE, trigger, started, window_start, window_end, totals,
+                         "stopped", s.reason, s.force)
     except Exception as e:  # noqa: BLE001
         logger.exception("LOCAL sync failed (%s)", trigger)
-        elapsed = round((datetime.now() - started).total_seconds(), 1)
-        log_event("run", status="error", detail=f"local:{trigger}", error=str(e),
-                  elapsed_ms=round(elapsed * 1000))
-        err = {"status": "error", "scope": LOCAL_SCOPE, "trigger": trigger,
-               "error": str(e), "started_at": started.isoformat(),
-               "finished_at": datetime.now().isoformat()}
-        with _local_state_lock:
-            _local_last_run.clear()
-            _local_last_run.update(err)
-        if conn is not None:
-            _record_run(conn, {"trigger": trigger, "status": "error",
-                               "trip_scope": LOCAL_SCOPE, "error": str(e),
-                               "started_at": started, "finished_at": datetime.now()})
         # Watermark intentionally NOT advanced — next run retries this window.
-        return err
+        out = _end_early(conn, LOCAL_SCOPE, trigger, started, window_start, window_end, totals,
+                         "error", str(e), False)
     finally:
         _set_local_running(False)
+        etl_control.end()
         if own_conn and conn is not None:
             conn.close()
         _sync_lock.release()
+    with _local_state_lock:
+        _local_last_run.clear()
+        _local_last_run.update(out)
+    return out
 
 
 # ============================================================== #
@@ -470,11 +502,14 @@ def run_local_backfill(from_date: datetime, to_date: datetime,
                                 "to": to_date.isoformat(),
                                 "chunks_done": 0, "trips_upserted": 0,
                                 "gps_inserted": 0})
+    etl_control.begin("LOCAL", "backfill", "backfill", window_start=from_date.isoformat(),
+                      window_end=to_date.isoformat())
+    rec_total = None       # chunk-by-chunk reconciliation, summed
+    totals = _new_totals()
     try:
         if own_conn:
             conn = get_connection(read_timeout=3600, write_timeout=3600)
 
-        totals = _new_totals()
         chunks = 0
         gps_failures: list = []
         step = timedelta(hours=max(1, int(chunk_hours)))
@@ -486,15 +521,23 @@ def run_local_backfill(from_date: datetime, to_date: datetime,
         cursor = from_date
         chunk_errors: list = []
         while cursor < to_date:
+            etl_control.checkpoint()
             chunk_end = min(cursor + step, to_date)
             logger.info("Local backfill chunk %s .. %s", cursor, chunk_end)
+            etl_control.progress(phase=f"backfill chunk {chunks + 1} ({cursor:%Y-%m-%d %H:%M})")
             # One bad chunk (an eTrans error, a dropped connection) must not
             # abort a multi-day load: record it and carry on, like the zonal
             # backfill. Re-running the range later is safe (idempotent).
             try:
-                for blocks, failed in iter_local_block_batches(cursor, chunk_end, status):
+                chunk_recon = RunRecon(LOCAL_SCOPE)
+                for blocks, failed in iter_local_block_batches(cursor, chunk_end, status, sink=chunk_recon):
                     gps_failures.extend(failed)
                     ingest_and_derive(conn, blocks, totals)
+                    etl_control.checkpoint()
+                # Per chunk, so a later failed chunk cannot hide this one's gaps.
+                rec_total = merge_recon(rec_total, chunk_recon.finish(conn, totals.get("failed_keys")))
+            except StopRequested:
+                raise
             except Exception as e:  # noqa: BLE001
                 logger.exception("Local backfill chunk failed (%s .. %s)", cursor, chunk_end)
                 chunk_errors.append(f"{cursor:%Y-%m-%d %H:%M}..{chunk_end:%Y-%m-%d %H:%M}: {e}")
@@ -512,12 +555,19 @@ def run_local_backfill(from_date: datetime, to_date: datetime,
             cursor = chunk_end
 
         elapsed = round((datetime.now() - started).total_seconds(), 1)
-        run_status = "partial" if (gps_failures or chunk_errors) else "ok"
+        # Reconciled only when every chunk ran (a failed chunk's records were
+        # never asked for, so they would wrongly read as missing).
+        rec = rec_total
+        if rec:
+            log_run_recon(LOCAL_SCOPE, from_date, to_date, rec)
+        run_status = ("partial" if (gps_failures or chunk_errors or (rec and (rec["missing_records"] or rec.get("error"))))
+                      else "ok")
         totals["errors"] = chunk_errors + totals["errors"]
         result = {"status": run_status, "scope": LOCAL_SCOPE, "trigger": "backfill",
-                  "chunks": chunks, "elapsed_seconds": elapsed,
-                  "gps_failed": len(gps_failures),
-                  "watermark_advanced": False, **totals}
+                  "chunks": chunks, "failed_chunks": len(chunk_errors), "elapsed_seconds": elapsed,
+                  "gps_failed": len(gps_failures), "reconciliation": rec,
+                  "watermark_advanced": False,
+                  **{k: v for k, v in totals.items() if k != "failed_keys"}}
         result["errors"] = totals["errors"][:20]
         logger.info("Local backfill done: %d chunk(s), %d trip(s), %d ping(s) in %.1fs",
                     chunks, totals["trips_upserted"], totals["gps_inserted"], elapsed)
@@ -531,19 +581,28 @@ def run_local_backfill(from_date: datetime, to_date: datetime,
             "gps_failed": len(gps_failures),
             "legacy_trips_synced": totals["legacy_trips_synced"],
             "error": "; ".join(totals["errors"][:5]) or None,
+            "recon": rec,
             "started_at": started, "finished_at": datetime.now(),
             "elapsed_seconds": elapsed,
         })
         with _local_state_lock:
             _backfill_state.update({"running": False, **result})
         return result
+    except StopRequested as s:
+        out = _end_early(conn, LOCAL_SCOPE, "backfill", started, from_date, to_date, totals,
+                         "stopped", s.reason, s.force)
+        with _local_state_lock:
+            _backfill_state.update({"running": False, "status": "stopped"})
+        return out
     except Exception as e:  # noqa: BLE001
         logger.exception("Local backfill failed")
         with _local_state_lock:
             _backfill_state.update({"running": False, "status": "error", "error": str(e)})
-        return {"status": "error", "error": str(e)}
+        return _end_early(conn, LOCAL_SCOPE, "backfill", started, from_date, to_date, totals,
+                          "error", str(e), False)
     finally:
         _set_local_running(False)
+        etl_control.end()
         if own_conn and conn is not None:
             conn.close()
         _sync_lock.release()

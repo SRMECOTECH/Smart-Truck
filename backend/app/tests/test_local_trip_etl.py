@@ -247,7 +247,7 @@ class TestFetchLocalTrips:
     def test_posts_the_documented_payload(self):
         from backend.app.services import tta_local_sync as ls
 
-        with patch.object(ls, "_request", return_value=[]) as req:
+        with patch.object(ls, "_request_retrying", return_value=[]) as req:
             ls.fetch_local_trips(datetime(2026, 8, 28), datetime(2026, 8, 29), "C")
 
         method, url = req.call_args[0][0], req.call_args[0][1]
@@ -261,7 +261,7 @@ class TestFetchLocalTrips:
     def test_non_list_response_is_empty(self):
         """A dict error envelope must not be mistaken for trips."""
         from backend.app.services import tta_local_sync as ls
-        with patch.object(ls, "_request", return_value={"error": "nope"}):
+        with patch.object(ls, "_request_retrying", return_value={"error": "nope"}):
             assert ls.fetch_local_trips(datetime(2026, 8, 28),
                                         datetime(2026, 8, 29)) == []
 

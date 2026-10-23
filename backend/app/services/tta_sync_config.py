@@ -27,7 +27,57 @@ def _defaults() -> dict:
         "interval_minutes": settings.TMS_SYNC_INTERVAL_MINUTES,
         "lookback_minutes": settings.TMS_SYNC_LOOKBACK_MINUTES,
         "entity_ids": [],   # empty => fall back to .env TMS_ENTITY_IDS
+        "paused": False,    # schedule held from the ETL Monitor; resume restarts it
     }
+
+
+# The LOCAL feed, same idea: .env seeds it, the ETL Monitor changes it at
+# runtime. Before 2026-10-23 it was .env-only and needed a restart to switch.
+LOCAL_CONFIG_KEY = "tta_local_sync_config"
+
+
+def _local_defaults() -> dict:
+    return {
+        "enabled": settings.TMS_LOCAL_SYNC_ENABLED,
+        "interval_minutes": settings.TMS_LOCAL_SYNC_INTERVAL_MINUTES,
+        "lookback_minutes": settings.TMS_LOCAL_SYNC_LOOKBACK_MINUTES,
+        "paused": False,
+    }
+
+
+def get_local_config(conn) -> dict:
+    return get_setting(conn, LOCAL_CONFIG_KEY, _local_defaults())
+
+
+def save_local_config(conn, cfg: dict) -> dict:
+    out = dict(get_setting(conn, LOCAL_CONFIG_KEY, _local_defaults()))
+    _apply_common(out, cfg)
+    save_setting(conn, LOCAL_CONFIG_KEY, out)
+    logger.info("LOCAL sync config saved: %s", out)
+    return out
+
+
+def _apply_common(out: dict, cfg: dict) -> None:
+    """enabled / paused / interval / lookback, validated (shared by both feeds)."""
+    for flag in ("enabled", "paused"):
+        if flag in cfg:
+            out[flag] = bool(cfg[flag])
+    if "interval_minutes" in cfg:
+        try:
+            iv = int(cfg["interval_minutes"])
+        except (TypeError, ValueError):
+            raise ValueError("interval_minutes must be an integer")
+        if not (1 <= iv <= 10080):  # 1 min .. 1 week
+            raise ValueError("interval_minutes must be between 1 and 10080")
+        out["interval_minutes"] = iv
+    if "lookback_minutes" in cfg:
+        try:
+            lb = int(cfg["lookback_minutes"])
+        except (TypeError, ValueError):
+            raise ValueError("lookback_minutes must be an integer")
+        if not (0 <= lb <= 100000):
+            raise ValueError("lookback_minutes must be >= 0")
+        out["lookback_minutes"] = lb
 
 
 def get_sync_config(conn) -> dict:
@@ -41,27 +91,7 @@ def save_sync_config(conn, cfg: dict) -> dict:
     stored = get_setting(conn, CONFIG_KEY, defaults)
 
     out = dict(stored)
-
-    if "enabled" in cfg:
-        out["enabled"] = bool(cfg["enabled"])
-
-    if "interval_minutes" in cfg:
-        try:
-            iv = int(cfg["interval_minutes"])
-        except (TypeError, ValueError):
-            raise ValueError("interval_minutes must be an integer")
-        if not (1 <= iv <= 10080):  # 1 min .. 1 week
-            raise ValueError("interval_minutes must be between 1 and 10080")
-        out["interval_minutes"] = iv
-
-    if "lookback_minutes" in cfg:
-        try:
-            lb = int(cfg["lookback_minutes"])
-        except (TypeError, ValueError):
-            raise ValueError("lookback_minutes must be an integer")
-        if not (0 <= lb <= 100000):
-            raise ValueError("lookback_minutes must be >= 0")
-        out["lookback_minutes"] = lb
+    _apply_common(out, cfg)
 
     if "entity_ids" in cfg and cfg["entity_ids"] is not None:
         ids = cfg["entity_ids"]

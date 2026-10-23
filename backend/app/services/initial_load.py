@@ -98,6 +98,13 @@ def _run_day(feed: str, day: date) -> dict:
     return run_local_backfill(start, start + timedelta(days=1))  # exclusive end
 
 
+def _day_ok(r: dict) -> bool:
+    """Loaded: ok, or partial ONLY for GPS gaps / listed records. A backfill
+    reports "partial" also when a chunk's fetch failed outright, and those days
+    were counted as done and never retried (found 2026-10-23)."""
+    return r.get("status") in ("ok", "partial") and not r.get("failed_chunks")
+
+
 def _load_day(feed: str, day: date) -> dict:
     """One day, waiting while a scheduled sync holds the lock, MAX_TRIES on errors."""
     tries = 0
@@ -107,7 +114,7 @@ def _load_day(feed: str, day: date) -> dict:
             logger.info("%s %s: a sync holds the lock, waiting %ss", feed, day, WAIT_S)
             time.sleep(WAIT_S)
             continue
-        if r.get("status") in ("ok", "partial") or tries + 1 >= MAX_TRIES:
+        if _day_ok(r) or r.get("status") == "stopped" or tries + 1 >= MAX_TRIES:
             break
         tries += 1
         logger.warning("%s %s failed (%s), retry %d/%d", feed, day, r.get("error"), tries, MAX_TRIES)
@@ -131,7 +138,16 @@ def load(days: int, feeds=FEEDS, until: date | None = None) -> dict:
         new = [start + timedelta(days=i) for i in range((until - start).days + 1)]
         for day in retry + new:
             r = _load_day(feed, day)
-            if r.get("status") in ("ok", "partial"):
+            if r.get("status") == "stopped":
+                # A stop request (etl_control, when load() runs inside the
+                # backend) ends the load; the cursor stays on the last loaded
+                # day, so the same command continues from here.
+                logger.warning("%s %s: stopped - run the same command again to continue", feed, day)
+                summary[feed] = {"stopped_at": day.isoformat(),
+                                 "failed_days": sorted(d.isoformat() for d in failed)}
+                summary["stopped"] = True
+                return summary
+            if _day_ok(r):
                 failed.discard(day)
             else:
                 failed.add(day)

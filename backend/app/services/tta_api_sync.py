@@ -37,6 +37,9 @@ from config.database import get_connection
 from backend.app.services.tms_auth import get_auth_client
 from backend.app.services.tta_ingestion import ingest_blocks, clean, parse_dt
 from backend.app.services.etl_log import log_event
+from backend.app.services import etl_control
+from backend.app.services.etl_control import StopRequested
+from backend.app.services.etl_reconcile import RunRecon, log_run_recon, merge_recon
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +159,7 @@ def _request(method: str, url: str, kind: str = "api", **kw) -> object:
     """Auth'd request with a single 401 invalidate-and-retry. Thread-safe:
     passes the failed token to invalidate() so concurrent callers don't
     stampede the login endpoint. Every call is recorded to the ETL log."""
+    etl_control.check_force()      # Force stop lands before the next eTrans call
     auth = get_auth_client()
     t0 = time.perf_counter()
     payload, params = kw.get("json"), kw.get("params")
@@ -181,6 +185,39 @@ def _request(method: str, url: str, kind: str = "api", **kw) -> object:
     return data
 
 
+RETRY_STATUS = (429, 500, 502, 503, 504)
+
+
+def _request_retrying(method: str, url: str, kind: str = "api", **kw) -> object:
+    """_request with back-off retries for trip-list calls (TMS_TRIP_RETRIES).
+
+    A trip-list call that fails costs the whole window, so a passing eTrans
+    hiccup (429 rate limit, 5xx, timeout, dropped connection) is retried after
+    5 s, 15 s, 45 s ... (or eTrans' own Retry-After). Other 4xx are not
+    retried: asking again cannot fix them. GPS calls keep their own retry
+    (_fetch_gps_resilient), so this is not layered under them."""
+    tries = max(1, settings.TMS_TRIP_RETRIES)
+    for attempt in range(1, tries + 1):
+        try:
+            return _request(method, url, kind=kind, **kw)
+        except StopRequested:
+            raise
+        except requests.HTTPError as e:
+            code = _err_status(e)
+            if code not in RETRY_STATUS or attempt == tries:
+                raise
+            retry_after = getattr(getattr(e, "response", None), "headers", {}).get("Retry-After")
+            wait = min(120.0, float(retry_after)) if (retry_after or "").isdigit() else 5.0 * 3 ** (attempt - 1)
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == tries:
+                raise
+            wait = 5.0 * 3 ** (attempt - 1)
+        logger.warning("eTrans %s %s failed (attempt %d/%d) - retrying in %.0fs", method, url,
+                       attempt, tries, wait)
+        etl_control.sleep(wait)
+    raise RuntimeError("unreachable")
+
+
 def fetch_trips(entity_id: int, from_date: datetime, to_date: datetime) -> list[dict]:
     """POST the TTA report for one entity over a date window → list of trips."""
     url = f"{_url(settings.TMS_TRIP_ENDPOINT)}/{entity_id}"
@@ -195,7 +232,7 @@ def fetch_trips(entity_id: int, from_date: datetime, to_date: datetime) -> list[
         "vehicle": "ALL",
         "specialcontract": "",
     }
-    data = _request("POST", url, kind="trips", json=payload)
+    data = _request_retrying("POST", url, kind="trips", json=payload)
     return data if isinstance(data, list) else []
 
 
@@ -218,10 +255,12 @@ def _fetch_gps_resilient(vehicle: str, frm: datetime, to: datetime) -> list[dict
     for attempt in range(1, max(1, settings.TMS_GPS_RETRIES) + 1):
         try:
             return fetch_gps(vehicle, frm, to)
+        except StopRequested:
+            raise
         except Exception as e:  # noqa: BLE001 — network/HTTP errors are retriable
             last = e
             if attempt < settings.TMS_GPS_RETRIES:
-                time.sleep(settings.TMS_GPS_RETRY_BACKOFF * attempt)
+                etl_control.sleep(settings.TMS_GPS_RETRY_BACKOFF * attempt)
     raise last if last else RuntimeError("GPS fetch failed")
 
 
@@ -254,6 +293,8 @@ def _build_block_safe(trip: dict) -> tuple[dict, object]:
     try:
         gps = _fetch_gps_resilient(vehicle, frm, to)
         return {"vehicle": vehicle, "trip": trip, "gps": gps}, None
+    except StopRequested:
+        raise
     except Exception as e:  # noqa: BLE001
         logger.error("GPS fetch permanently failed for trip %s (%s) after %d tries: %s",
                      trip_no, vehicle, settings.TMS_GPS_RETRIES, e)
@@ -261,11 +302,15 @@ def _build_block_safe(trip: dict) -> tuple[dict, object]:
 
 
 def _collect_trips(since: datetime, until: datetime,
-                   entity_ids: list[int]) -> list[dict]:
-    """Trip headers only (one cheap POST per entity) — no GPS yet."""
+                   entity_ids: list[int], sink: RunRecon | None = None) -> list[dict]:
+    """Trip headers only (one cheap POST per entity) — no GPS yet.
+    `sink` sees every record eTrans returned, before any filtering, so the
+    run's reconciliation can account for each one."""
     trips: list[dict] = []
     for entity_id in entity_ids:
         entity_trips = fetch_trips(entity_id, since, until)
+        if sink is not None:
+            sink.seen(entity_trips)
         logger.info("TMS entity %s: %d trip(s) [%s .. %s]",
                     entity_id, len(entity_trips),
                     since.strftime(settings.TMS_TRIP_DATE_FORMAT),
@@ -314,7 +359,7 @@ def _build_batch(trips: list[dict]) -> tuple[list[dict], list]:
 
 
 def iter_block_batches(since: datetime, until: datetime, entity_ids: list[int],
-                       batch_size: int | None = None):
+                       batch_size: int | None = None, sink: RunRecon | None = None):
     """Yield (blocks, failed) in bounded batches.
 
     THE ONLY FETCH PATH. The caller ingests each batch and lets it go, so peak
@@ -329,11 +374,12 @@ def iter_block_batches(since: datetime, until: datetime, entity_ids: list[int],
     not fully captured).
     """
     size = batch_size or max(1, settings.TMS_GPS_BATCH_SIZE)
-    trips = _collect_trips(since, until, entity_ids)
+    trips = _collect_trips(since, until, entity_ids, sink=sink)
     workers = max(1, settings.TMS_GPS_WORKERS)
     n_blocks = n_gps = n_failed = 0
 
     for i in range(0, len(trips), size):
+        etl_control.progress(phase="GPS + store", records_done=i, records_total=len(trips))
         blocks, failed = _build_batch(trips[i:i + size])
         n_blocks += len(blocks)
         n_gps += sum(len(b["gps"]) for b in blocks)
@@ -482,6 +528,7 @@ def ingest_and_derive(conn, blocks: list[dict], totals: dict) -> None:
                 "legacy_trips_synced", "scope_conflicts"):
         totals[key] += summary.get(key, 0)
     totals["errors"].extend(summary.get("errors", []))
+    totals.setdefault("failed_keys", {}).update(summary.get("failed_keys", {}))
 
     trip_nos = [n for n in (_block_trip_no(b) for b in blocks) if n is not None]
     if not trip_nos:
@@ -539,11 +586,10 @@ def leg_key(trip: dict):
     One record per delivery; a feed that sends no trip_seq is a single-leg
     trip, stored as seq 1 (same default as tta_ingestion's leg upsert).
     """
-    raw = trip.get("trip_no") if trip.get("trip_no") is not None else trip.get("i_trip_no")
-    try:
-        return int(raw), int(trip.get("trip_seq") or trip.get("i_trip_seq") or 1)
-    except (TypeError, ValueError):
-        return None
+    # Same reading as the ingest (tta_ingestion._record_key / parse_int), so
+    # a "2.0" sequence is not reported as a record without a trip number.
+    from backend.app.services.tta_ingestion import _record_key
+    return _record_key(trip)
 
 
 def stored_legs(conn, keys) -> set:
@@ -665,7 +711,9 @@ def recheck_late_closures(conn, windows, collect, build_batch, totals: dict,
     """
     found = new = failed_n = updated = 0
     size = max(1, settings.TMS_GPS_BATCH_SIZE)
-    for since, until in windows:
+    for wi, (since, until) in enumerate(windows):
+        etl_control.checkpoint()
+        etl_control.progress(phase=f"late-close re-check {wi + 1}/{len(windows)}")
         trips = collect(since, until)
         keys = [leg_key(t) for t in trips]
         known = stored_legs(conn, keys)
@@ -687,6 +735,7 @@ def recheck_late_closures(conn, windows, collect, build_batch, totals: dict,
             ok = [b for b in blocks if str(_block_trip_no(b)) not in bad]
             new += len(ok)
             ingest_and_derive(conn, ok, totals)
+            etl_control.checkpoint()
     if new or failed_n:
         logger.info("Late-close recheck: %d record(s) in feed, %d ingested (%d of them changed "
                     "since stored), %d GPS-failed (retried next run)", found, new, updated, failed_n)
@@ -766,6 +815,13 @@ def _bootstrap_runs(conn):
             "ALTER TABLE tta_sync_runs ADD COLUMN gps_failed INT DEFAULT 0",
             "ALTER TABLE tta_sync_runs ADD COLUMN s_trip_scope VARCHAR(10) "
             "NOT NULL DEFAULT 'ZONAL'",
+            # Reconciliation (2026-10-23): what eTrans returned for the run's
+            # window vs what reached tta_trip_legs. NULL = not reconciled
+            # (stopped or failed before the end, or a run from before this).
+            "ALTER TABLE tta_sync_runs ADD COLUMN i_upstream_records INT NULL",
+            "ALTER TABLE tta_sync_runs ADD COLUMN i_stored_records INT NULL",
+            "ALTER TABLE tta_sync_runs ADD COLUMN i_missing_records INT NULL",
+            "ALTER TABLE tta_sync_runs ADD COLUMN j_detail JSON NULL",
         ):
             try:
                 cur.execute(ddl)
@@ -774,27 +830,55 @@ def _bootstrap_runs(conn):
     conn.commit()
 
 
-def _record_run(conn, row: dict) -> None:
-    """Persist one run to tta_sync_runs (best-effort; never breaks a sync)."""
+def _record_run(conn, row: dict, _retry: bool = False) -> int | None:
+    """Persist one run to tta_sync_runs (best-effort; never breaks a sync).
+    Returns the run id. `recon` (RunRecon.finish output) fills the
+    reconciliation columns; the window is recorded for EVERY outcome, errors
+    included, so any run can be replayed."""
     try:
+        try:
+            conn.rollback()     # a failed run may have left a transaction open
+        except Exception:  # noqa: BLE001
+            pass
         _bootstrap_runs(conn)
+        recon = row.get("recon") or {}
+        detail = {k: row[k] for k in ("recon", "errors", "force") if row.get(k)}
         with conn.cursor() as cur:
             cur.execute(
                 """INSERT INTO tta_sync_runs
                    (trigger_type, status, window_start, window_end, blocks_fetched,
                     trips_upserted, gps_inserted, gps_skipped, gps_failed, legacy_trips_synced,
-                    s_trip_scope, error, started_at, finished_at, elapsed_seconds)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    s_trip_scope, error, started_at, finished_at, elapsed_seconds,
+                    i_upstream_records, i_stored_records, i_missing_records, j_detail)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (row.get("trigger"), row.get("status"),
                  row.get("window_start"), row.get("window_end"), row.get("blocks_fetched", 0),
                  row.get("trips_upserted", 0), row.get("gps_inserted", 0), row.get("gps_skipped", 0),
                  row.get("gps_failed", 0), row.get("legacy_trips_synced", 0),
-                 row.get("trip_scope", "ZONAL"), row.get("error"),
-                 row.get("started_at"), row.get("finished_at"), row.get("elapsed_seconds")),
+                 row.get("trip_scope", "ZONAL"), (row.get("error") or None) and str(row["error"])[:4000],
+                 row.get("started_at"), row.get("finished_at"), row.get("elapsed_seconds"),
+                 recon.get("upstream_records"), recon.get("stored_records"),
+                 recon.get("missing_records"),
+                 json.dumps(detail, default=str) if detail else None),
             )
+            run_id = cur.lastrowid
         conn.commit()
+        return run_id
     except Exception as e:
+        # The commonest failure is the one that killed the run: a lost DB
+        # connection. Record it on a fresh one, or the run (and its window,
+        # needed for replay) is missing from the history.
+        if not _retry:
+            try:
+                fresh = get_connection()
+                try:
+                    return _record_run(fresh, row, _retry=True)
+                finally:
+                    fresh.close()
+            except Exception:  # noqa: BLE001
+                pass
         logger.warning("Could not record sync run: %s", e)
+        return None
 
 
 def get_recent_runs(conn, limit: int = 10, trip_scope: str | None = None) -> list[dict]:
@@ -814,7 +898,8 @@ def get_recent_runs(conn, limit: int = 10, trip_scope: str | None = None) -> lis
             """SELECT id, trigger_type, status, window_start, window_end,
                       blocks_fetched, trips_upserted, gps_inserted, gps_skipped,
                       gps_failed, legacy_trips_synced, s_trip_scope, error,
-                      started_at, finished_at, elapsed_seconds, created_at
+                      started_at, finished_at, elapsed_seconds, created_at,
+                      i_upstream_records, i_stored_records, i_missing_records, j_detail
                FROM tta_sync_runs {} ORDER BY id DESC LIMIT %s""".format(where),
             args + [int(limit)],
         )
@@ -825,6 +910,11 @@ def get_recent_runs(conn, limit: int = 10, trip_scope: str | None = None) -> lis
                 r[k] = r[k].isoformat()
         if r.get("elapsed_seconds") is not None:
             r["elapsed_seconds"] = float(r["elapsed_seconds"])
+        if isinstance(r.get("j_detail"), str):
+            try:
+                r["j_detail"] = json.loads(r["j_detail"])
+            except ValueError:
+                pass
     return rows
 
 
@@ -858,6 +948,10 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
     started = datetime.now()
     _set_running(True, status="running", trigger=trigger, started_at=started.isoformat(),
                  error=None)
+    etl_control.begin("ZONAL", "sync", trigger)
+    recon = RunRecon("ZONAL")
+    totals = _new_totals()
+    window_start = window_end = None
     try:
         if own_conn:
             conn = get_connection()
@@ -901,11 +995,13 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
         #
         # Widening the window can no longer widen the memory; it only costs
         # time. That is the property that makes this safe to re-enable.
-        totals = _new_totals()
+        etl_control.progress(phase="fetching trip list", window_start=window_start.isoformat(),
+                             window_end=window_end.isoformat())
         gps_failures: list = []
-        for blocks, failed in iter_block_batches(window_start, window_end, entity_ids):
+        for blocks, failed in iter_block_batches(window_start, window_end, entity_ids, sink=recon):
             gps_failures.extend(failed)
             ingest_and_derive(conn, blocks, totals)
+            etl_control.checkpoint()
 
         # The zonal feed filters on departure DATE, so recheck day by day.
         recheck = {}
@@ -924,6 +1020,14 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
         summary = totals
         fence = {"processed": totals["fence_metrics_derived"],
                  "by_status": totals["fence_by_status"]}
+
+        # Every record eTrans returned for the window, against tta_trip_legs.
+        # Whatever did not land is on etl_missing_records with its reason and
+        # is retried by the daily check or one click; the watermark still moves
+        # (one bad record must not freeze the feed).
+        etl_control.progress(phase="reconciling")
+        rec = recon.finish(conn, totals.get("failed_keys"))
+        log_run_recon("ZONAL", window_start, window_end, rec)
 
         # Advance the watermark ONLY when the window is fully captured. If any
         # trip's GPS could not be fetched, HOLD the watermark so the whole
@@ -959,12 +1063,13 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
         trips_with_gps = totals["trips_with_gps"]            # got >=1 ping
         gps_deferred = len(gps_failures)                     # GPS fetch failed → retry
 
-        status = "partial" if gps_failures else "ok"
+        status = "partial" if (gps_failures or rec["missing_records"] or rec.get("error")) else "ok"
         result = {
             "status": status,
             "trigger": trigger,
             "window_start": window_start.isoformat(),
             "window_end": window_end.isoformat(),
+            "reconciliation": rec,
             "blocks_fetched": trips_fetched,
             "trips_fetched": trips_fetched,
             "trips_passed": trips_passed,
@@ -1002,10 +1107,12 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
             "gps_skipped": summary.get("gps_skipped", 0),
             "gps_failed": len(gps_failures),
             "legacy_trips_synced": summary.get("legacy_trips_synced", 0),
-            "error": (f"{len(gps_failures)} trip(s) GPS deferred for retry"
-                      if gps_failures else None),
+            "error": "; ".join(filter(None, [
+                f"{rec['missing_records']} record(s) not stored" if rec["missing_records"] else None,
+                f"{len(gps_failures)} trip(s) GPS deferred for retry" if gps_failures else None])) or None,
             "started_at": started, "finished_at": datetime.now(),
             "elapsed_seconds": result["elapsed_seconds"],
+            "recon": rec, "errors": summary.get("errors", [])[:20],
         })
         log_event("run", status=status, detail=trigger,
                   elapsed_ms=round(result["elapsed_seconds"] * 1000),
@@ -1019,30 +1126,51 @@ def run_sync(conn=None, trigger: str = "scheduled") -> dict:
             _last_run.update(result)
         return result
 
+    except StopRequested as s:
+        out = _end_early(conn, "ZONAL", trigger, started, window_start, window_end, totals,
+                         "stopped", s.reason, s.force)
     except Exception as e:
         logger.exception("TMS sync failed (%s)", trigger)
-        log_event("run", status="error", detail=trigger, error=str(e),
-                  elapsed_ms=round((datetime.now() - started).total_seconds() * 1000))
-        err = {
-            "status": "error",
-            "trigger": trigger,
-            "error": str(e),
-            "started_at": started.isoformat(),
-            "finished_at": datetime.now().isoformat(),
-        }
-        with _state_lock:
-            _last_run.clear()
-            _last_run.update(err)
-        if conn is not None:
-            _record_run(conn, {"trigger": trigger, "status": "error", "error": str(e),
-                               "started_at": started, "finished_at": datetime.now()})
-        # Watermark intentionally NOT advanced — next run retries this window.
-        return err
+        out = _end_early(conn, "ZONAL", trigger, started, window_start, window_end, totals,
+                         "error", str(e), False)
     finally:
         _set_running(False)
+        etl_control.end()
         if own_conn and conn is not None:
             conn.close()
         _sync_lock.release()
+    with _state_lock:
+        _last_run.clear()
+        _last_run.update(out)
+    return out
+
+
+def _end_early(conn, scope, trigger, started, window_start, window_end, totals,
+               status, message, force) -> dict:
+    """A run that was stopped or failed: record it WITH its window and what it
+    stored so far, so it can be replayed in one click. The watermark is not
+    advanced, so the next scheduled run redoes the window anyway."""
+    elapsed = round((datetime.now() - started).total_seconds(), 1)
+    log_event("run", status=status, detail=f"{scope.lower()}:{trigger}", error=message,
+              elapsed_ms=round(elapsed * 1000))
+    out = {"status": status, "scope": scope, "trigger": trigger, "error": message,
+           "window_start": window_start.isoformat() if window_start else None,
+           "window_end": window_end.isoformat() if window_end else None,
+           "trips_upserted": totals.get("trips_upserted", 0),
+           "started_at": started.isoformat(), "finished_at": datetime.now().isoformat(),
+           "elapsed_seconds": elapsed}
+    if conn is not None:
+        out["run_id"] = _record_run(conn, {
+            "trigger": trigger, "status": status, "trip_scope": scope, "error": message,
+            "window_start": window_start, "window_end": window_end,
+            "blocks_fetched": totals.get("blocks_fetched", 0),
+            "trips_upserted": totals.get("trips_upserted", 0),
+            "gps_inserted": totals.get("gps_inserted", 0),
+            "gps_skipped": totals.get("gps_skipped", 0),
+            "legacy_trips_synced": totals.get("legacy_trips_synced", 0),
+            "errors": totals.get("errors", [])[:20], "force": force,
+            "started_at": started, "finished_at": datetime.now(), "elapsed_seconds": elapsed})
+    return out
 
 
 def run_waypoint_refresh(conn=None, force: bool = False) -> dict:
@@ -1201,6 +1329,11 @@ def run_backfill(from_date: datetime, to_date: datetime,
                   chunk_days=chunk_days, total_chunks=total_chunks,
                   chunks_done=0, trips_upserted=0, gps_inserted=0,
                   gps_skipped=0, errors=[], error=None)
+    etl_control.begin("ZONAL", "backfill", "backfill", window_start=from_date.isoformat(),
+                      window_end=to_date.isoformat())
+    rec_total = None       # chunk-by-chunk reconciliation, summed
+    failed_chunks = 0
+    totals = {"trips": 0, "gps_ins": 0, "gps_skip": 0, "gps_fail": 0}
     try:
         if own_conn:
             # A day of ingest + derivation can outlast the 300 s request default.
@@ -1209,14 +1342,16 @@ def run_backfill(from_date: datetime, to_date: datetime,
         from backend.app.services.tta_sync_config import get_sync_config, effective_entity_ids
         entity_ids = effective_entity_ids(get_sync_config(conn))
 
-        totals = {"trips": 0, "gps_ins": 0, "gps_skip": 0, "gps_fail": 0}
         chunks_done = 0
         cursor = from_date
         while cursor <= to_date:
+            etl_control.checkpoint()
             chunk_end = min(cursor + step - timedelta(days=1), to_date)
             logger.info("Backfill chunk %d/%d: %s .. %s",
                         chunks_done + 1, total_chunks,
                         cursor.date(), chunk_end.date())
+            etl_control.progress(phase=f"backfill chunk {chunks_done + 1}/{total_chunks} "
+                                       f"({cursor.date()})")
             try:
                 # Bounded per chunk AND within it: a chunk is a date range, but
                 # a single day of a busy entity is still enough pings to matter,
@@ -1224,9 +1359,15 @@ def run_backfill(from_date: datetime, to_date: datetime,
                 # time rather than accumulated.
                 chunk_totals = _new_totals()
                 gps_failures: list = []
-                for blocks, failed in iter_block_batches(cursor, chunk_end, entity_ids):
+                chunk_recon = RunRecon("ZONAL")
+                for blocks, failed in iter_block_batches(cursor, chunk_end, entity_ids, sink=chunk_recon):
                     gps_failures.extend(failed)
                     ingest_and_derive(conn, blocks, chunk_totals)
+                    etl_control.checkpoint()
+                # Reconciled per chunk: a later chunk failing must not leave
+                # this chunk's unstored records off the list (old history is
+                # out of the daily check's reach).
+                rec_total = merge_recon(rec_total, chunk_recon.finish(conn, chunk_totals.get("failed_keys")))
                 totals["trips"] += chunk_totals["trips_upserted"]
                 totals["gps_ins"] += chunk_totals["gps_inserted"]
                 totals["gps_skip"] += chunk_totals["gps_skipped"]
@@ -1237,8 +1378,15 @@ def run_backfill(from_date: datetime, to_date: datetime,
                     _set_backfill(errors=_backfill_state["errors"] + [
                         f"{cursor.date()}..{chunk_end.date()}: {len(gps_failures)} "
                         f"trip(s) GPS deferred — re-run this range to fill"])
+            except StopRequested:
+                raise
             except Exception as e:
                 logger.exception("Backfill chunk failed (%s..%s)", cursor.date(), chunk_end.date())
+                failed_chunks += 1
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001 — connection gone: open a new one
+                    conn = get_connection(read_timeout=3600, write_timeout=3600)
                 _set_backfill(errors=_backfill_state["errors"] + [
                     f"{cursor.date()}..{chunk_end.date()}: {e}"])
             chunks_done += 1
@@ -1248,37 +1396,55 @@ def run_backfill(from_date: datetime, to_date: datetime,
                           percent=round(chunks_done / total_chunks * 100, 1))
             cursor += step
 
+        # Reconciled only when every chunk ran: after a failed chunk its
+        # records were never asked for, so they would wrongly read as missing.
+        rec = rec_total
+        if rec:
+            log_run_recon("ZONAL", from_date.date(), to_date.date(), rec)
+        status = ("partial" if (totals["gps_fail"] or failed_chunks or _backfill_state["errors"]
+                                or (rec and (rec["missing_records"] or rec.get("error")))) else "ok")
         result = {
-            "status": "ok" if totals["gps_fail"] == 0 else "partial",
+            "status": status,
             "from_date": from_date.isoformat(), "to_date": to_date.isoformat(),
-            "chunk_days": chunk_days, "chunks": total_chunks,
+            "chunk_days": chunk_days, "chunks": total_chunks, "failed_chunks": failed_chunks,
             "trips_upserted": totals["trips"], "gps_inserted": totals["gps_ins"],
             "gps_skipped": totals["gps_skip"], "gps_failed": totals["gps_fail"],
+            "reconciliation": rec,
             "finished_at": datetime.now().isoformat(),
             "elapsed_seconds": round((datetime.now() - started).total_seconds(), 1),
         }
+        # The status is final BEFORE it is published: the panel used to show
+        # "ok" while the run row said "partial".
         _set_backfill(**result, percent=100.0)
-        if _backfill_state["errors"] and result["status"] == "ok":
-            result["status"] = "partial"
         # Visible in the run history like every other run (it wasn't before).
-        _record_run(conn, {
-            "trigger": "backfill", "status": result["status"], "trip_scope": "ZONAL",
+        result["run_id"] = _record_run(conn, {
+            "trigger": "backfill", "status": status, "trip_scope": "ZONAL",
             "window_start": from_date, "window_end": to_date,
             "blocks_fetched": total_chunks, "trips_upserted": totals["trips"],
             "gps_inserted": totals["gps_ins"], "gps_skipped": totals["gps_skip"],
             "gps_failed": totals["gps_fail"],
             "error": "; ".join(_backfill_state["errors"][:5]) or None,
+            "recon": rec,
             "started_at": started, "finished_at": datetime.now(),
             "elapsed_seconds": result["elapsed_seconds"]})
-        logger.info("Backfill done: %d chunks, %d trips, %d gps (+%d dup skipped) in %.0fs",
-                    total_chunks, totals["trips"], totals["gps_ins"], totals["gps_skip"],
-                    result["elapsed_seconds"])
+        logger.info("Backfill done: %d chunks (%d failed), %d trips, %d gps (+%d dup skipped) in %.0fs",
+                    total_chunks, failed_chunks, totals["trips"], totals["gps_ins"],
+                    totals["gps_skip"], result["elapsed_seconds"])
         return result
+    except StopRequested as s:
+        _set_backfill(status="stopped", finished_at=datetime.now().isoformat())
+        out = _end_early(conn, "ZONAL", "backfill", started, from_date, to_date,
+                         {"trips_upserted": totals["trips"], "gps_inserted": totals["gps_ins"],
+                          "gps_skipped": totals["gps_skip"]},
+                         "stopped", s.reason, s.force)
+        return out
     except Exception as e:
         logger.exception("Backfill failed")
         _set_backfill(status="error", error=str(e), finished_at=datetime.now().isoformat())
-        return {"status": "error", "error": str(e)}
+        return _end_early(conn, "ZONAL", "backfill", started, from_date, to_date,
+                          {"trips_upserted": totals["trips"]}, "error", str(e), False)
     finally:
+        etl_control.end()
         if own_conn and conn is not None:
             conn.close()
         _sync_lock.release()

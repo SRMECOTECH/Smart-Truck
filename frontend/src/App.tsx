@@ -25,6 +25,7 @@ const TransporterList = lazy(() => import('./pages/TransporterList'));
 const TransporterDetail = lazy(() => import('./pages/TransporterDetail'));
 const Migration = lazy(() => import('./pages/Migration'));
 const EtlSync = lazy(() => import('./pages/EtlSync'));
+const EtlMonitor = lazy(() => import('./pages/EtlMonitor'));
 const TTAData = lazy(() => import('./pages/TTAData'));
 const TTATripDetail = lazy(() => import('./pages/TTATripDetail'));
 const TTATripAnalysis = lazy(() => import('./pages/TTATripAnalysis'));
@@ -99,6 +100,7 @@ export default function App() {
               <Route path="/transporters" element={<TransporterList />} />
               <Route path="/transporters/:name" element={<TransporterDetail />} />
               <Route path="/migration" element={<Migration />} />
+              <Route path="/etl-monitor" element={<EtlMonitor />} />
               <Route path="/etl-sync" element={<EtlSync />} />
               {/* Back-compat for old /tta URLs */}
               <Route path="/tta" element={<TTAData />} />

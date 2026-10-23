@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from backend.app.core.config import settings
 from backend.app.core.database import get_db
-from backend.app.core.scheduler import (apply_config, apply_local_config,
+from backend.app.core.scheduler import (apply_all, apply_local_config,
                                         get_local_next_run_time, get_next_run_time)
 from backend.app.services.tta_api_sync import (
     run_sync, run_backfill, sync_busy, get_sync_status, get_backfill_status, get_recent_runs, is_running,
@@ -118,7 +118,7 @@ def update_settings(body: SyncSettingsBody, conn=Depends(get_db)):
     except ValueError as e:
         raise HTTPException(422, str(e))
     # Re-apply to the running scheduler so changes take effect immediately.
-    apply_config(bool(cfg.get("enabled")), int(cfg.get("interval_minutes", 60)))
+    apply_all()
     cfg["next_scheduled_run"] = get_next_run_time()
     return {"status": "ok", **cfg}
 
@@ -215,21 +215,21 @@ def trigger_local_sync(background_tasks: BackgroundTasks):
 @router.get("/local/status")
 def local_sync_status(conn=Depends(get_db)):
     """Running flag, local watermark, last local run, next scheduled local run."""
+    from backend.app.services.tta_sync_config import get_local_config
     wm = get_watermark(conn, key=LOCAL_WATERMARK_KEY)
+    cfg = get_local_config(conn)
     return {
         "scope": "LOCAL",
         "ready": settings.TMS_LOCAL_SYNC_READY,
-        "enabled": settings.TMS_LOCAL_SYNC_ENABLED,
+        "enabled": cfg["enabled"],
+        "paused": cfg["paused"],
         "running": is_local_running(),
         "zonal_running": is_running(),
         "last_synced": wm.isoformat() if wm else None,
-        "interval_minutes": settings.TMS_LOCAL_SYNC_INTERVAL_MINUTES,
-        "lookback_minutes": settings.TMS_LOCAL_SYNC_LOOKBACK_MINUTES,
+        "interval_minutes": cfg["interval_minutes"],
+        "lookback_minutes": cfg["lookback_minutes"],
         "next_scheduled_run": get_local_next_run_time(),
         "last_run": get_local_last_run(),
-        "note": ("Ships disabled. The local feed is ~529 closed trips/day with one "
-                 "GPS request each — run a supervised backfill before enabling the "
-                 "schedule."),
     }
 
 

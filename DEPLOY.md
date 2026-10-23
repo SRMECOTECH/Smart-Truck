@@ -160,7 +160,29 @@ monitor to poll.
 | `failing` | 2+ runs in a row failed, or the schema is partial | `docker compose logs --tail 200 backend`, fix, then "Run now" on the ETL screen |
 
 It also shows trips from the last 2 days still waiting for GPS KPIs (retried on
-every run), and when the last purge and backup ran.
+every run), when the last purge, backup and eTrans check ran, and how many
+records are on the "not stored" list per feed.
+
+**ETL Monitor** (`http://<VM>:8080/etl-monitor`, admin IPs only) is where the
+loads are run and checked:
+- **Each feed** (zonal, local): state, live progress, data age, next run, and
+  the buttons Run now, Stop (after the current batch), Force stop (within one
+  eTrans call), Pause / Resume, Disable / Enable, and the run interval. These
+  are stored in the database and take effect at once; `.env` only seeds them.
+- **Every run is counted against eTrans**: records returned for its window,
+  records stored, and records missing. The backend log gets one line per run,
+  `RECONCILE LOCAL ... eTrans 39 records (39 deliveries, 39 trips) | stored 39 |
+  missing 0 | MATCH`. A missing record never stops the feed; it goes on the list.
+- **Daily check against eTrans**: per departure day and feed, eTrans records
+  against deliveries stored; anything missing is loaded again on the spot.
+  "Re-check" re-runs one day.
+- **Records not stored**: each with its reason (no trip number from eTrans,
+  scope conflict, ingest error with the database message, ...) and Retry.
+- **Runs**: both feeds; a failed, partial or stopped run has Replay, which loads
+  exactly its window again (safe to repeat).
+
+The history-load CLI (`initial_load`) runs in its own process: stop it with
+Ctrl-C (or `kill`), not from the screen, and run the same command to continue.
 
 **Nightly jobs** (IST, inside the backend):
 - 02:30 — archive + delete raw GPS pings older than 30 days. The KPIs live in
@@ -168,6 +190,8 @@ every run), and when the last purge and backup ran.
   trip older than 30 days shows "trail purged".
 - 03:00 — `mysqldump` backup (raw pings excluded) into the `st_backups` volume,
   keep 14, then trim MySQL binlogs.
+- 04:00 — check each running feed's last 30 departure days against eTrans and
+  load anything missing (`RECONCILE_TIME`, `RECONCILE_DAYS`; 0 days = off).
 
 **Off-host copies are not automated.** The backups sit on the same VM as the
 database; the owner's IT needs to copy the `st_backups` volume (or
@@ -186,6 +210,17 @@ curl -s http://127.0.0.1:8090/api/v1/tta/sync/status | head   # from the VM
 Upgrade: build a new tag, copy the tar and run `./deploy.sh --file smart-truck-<new>.tar.gz`.
 It takes a database backup first (and refuses to continue if the backup fails),
 switches `IMAGE_TAG`, starts the stack and waits for health.
+
+Database changes of a release are applied by the backend on start. Each release
+that changes the schema also ships them as `migrations/upgrade_<date>_*.sql`
+for review or a manual run (`mysql -u root -p smart_truck < <file>`); they are
+additive and safe to run twice.
+
+**2026-10-23 release:** `migrations/upgrade_2026-10-23_etl_monitor.sql` (two new
+tables, four new columns on `tta_sync_runs`). In the VM's `.env` set
+`TMS_SYNC_RECHECK_DAYS=12` and `TMS_LOCAL_RECHECK_HOURS=168` (old values 10 / 96
+leave the slowest trips to the nightly check), then deploy. Audit procedure:
+`docs/AUDIT_ETRANS_COMPARISON.md`.
 
 Rollback: `./deploy.sh --tag <previous>`. The previous images stay loaded. If the
 new version changed the schema in a way the old code cannot read, restore the

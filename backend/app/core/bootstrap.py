@@ -167,6 +167,8 @@ def bootstrap_database() -> dict:
         # Per-trip GPS facts: every GPS KPI reads these, never raw pings,
         # so pings can be purged after GPS_RETENTION_DAYS.
         "schema_gps_trip_facts.sql",
+        # ETL reconciliation: records not stored (with reason) + daily eTrans check.
+        "schema_etl_monitor.sql",
     ]
     results, failed = [], []
     conn = get_connection(read_timeout=3600, write_timeout=3600)

@@ -36,7 +36,8 @@ def _setting(cur, key):
     return json.loads(v) if isinstance(v, str) else v
 
 
-def _feed(cur, scope: str, wm_key: str, enabled: bool, interval_min: int, now: datetime) -> dict:
+def _feed(cur, scope: str, wm_key: str, enabled: bool, interval_min: int, now: datetime,
+          paused: bool = False) -> dict:
     wm = (_setting(cur, wm_key) or {}).get("last_synced")
     wm_dt = datetime.fromisoformat(wm) if wm else None
     age_min = round((now - wm_dt).total_seconds() / 60) if wm_dt else None
@@ -51,7 +52,9 @@ def _feed(cur, scope: str, wm_key: str, enabled: bool, interval_min: int, now: d
         failing += 1
     last = runs[0] if runs else {}
     state = "off"
-    if enabled:
+    if enabled and paused:
+        state = "paused"      # held from the ETL Monitor: not stale, not failing
+    elif enabled:
         if failing >= 2:
             state = "failing"
         elif age_min is None or age_min > STALE_FACTOR * interval_min:
@@ -68,15 +71,18 @@ def _feed(cur, scope: str, wm_key: str, enabled: bool, interval_min: int, now: d
 @router.get("/data")
 def data_health(conn=Depends(get_db)):
     from backend.app.services.tta_api_sync import LOCAL_WATERMARK_KEY, WATERMARK_KEY
-    from backend.app.services.tta_sync_config import get_sync_config
+    from backend.app.services.tta_sync_config import get_local_config, get_sync_config
     now = datetime.now()
     cfg = get_sync_config(conn)
+    lcfg = get_local_config(conn)
     with conn.cursor() as cur:
         zonal = _feed(cur, "ZONAL", WATERMARK_KEY, bool(cfg.get("enabled")) and settings.TMS_SYNC_READY,
-                      int(cfg.get("interval_minutes") or settings.TMS_SYNC_INTERVAL_MINUTES), now)
+                      int(cfg.get("interval_minutes") or settings.TMS_SYNC_INTERVAL_MINUTES), now,
+                      paused=bool(cfg.get("paused")))
         local = _feed(cur, "LOCAL", LOCAL_WATERMARK_KEY,
-                      settings.TMS_LOCAL_SYNC_ENABLED and settings.TMS_LOCAL_SYNC_READY,
-                      settings.TMS_LOCAL_SYNC_INTERVAL_MINUTES, now)
+                      bool(lcfg.get("enabled")) and settings.TMS_LOCAL_SYNC_READY,
+                      int(lcfg.get("interval_minutes") or settings.TMS_LOCAL_SYNC_INTERVAL_MINUTES), now,
+                      paused=bool(lcfg.get("paused")))
         # Trips loaded in the last 2 days whose GPS KPIs were not derived yet
         # (a failed batch; the 6-hourly catch-up should bring this to 0).
         cur.execute("""SELECT COUNT(*) AS n FROM tta_trips t
@@ -86,6 +92,14 @@ def data_health(conn=Depends(get_db)):
         missing_facts = int(cur.fetchone()["n"])
         purge = _setting(cur, "maint_last_purge")
         backup = _setting(cur, "maint_last_backup")
+        reconcile = _setting(cur, "maint_last_reconcile")
+        # Records eTrans returned that are not stored (etl_missing_records).
+        try:
+            cur.execute("SELECT s_trip_scope, COUNT(*) AS n FROM etl_missing_records "
+                        "WHERE dt_resolved IS NULL GROUP BY s_trip_scope")
+            missing_open = {r["s_trip_scope"]: int(r["n"]) for r in cur.fetchall()}
+        except Exception:  # noqa: BLE001 — table not created yet (schema partial)
+            missing_open = None
 
     states = {zonal["state"], local["state"]}
     schema_ok = BOOTSTRAP_STATE.get("status") in ("ok", "disabled")
@@ -95,4 +109,5 @@ def data_health(conn=Depends(get_db)):
             "feeds": {"zonal": zonal, "local": local},
             "trips_missing_gps_kpis_2d": missing_facts,
             "last_gps_purge": purge, "last_backup": backup,
+            "last_reconcile": reconcile, "missing_records_open": missing_open,
             "schema": BOOTSTRAP_STATE}

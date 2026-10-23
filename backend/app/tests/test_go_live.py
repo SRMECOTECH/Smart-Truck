@@ -158,7 +158,7 @@ def test_syncs_first_run_minutes_after_boot_not_an_interval_later(monkeypatch):
             pass
 
     monkeypatch.setattr(sc, "_ensure_scheduler", lambda: Fake())
-    monkeypatch.setattr(type(sc.settings), "TMS_LOCAL_SYNC_ENABLED", True)
+    monkeypatch.setattr(sc, "_local_cfg", lambda: {"enabled": True, "paused": False, "interval_minutes": 15})
     monkeypatch.setattr(type(sc.settings), "TMS_LOCAL_SYNC_READY", property(lambda s: True))
     sc.apply_config(True, 60)
     now = datetime.now(timezone.utc)

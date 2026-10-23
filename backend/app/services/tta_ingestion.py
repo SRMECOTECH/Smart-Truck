@@ -680,14 +680,13 @@ LEG_METRIC_COLS = ("s_store_entry_no", "i_cne_pin", "dt_ata_out", "dt_delivery",
 
 def _upsert_leg(cur, trip_row: dict, metrics_row: dict) -> None:
     """One tta_trip_legs row per delivery (trip_seq; 1 when the feed sends none).
-    Never fails the trip: the trip tables are the system of record."""
+    A failure here fails the record (ingest_blocks rolls the record back and
+    lists it as missing): the KPIs are per delivery, so a trip without its leg
+    is a silent gap. It used to be swallowed with a log line (2026-10-23)."""
     row = {c: trip_row.get(c) for c in LEG_TRIP_COLS}
     row.update({c: metrics_row.get(c) for c in LEG_METRIC_COLS})
     row["i_trip_seq"] = metrics_row.get("i_trip_seq") or 1
-    try:
-        _upsert(cur, "tta_trip_legs", row, key="i_trip_no")
-    except Exception:
-        logger.exception("Leg upsert failed for trip %s (trip rows unaffected)", row["i_trip_no"])
+    _upsert(cur, "tta_trip_legs", row, key="i_trip_no")
 
 
 HEADER_BOOKING_RULES = ("earliest", "first", "last")
@@ -741,6 +740,30 @@ def apply_trip_header_rule(cur, trip_no: int) -> bool:
     return True
 
 
+def _record_key(trip: dict):
+    """(trip_no, trip_seq) of one feed record, read the way map_trip_row /
+    map_metrics_row read them (parse_int: "2.0" is 2)."""
+    raw = trip.get("trip_no") if trip.get("trip_no") is not None else trip.get("i_trip_no")
+    no = parse_int(raw)
+    if no is None:
+        return None
+    return no, parse_int(trip.get("trip_seq") or trip.get("i_trip_seq")) or 1
+
+
+# Lost or broken connection (client-side errors): retrying the window fixes
+# these, so they fail the run. Every other database error - including the
+# server errors pymysql reports as OperationalError, like 1292 "Incorrect
+# datetime value" - is a problem with ONE record: it is rolled back and listed.
+_CONNECTION_ERRNOS = {2003, 2006, 2013, 2055}
+
+
+def _is_connection_error(e: Exception) -> bool:
+    import pymysql
+    if isinstance(e, pymysql.err.InterfaceError):
+        return True
+    return isinstance(e, pymysql.err.OperationalError) and bool(e.args) and e.args[0] in _CONNECTION_ERRNOS
+
+
 def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = True) -> dict:
     """Insert parsed blocks into consignors / tta_trips / tta_trip_metrics / tta_trip_gps.
 
@@ -757,116 +780,152 @@ def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = Tr
 
     summary = {"trips_upserted": 0, "consignors_upserted": 0,
                "gps_inserted": 0, "gps_skipped": 0,
-               "legacy_trips_synced": 0, "scope_conflicts": 0, "errors": []}
+               "legacy_trips_synced": 0, "scope_conflicts": 0, "errors": [],
+               "failed_keys": {}}   # (trip_no, seq) -> (reason, error): records not stored
     # Entities touched this ingest — drives the incremental summary refresh so we
     # only rebuild what changed, without losing anything.
     affected = {"driver_ids": set(), "vehicle_ids": set(),
                 "customer_ids": set(), "routes": set(), "dates": set()}
     try:
+        import pymysql
         with conn.cursor() as cur:
             for block in blocks:
-                trip_row = map_trip_row(block["trip"])
-                trip_no = trip_row["i_trip_no"]
-                if trip_no is None:
-                    summary["errors"].append("Block skipped: no trip_no")
+                # Each record is its own unit of work: stored whole and
+                # committed, or rolled back and reported in `failed_keys` with
+                # the reason, so the run's reconciliation lists it as missing.
+                # One bad record used to fail the whole batch and, with it,
+                # every later run over the same window (2026-10-23). A lost
+                # connection is different: it is transient, so it still fails
+                # the run and the window is retried.
+                key = _record_key(block["trip"])
+                touched = {}
+                n_cnr = n_legacy = g_ins = g_skip = 0
+                try:
+                    trip_row = map_trip_row(block["trip"])
+                    trip_no = trip_row["i_trip_no"]
+                    if trip_no is None:
+                        summary["errors"].append("Block skipped: no trip_no")
+                        continue
+                    key = (trip_no, key[1] if key else 1)
+
+                    # A trip number may not change feed. The zonal and local
+                    # sequences are ~28M apart so this should never fire, but
+                    # i_trip_no is a bare PK and an upsert would silently destroy
+                    # the other feed's row. Skip the record, keep the run going,
+                    # and list it as missing so it cannot pass unnoticed.
+                    cur.execute("SELECT s_trip_scope FROM tta_trips WHERE i_trip_no = %s",
+                                (trip_no,))
+                    existing = cur.fetchone()
+                    if existing and existing["s_trip_scope"] != trip_row["s_trip_scope"]:
+                        msg = (f"Trip {trip_no} skipped: scope conflict "
+                               f"({existing['s_trip_scope']} stored, "
+                               f"{trip_row['s_trip_scope']} incoming)")
+                        logger.error(msg)
+                        summary["scope_conflicts"] += 1
+                        summary["errors"].append(msg)
+                        summary["failed_keys"][key] = ("scope conflict", msg)
+                        continue
+
+                    # 1. Consignor (FK target) — both id and name, as required
+                    if trip_row["i_cnr_id"] is not None:
+                        _upsert(cur, "consignors",
+                                {"i_cnr_id": trip_row["i_cnr_id"],
+                                 "s_cnr_name": trip_row["s_cnr_name"] or f"CNR-{trip_row['i_cnr_id']}"},
+                                key="i_cnr_id")
+                        n_cnr = 1
+
+                    # 2. Trip
+                    _upsert(cur, "tta_trips", trip_row, key="i_trip_no")
+
+                    # 3. Metrics (everything else + raw json)
+                    metrics_row = map_metrics_row(block["trip"], trip_no)
+                    _upsert(cur, "tta_trip_metrics", metrics_row, key="i_trip_no")
+
+                    # 3b. The delivery leg. A multi-drop trip arrives as one row per
+                    #     leg; the two upserts above keep only the last, this keeps all.
+                    _upsert_leg(cur, trip_row, metrics_row)
+
+                    # 4. Legacy sync — the trip shows up in Trips/Routes/Drivers
+                    #    exactly like the Excel/CSV migration path
+                    try:
+                        # ZONAL only. The legacy Family-A schema (trips /
+                        # locations / customers / *_summary) has no scope column,
+                        # so a mirrored LOCAL trip is unfilterable there: 529
+                        # intra-plant hops a day would blend into every legacy KPI
+                        # -- the main Dashboard, /trips, the partner pages -- with
+                        # no way to separate them. The design spec puts that whole
+                        # stack out of scope for exactly this reason.
+                        if trip_row.get("s_trip_scope") == "ZONAL":
+                            touched = _sync_legacy_trip(cur, trip_row, metrics_row)
+                            n_legacy = 1
+                    except Exception as e:
+                        # A deadlock / lock timeout / lost connection undoes the
+                        # whole record's transaction: fail the record, never
+                        # carry on and commit half of it.
+                        if isinstance(e, pymysql.err.OperationalError):
+                            raise
+                        summary["errors"].append(f"Legacy sync failed for trip {trip_no}: {e}")
+                        logger.exception("Legacy sync failed for trip %s", trip_no)
+
+                    # 4b. Multi-drop header: booking / closing / close reason from
+                    #     the configured delivery, not whichever one arrived last.
+                    #     After step 4, which writes the last delivery's values
+                    #     into the legacy mirror.
+                    try:
+                        apply_trip_header_rule(cur, trip_no)
+                    except Exception as e:
+                        if isinstance(e, pymysql.err.OperationalError):
+                            raise
+                        summary["errors"].append(f"Header rule failed for trip {trip_no}: {e}")
+                        logger.exception("Header rule failed for trip %s", trip_no)
+
+                    # 5. GPS pings — batched INSERT IGNORE (re-upload safe)
+                    gps_rows = [r for r in (map_gps_row(p, trip_no) for p in block["gps"]) if r]
+                    if gps_rows:
+                        cols = list(gps_rows[0].keys())
+                        sql = (
+                            f"INSERT IGNORE INTO tta_trip_gps ({', '.join(cols)}) "
+                            f"VALUES ({', '.join(['%s'] * len(cols))})"
+                        )
+                        for i in range(0, len(gps_rows), GPS_BATCH_SIZE):
+                            batch = gps_rows[i:i + GPS_BATCH_SIZE]
+                            inserted = cur.executemany(sql, [[r[c] for c in cols] for r in batch])
+                            g_ins += inserted or 0
+                            g_skip += len(batch) - (inserted or 0)
+                            _update(processed_rows=_progress["processed_rows"] + len(batch))
+                        # Maintain the denormalized ping count on the trip row so the
+                        # trips-list never runs a correlated COUNT over tta_trip_gps.
+                        # Authoritative COUNT (not +=) keeps re-uploads / incremental
+                        # syncs correct; it's a small per-trip indexed range scan.
+                        cur.execute(
+                            "UPDATE tta_trips SET i_gps_ping_count = "
+                            "(SELECT c FROM (SELECT COUNT(*) AS c FROM tta_trip_gps WHERE i_trip_no = %s) x) "
+                            "WHERE i_trip_no = %s",
+                            (trip_no, trip_no),
+                        )
+                    conn.commit()
+                except Exception as e:  # noqa: BLE001 — this record only
+                    if _is_connection_error(e):
+                        raise           # transient: fail the run, the window is retried
+                    try:
+                        conn.rollback()
+                    except Exception:  # noqa: BLE001
+                        raise e from None
+                    logger.exception("Record %s not stored", key)
+                    if key:
+                        summary["failed_keys"][key] = ("ingest error", f"{type(e).__name__}: {e}"[:500])
+                    summary["errors"].append(f"Trip {key[0] if key else '?'} not stored: {e}")
                     continue
-
-                # A trip number may not change feed. The zonal and local
-                # sequences are ~28M apart so this should never fire, but
-                # i_trip_no is a bare PK and an upsert would silently destroy
-                # the other feed's row. Skip the block, keep the run going —
-                # one anomaly must not stop a 500-trip window, and must not
-                # pass unnoticed either.
-                cur.execute("SELECT s_trip_scope FROM tta_trips WHERE i_trip_no = %s",
-                            (trip_no,))
-                existing = cur.fetchone()
-                if existing and existing["s_trip_scope"] != trip_row["s_trip_scope"]:
-                    msg = (f"Trip {trip_no} skipped: scope conflict "
-                           f"({existing['s_trip_scope']} stored, "
-                           f"{trip_row['s_trip_scope']} incoming)")
-                    logger.error(msg)
-                    summary["scope_conflicts"] += 1
-                    summary["errors"].append(msg)
-                    continue
-
-                # 1. Consignor (FK target) — both id and name, as required
-                if trip_row["i_cnr_id"] is not None:
-                    _upsert(cur, "consignors",
-                            {"i_cnr_id": trip_row["i_cnr_id"],
-                             "s_cnr_name": trip_row["s_cnr_name"] or f"CNR-{trip_row['i_cnr_id']}"},
-                            key="i_cnr_id")
-                    summary["consignors_upserted"] += 1
-
-                # 2. Trip
-                _upsert(cur, "tta_trips", trip_row, key="i_trip_no")
+                # Counted only once the record is committed.
                 summary["trips_upserted"] += 1
-
-                # 3. Metrics (everything else + raw json)
-                metrics_row = map_metrics_row(block["trip"], trip_no)
-                _upsert(cur, "tta_trip_metrics", metrics_row, key="i_trip_no")
-
-                # 3b. The delivery leg. A multi-drop trip arrives as one row per
-                #     leg; the two upserts above keep only the last, this keeps all.
-                _upsert_leg(cur, trip_row, metrics_row)
-
-                # 4. Legacy sync — the trip shows up in Trips/Routes/Drivers
-                #    exactly like the Excel/CSV migration path
-                try:
-                    # ZONAL only. The legacy Family-A schema (trips /
-                    # locations / customers / *_summary) has no scope column,
-                    # so a mirrored LOCAL trip is unfilterable there: 529
-                    # intra-plant hops a day would blend into every legacy KPI
-                    # -- the main Dashboard, /trips, the partner pages -- with
-                    # no way to separate them. The design spec puts that whole
-                    # stack out of scope for exactly this reason.
-                    if trip_row.get("s_trip_scope") == "ZONAL":
-                        touched = _sync_legacy_trip(cur, trip_row, metrics_row)
-                        for k, vals in touched.items():
-                            affected[k].update(v for v in vals if v)
-                        summary["legacy_trips_synced"] += 1
-                except Exception as e:
-                    summary["errors"].append(f"Legacy sync failed for trip {trip_no}: {e}")
-                    logger.exception("Legacy sync failed for trip %s", trip_no)
-
-                # 4b. Multi-drop header: booking / closing / close reason from
-                #     the configured delivery, not whichever one arrived last.
-                #     After step 4, which writes the last delivery's values
-                #     into the legacy mirror.
-                try:
-                    apply_trip_header_rule(cur, trip_no)
-                except Exception as e:
-                    summary["errors"].append(f"Header rule failed for trip {trip_no}: {e}")
-                    logger.exception("Header rule failed for trip %s", trip_no)
-
-                # 5. GPS pings — batched INSERT IGNORE (re-upload safe)
-                gps_rows = [r for r in (map_gps_row(p, trip_no) for p in block["gps"]) if r]
-                if gps_rows:
-                    cols = list(gps_rows[0].keys())
-                    sql = (
-                        f"INSERT IGNORE INTO tta_trip_gps ({', '.join(cols)}) "
-                        f"VALUES ({', '.join(['%s'] * len(cols))})"
-                    )
-                    for i in range(0, len(gps_rows), GPS_BATCH_SIZE):
-                        batch = gps_rows[i:i + GPS_BATCH_SIZE]
-                        inserted = cur.executemany(sql, [[r[c] for c in cols] for r in batch])
-                        summary["gps_inserted"] += inserted or 0
-                        summary["gps_skipped"] += len(batch) - (inserted or 0)
-                        _update(processed_rows=_progress["processed_rows"] + len(batch),
-                                inserted=summary["gps_inserted"],
-                                skipped=summary["gps_skipped"],
-                                trips=summary["trips_upserted"],
-                                gps_points=summary["gps_inserted"])
-                    # Maintain the denormalized ping count on the trip row so the
-                    # trips-list never runs a correlated COUNT over tta_trip_gps.
-                    # Authoritative COUNT (not +=) keeps re-uploads / incremental
-                    # syncs correct; it's a small per-trip indexed range scan.
-                    cur.execute(
-                        "UPDATE tta_trips SET i_gps_ping_count = "
-                        "(SELECT c FROM (SELECT COUNT(*) AS c FROM tta_trip_gps WHERE i_trip_no = %s) x) "
-                        "WHERE i_trip_no = %s",
-                        (trip_no, trip_no),
-                    )
-                conn.commit()
+                summary["consignors_upserted"] += n_cnr
+                summary["legacy_trips_synced"] += n_legacy
+                summary["gps_inserted"] += g_ins
+                summary["gps_skipped"] += g_skip
+                for k, vals in (touched or {}).items():
+                    affected[k].update(v for v in vals if v)
+                _update(inserted=summary["gps_inserted"], skipped=summary["gps_skipped"],
+                        trips=summary["trips_upserted"], gps_points=summary["gps_inserted"])
 
         # 6. Waypoint registry: auto-discover new waypoints + accumulate patterns.
         #    Skipped by the scheduled sync (refresh_waypoint_registry=False) — a
@@ -898,7 +957,10 @@ def ingest_blocks(conn, blocks: list[dict], refresh_waypoint_registry: bool = Tr
                 trips=summary["trips_upserted"], gps_points=summary["gps_inserted"])
         return {"status": "ok", **summary}
     except Exception as e:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001 — a dead connection: keep the real error
+            pass
         _update(running=False, phase="error", error=str(e))
         logger.exception("TTA ingestion failed")
         raise
@@ -910,6 +972,10 @@ def ingest_tta_file(conn, file_path: str) -> dict:
     raw = Path(file_path).read_text(encoding="utf-8-sig", errors="replace")
     blocks = parse_tta_text(raw)
     result = ingest_blocks(conn, blocks)
+    # Keys are (trip_no, seq) tuples, which JSON cannot carry: the upload API
+    # returned a 500 for any file with one bad record.
+    result["records_not_stored"] = [f"{k[0]}-{k[1]}: {reason} {err or ''}".strip()
+                                    for k, (reason, err) in result.pop("failed_keys", {}).items()]
     result["file"] = str(file_path)
     result["blocks_found"] = len(blocks)
     return result

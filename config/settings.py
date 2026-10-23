@@ -121,6 +121,12 @@ class Settings:
     # the backup then dumps the trimmed database.
     GPS_PURGE_TIME: str = os.getenv("GPS_PURGE_TIME", "02:30")
     BACKUP_TIME: str = os.getenv("BACKUP_TIME", "03:00")
+    # Daily check of each feed against eTrans: departure days back from
+    # yesterday, re-ingesting anything missing (etl_reconcile). After the backup.
+    RECONCILE_DAYS: int = int(os.getenv("RECONCILE_DAYS", "30"))
+    RECONCILE_TIME: str = os.getenv("RECONCILE_TIME", "04:00")
+    # Trip-list calls retry on eTrans 429/5xx/timeouts (GPS calls have their own).
+    TMS_TRIP_RETRIES: int = int(os.getenv("TMS_TRIP_RETRIES", "4"))
     MYSQL_BIN_DIR: str = os.getenv(
         "MYSQL_BIN_DIR", r"C:\Program Files\MySQL\MySQL Server 8.0\bin"
     )
@@ -193,10 +199,11 @@ class Settings:
     # The local feed carries no consignor id; every row observed belongs to
     # entity 540 (TATA STEEL), matching the zonal feed's only consignor.
     TMS_LOCAL_CNR_ID: int = int(os.getenv("TMS_LOCAL_CNR_ID", "540"))
-    # Ships DISABLED. The local feed runs ~529 closed trips/day against the
-    # zonal feed's 5,882 total, and GPS is one request per trip — enable only
-    # after a supervised backfill has shown the memory profile is sane.
-    TMS_LOCAL_SYNC_ENABLED: bool = os.getenv("TMS_LOCAL_SYNC_ENABLED", "0") == "1"
+    # ON by default since go-live (2026-10-23): the local feed is in scope and
+    # its memory profile is proven (batched GPS, staging 554 trips/day). Set 0
+    # to ship it off. This only SEEDS the setting: once saved from the ETL
+    # Monitor (or its /tta/sync/etl/local/enable|disable API) the DB value wins.
+    TMS_LOCAL_SYNC_ENABLED: bool = os.getenv("TMS_LOCAL_SYNC_ENABLED", "1") == "1"
     TMS_LOCAL_SYNC_INTERVAL_MINUTES: int = int(
         os.getenv("TMS_LOCAL_SYNC_INTERVAL_MINUTES", "60"))
     TMS_LOCAL_SYNC_LOOKBACK_MINUTES: int = int(
@@ -255,8 +262,11 @@ class Settings:
     # 17 Oct 13:00 .. 18 Oct 14:00 were missing after the window was synced.
     # Each run therefore re-asks for departures this far back and ingests only
     # the (trip_no, trip_seq) not already stored. 0 disables.
-    TMS_SYNC_RECHECK_DAYS: int = int(os.getenv("TMS_SYNC_RECHECK_DAYS", "10"))
-    TMS_LOCAL_RECHECK_HOURS: int = int(os.getenv("TMS_LOCAL_RECHECK_HOURS", "96"))
+    # Sized to the longest close seen (departures 9-18 Oct, measured 2026-10-23):
+    # zonal up to 268h (2 of 2,424 past 10 days), local up to 168h (7 of 5,572
+    # past 96h). Anything later still is caught by the nightly reconcile.
+    TMS_SYNC_RECHECK_DAYS: int = int(os.getenv("TMS_SYNC_RECHECK_DAYS", "12"))
+    TMS_LOCAL_RECHECK_HOURS: int = int(os.getenv("TMS_LOCAL_RECHECK_HOURS", "168"))
     # Which delivery a multi-drop trip's header takes its values from. eTrans
     # sends one record per delivery and they can differ in booking time, closing
     # time and close reason. Defaults (agreed 2026-10-18, pending confirmation

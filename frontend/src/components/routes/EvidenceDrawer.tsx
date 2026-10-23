@@ -29,7 +29,7 @@ interface Ping { time: string; lat: number; lng: number; speed_kmph: number | nu
 interface Evidence {
   trip: Record<string, string | number | null>;
   window: { from: string; to: string };
-  retained: boolean; note: string | null; pings: Ping[]; source: string;
+  retained: boolean; total_points?: number; note: string | null; pings: Ping[]; source: string;
 }
 
 const gmaps = (lat: number, lng: number) => `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
@@ -85,7 +85,7 @@ export default function EvidenceDrawer({ req, onClose }: { req: EvidenceRequest;
       ...req.facts.map(f => `${esc(f.label)},${esc(f.value)}`),
       ...tripFacts.map(([k, v]) => `${esc(k)},${esc(v)}`),
       ...req.marks.map(m => `${esc(m.label)},${esc(`${m.lat}, ${m.lng}`)}`),
-      `${esc('GPS points')},${esc(data?.retained ? `${data.pings.length} raw points from tta_trip_gps` : data?.note)}`,
+      `${esc('GPS points')},${esc(data?.retained ? `${data.pings.length} raw points from tta_trip_gps${data.note ? ` (${data.note})` : ''}` : data?.note)}`,
       '',
       ['Time', 'Latitude', 'Longitude', 'Speed (km/h)', 'Moving', 'Device status', 'Nearest named place', 'Metres to it'].map(esc).join(','),
       ...(data?.pings ?? []).map(p => [p.time, p.lat, p.lng, p.speed_kmph, p.moving == null ? '' : p.moving ? 'yes' : 'no',
@@ -143,9 +143,9 @@ export default function EvidenceDrawer({ req, onClose }: { req: EvidenceRequest;
               <div>
                 <p className="text-xs uppercase tracking-wide text-gray-500 mb-2">
                   Raw GPS points from the truck's device · {data.window.from} to {data.window.to}
-                  {data.retained ? ` · ${data.pings.length} points · green = moving, grey = standing still` : ''}
+                  {data.retained ? ` · ${data.pings.length < (data.total_points ?? 0) ? `${data.pings.length} of ${data.total_points}` : data.pings.length} points · green = moving, grey = standing still` : ''}
                 </p>
-                {!data.retained && <p className="text-sm text-amber-300 bg-amber-950/30 border border-amber-900/40 rounded-lg px-3 py-2 mb-3">{data.note}</p>}
+                {data.note && <p className="text-sm text-amber-300 bg-amber-950/30 border border-amber-900/40 rounded-lg px-3 py-2 mb-3">{data.note}</p>}
                 {data.retained && data.pings.length === 0 && <p className="text-sm text-amber-300 mb-3">No GPS point was received in this window — the device was silent.</p>}
                 <PingMap pings={data.pings} marks={req.marks} />
               </div>

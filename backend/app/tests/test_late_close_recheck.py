@@ -124,7 +124,8 @@ class TestRollupRefreshSchedule:
         from backend.app.core import scheduler as sc
         fake = _FakeSched()
         monkeypatch.setattr(sc, "_ensure_scheduler", lambda: fake)
-        monkeypatch.setattr(type(sc.settings), "TMS_LOCAL_SYNC_ENABLED", local)
+        monkeypatch.setattr(sc, "_local_cfg", lambda: {"enabled": local, "paused": False,
+                                                      "interval_minutes": 15})
         monkeypatch.setattr(type(sc.settings), "TMS_LOCAL_SYNC_READY", property(lambda s: True))
         monkeypatch.setattr(type(sc.settings), "TMS_WAYPOINT_REFRESH_HOURS", 6)
         sc.apply_config(zonal, 30)

@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from config.logging_config import setup_logging
 from config.settings import settings
-from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, transporters, tta_sync, hotspots, drilldown, geofences, ops, health
+from backend.app.api import dashboard, drivers, trips, routes_analysis, vehicles, migrate, locations, tta, tta_dashboard, consignors, consignees, transporters, tta_sync, hotspots, drilldown, geofences, ops, health, etl_monitor
 
 # --- Logging ---
 setup_logging(service_name="backend")
@@ -28,33 +28,28 @@ async def lifespan(app: FastAPI):
         # Don't crash the app — log loudly so the DB problem is visible.
         logger.exception("Startup database bootstrap FAILED — check DB is reachable")
 
-    # Start the scheduled TMS API sync from the DB-persisted, screen-editable
-    # config (falls back to the .env seed on first boot).
-    if settings.TMS_SYNC_READY:
-        try:
-            from config.database import db_session
-            from backend.app.core.scheduler import apply_config
-            from backend.app.services.tta_sync_config import get_sync_config
-            with db_session() as conn:
-                cfg = get_sync_config(conn)
-            apply_config(bool(cfg.get("enabled")), int(cfg.get("interval_minutes", 60)))
-        except Exception:
-            logger.exception("TMS sync scheduler failed to start")
-    else:
-        logger.info("TMS sync not configured (TMS_SYNC_READY=False) — scheduler idle")
-
-    # The local feed schedules independently of the zonal one (separate
-    # watermark, separate run rows), so it must be applied even when the zonal
-    # sync is unconfigured or switched off.
+    # Schedule both feeds (and the purge, backup and nightly eTrans check) from
+    # their DB-persisted, screen-editable settings (the .env values seed them
+    # on first boot). Each feed is applied on its own terms: zonal off or
+    # unconfigured never stops the local feed.
+    if not settings.TMS_SYNC_READY:
+        logger.info("TMS sync not configured (TMS_SYNC_READY=False) — zonal schedule idle")
     try:
-        from backend.app.core.scheduler import apply_local_config
-        apply_local_config()
+        from backend.app.core.scheduler import apply_all
+        apply_all()
     except Exception:
-        logger.exception("LOCAL trip sync scheduler failed to start")
+        logger.exception("ETL scheduler failed to start")
 
     yield
 
-    # Shutdown
+    # Shutdown. A load still running (deploy, restart) is force-stopped first so
+    # it records itself as "stopped" rather than dying as an error.
+    try:
+        from backend.app.services import etl_control
+        if etl_control.stop_for_shutdown():
+            logger.warning("Backend stopping: the running ETL load was force-stopped")
+    except Exception:
+        logger.exception("Could not stop the running ETL load cleanly")
     try:
         from backend.app.core.scheduler import stop_scheduler
         stop_scheduler()
@@ -165,6 +160,7 @@ app.include_router(drilldown.router, prefix="/api/v1")
 app.include_router(geofences.router, prefix="/api/v1")
 app.include_router(ops.router, prefix="/api/v1")
 app.include_router(health.router, prefix="/api/v1")   # /api/v1/health/data status page
+app.include_router(etl_monitor.router, prefix="/api/v1")   # /api/v1/tta/sync/etl/* ETL Monitor (admin IPs only)
 app.include_router(locations.router)
 
 logger.info("Backend API ready  routes=%d", len(app.routes))

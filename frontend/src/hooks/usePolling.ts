@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 
-export function usePolling<T>(fetcher: () => Promise<{ data: T }>, intervalMs: number, enabled: boolean) {
+/** `refreshKey`: change it to fetch again at once (e.g. right after an action). */
+export function usePolling<T>(fetcher: () => Promise<{ data: T }>, intervalMs: number, enabled: boolean,
+                              refreshKey: unknown = 0) {
   const [data, setData] = useState<T | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -15,7 +17,7 @@ export function usePolling<T>(fetcher: () => Promise<{ data: T }>, intervalMs: n
     timerRef.current = setInterval(poll, intervalMs);
 
     return () => { if (timerRef.current) clearInterval(timerRef.current); };
-  }, [enabled, intervalMs]);
+  }, [enabled, intervalMs, refreshKey]);
 
   return data;
 }

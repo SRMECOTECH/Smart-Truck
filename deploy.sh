@@ -69,7 +69,7 @@ if [[ -z "$TAG" ]]; then
     TARFILE="$(ls -t dist/smart-truck-*.tar.gz smart-truck-*.tar.gz 2>/dev/null | head -n1 || true)"
   fi
   [[ -n "$TARFILE" && -f "$TARFILE" ]] || { echo "ERROR: no bundle found (pass --file)." >&2; exit 1; }
-  TAG="$(basename "$TARFILE" .tar.gz)"; TAG="${TAG#smart-truck-}"
+  TAG="$(basename "$TARFILE" .tar.gz)"; TAG="${TAG#smart-truck-}"; TAG="${TAG#smart_truck-}"
   echo "==> Loading images ($TAG) from $TARFILE"
   docker load -i "$TARFILE"
 fi

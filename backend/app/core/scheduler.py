@@ -53,10 +53,73 @@ PURGE_JOB_ID = "gps_retention_purge"
 BACKUP_JOB_ID = "daily_backup"
 
 
+RECONCILE_JOB_ID = "etl_reconcile"
+
+
+def _zonal_cfg() -> dict:
+    """Zonal schedule settings from the DB (ETL screen / Monitor); .env seed if
+    the DB cannot be read."""
+    try:
+        from config.database import db_session
+        from backend.app.services.tta_sync_config import get_sync_config
+        with db_session() as conn:
+            return get_sync_config(conn)
+    except Exception:  # noqa: BLE001
+        logger.warning("Zonal config unreadable - using .env values", exc_info=True)
+        return {"enabled": settings.TMS_SYNC_ENABLED, "paused": False,
+                "interval_minutes": settings.TMS_SYNC_INTERVAL_MINUTES}
+
+
+def _local_cfg() -> dict:
+    """Local schedule settings from the DB; .env seed if the DB cannot be read."""
+    try:
+        from config.database import db_session
+        from backend.app.services.tta_sync_config import get_local_config
+        with db_session() as conn:
+            return get_local_config(conn)
+    except Exception:  # noqa: BLE001
+        logger.warning("Local config unreadable - using .env values", exc_info=True)
+        return {"enabled": settings.TMS_LOCAL_SYNC_ENABLED, "paused": False,
+                "interval_minutes": settings.TMS_LOCAL_SYNC_INTERVAL_MINUTES}
+
+
+def _runnable(cfg: dict) -> bool:
+    return bool(cfg.get("enabled")) and not cfg.get("paused")
+
+
+def apply_all() -> None:
+    """(Re)schedule everything from the stored settings of both feeds. Call
+    after any change from the ETL screen or the ETL Monitor."""
+    cfg = _zonal_cfg()
+    apply_config(_runnable(cfg) and settings.TMS_SYNC_READY,
+                 int(cfg.get("interval_minutes") or 60),
+                 feed_on=bool(cfg.get("enabled")) and settings.TMS_SYNC_READY)
+
+
 def _job() -> None:
     # Imported lazily so importing this module never drags in the sync stack.
+    if not _runnable(_zonal_cfg()):
+        logger.info("Zonal sync tick skipped: disabled or paused")
+        return
     from backend.app.services.tta_api_sync import run_sync
     run_sync(trigger="scheduled")
+
+
+def _reconcile_job() -> None:
+    """Nightly: each running feed's recent departure days against eTrans."""
+    scopes = tuple(s for s, cfg in (("ZONAL", _zonal_cfg()), ("LOCAL", _local_cfg()))
+                   if _runnable(cfg))
+    if not scopes:
+        return
+    from backend.app.services.etl_reconcile import run_reconcile
+    from backend.app.services.db_maintenance import record_maintenance
+    try:
+        res = run_reconcile(scopes, trigger="scheduled")
+        result = {"status": res["status"], **res.get("summary", {})}
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Nightly reconcile failed")
+        result = {"status": "error", "error": str(e)[:300]}
+    record_maintenance("maint_last_reconcile", result)
 
 
 def _waypoint_job() -> None:
@@ -111,6 +174,9 @@ def _backup_job() -> None:
 
 
 def _local_job() -> None:
+    if not _runnable(_local_cfg()):
+        logger.info("Local sync tick skipped: disabled or paused")
+        return
     from backend.app.services.tta_local_sync import run_local_sync
     run_local_sync(trigger="scheduled")
 
@@ -124,13 +190,13 @@ def apply_local_config() -> None:
     an afternoon would silently stop the local feed too, and the local backlog
     grows at ~529 trips a day.
 
-    Ships off (TMS_LOCAL_SYNC_ENABLED defaults to 0). Enable it only after a
-    supervised backfill has shown the memory profile is sane — local is roughly
-    two orders of magnitude more ingestion work than zonal.
+    On by default (TMS_LOCAL_SYNC_ENABLED seeds 1); enabled / paused / interval
+    live in the DB (ETL Monitor) once saved.
     """
     sched = _ensure_scheduler()
-    if settings.TMS_LOCAL_SYNC_ENABLED and settings.TMS_LOCAL_SYNC_READY:
-        minutes = max(1, int(settings.TMS_LOCAL_SYNC_INTERVAL_MINUTES))
+    cfg = _local_cfg()
+    if _runnable(cfg) and settings.TMS_LOCAL_SYNC_READY:
+        minutes = max(1, int(cfg.get("interval_minutes") or 15))
         sched.add_job(
             _local_job,
             trigger=IntervalTrigger(minutes=minutes),
@@ -146,8 +212,8 @@ def apply_local_config() -> None:
     else:
         if sched.get_job(LOCAL_JOB_ID):
             sched.remove_job(LOCAL_JOB_ID)
-        logger.info("LOCAL trip sync not scheduled (enabled=%s ready=%s)",
-                    settings.TMS_LOCAL_SYNC_ENABLED, settings.TMS_LOCAL_SYNC_READY)
+        logger.info("LOCAL trip sync not scheduled (enabled=%s paused=%s ready=%s)",
+                    cfg.get("enabled"), cfg.get("paused"), settings.TMS_LOCAL_SYNC_READY)
 
 
 def _ensure_scheduler() -> BackgroundScheduler:
@@ -159,9 +225,14 @@ def _ensure_scheduler() -> BackgroundScheduler:
     return _scheduler
 
 
-def apply_config(enabled: bool, interval_minutes: int) -> None:
+def apply_config(enabled: bool, interval_minutes: int, feed_on: bool | None = None) -> None:
     """(Re)schedule the sync job to match the given config. Idempotent —
-    call it on startup and whenever the schedule is edited from the screen."""
+    call it on startup and whenever the schedule is edited from the screen.
+    `enabled` = run the zonal sync on its schedule; `feed_on` = the zonal feed
+    is switched on at all (a PAUSED feed still gets its purge, backup and
+    rollups). Prefer apply_all(), which reads both feeds' stored settings."""
+    if feed_on is None:
+        feed_on = enabled
     sched = _ensure_scheduler()
     if enabled:
         sched.add_job(
@@ -185,9 +256,10 @@ def apply_config(enabled: bool, interval_minutes: int) -> None:
     # feed runs: this used to hang off the zonal flag alone, so with zonal off
     # and local on (the state since 2026-08-26) gps_state_agg & co. were never
     # rebuilt and the Network drills disagreed with their own tiles (0 vs 11).
-    local_on = settings.TMS_LOCAL_SYNC_ENABLED and settings.TMS_LOCAL_SYNC_READY
+    local_cfg = _local_cfg()
+    local_on = bool(local_cfg.get("enabled")) and settings.TMS_LOCAL_SYNC_READY
     wp_hours = settings.TMS_WAYPOINT_REFRESH_HOURS
-    if (enabled or local_on) and wp_hours and wp_hours > 0:
+    if (feed_on or local_on) and wp_hours and wp_hours > 0:
         sched.add_job(
             _waypoint_job,
             trigger=IntervalTrigger(hours=wp_hours),
@@ -206,18 +278,23 @@ def apply_config(enabled: bool, interval_minutes: int) -> None:
     # Daily GPS retention purge (archived first), whenever a feed is loading.
     # GPS_PURGE_TIME (default 02:30 IST), outside the working day. Every GPS KPI is built
     # from the per-trip facts, so deleting old pings shrinks nothing.
-    if enabled or local_on:
-        sched.add_job(_purge_job, trigger=_daily_ist(settings.GPS_PURGE_TIME), id=PURGE_JOB_ID,
-                      misfire_grace_time=3 * 3600,
-                      name="GPS retention purge", max_instances=1, coalesce=True,
-                      replace_existing=True)
-        logger.info("GPS retention purge scheduled daily (%s days)", settings.GPS_RETENTION_DAYS)
-        sched.add_job(_backup_job, trigger=_daily_ist(settings.BACKUP_TIME), id=BACKUP_JOB_ID,
-                      misfire_grace_time=3 * 3600,
-                      name="Daily database backup", max_instances=1, coalesce=True,
-                      replace_existing=True)
+    if feed_on or local_on:
+        daily = [(_purge_job, settings.GPS_PURGE_TIME, PURGE_JOB_ID, "GPS retention purge"),
+                 (_backup_job, settings.BACKUP_TIME, BACKUP_JOB_ID, "Daily database backup")]
+        if settings.RECONCILE_DAYS > 0:
+            daily.append((_reconcile_job, settings.RECONCILE_TIME, RECONCILE_JOB_ID,
+                          "Daily check against eTrans"))
+        for fn, at, jid, name in daily:
+            # One bad HH:MM in .env skips that job, loudly - it must not stop
+            # the rest, and above all not the local feed scheduled below.
+            try:
+                sched.add_job(fn, trigger=_daily_ist(at), id=jid, misfire_grace_time=3 * 3600,
+                              name=name, max_instances=1, coalesce=True, replace_existing=True)
+                logger.info("%s scheduled daily at %s IST", name, at)
+            except Exception:  # noqa: BLE001
+                logger.exception("%s NOT scheduled: bad time %r (use HH:MM)", name, at)
     else:
-        for jid in (PURGE_JOB_ID, BACKUP_JOB_ID):
+        for jid in (PURGE_JOB_ID, BACKUP_JOB_ID, RECONCILE_JOB_ID):
             if sched.get_job(jid):
                 sched.remove_job(jid)
 
