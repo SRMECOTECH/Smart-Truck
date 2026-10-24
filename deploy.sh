@@ -60,21 +60,50 @@ if [[ ! -f .env ]]; then
 fi
 grep -q '^DB_PASSWORD=CHANGE_ME' .env && { echo "ERROR: DB_PASSWORD is still CHANGE_ME in .env." >&2; exit 1; }
 grep -qE '^TMS_AUTH_KEY=.+' .env || echo "WARNING: TMS_AUTH_KEY is empty - the ETL cannot log in to eTrans."
-grep -qE '^ADMIN_ALLOW_CIDRS=.+' .env || echo "NOTE: ADMIN_ALLOW_CIDRS is empty - ETL/admin screens work only from this VM."
-grep -qE '^GROQ_API_KEY=.+' .env || echo "WARNING: GROQ_API_KEY is empty - the chatbot cannot answer."
+
+# What THIS server's compose file runs. A VM may run the backend alone (its
+# frontend elsewhere, MySQL on another docker network); checks, health and the
+# printed URLs follow the services that are actually here.
+CONFIG="$("${COMPOSE[@]}" config 2>/dev/null)" \
+  || { echo "ERROR: docker compose config failed - check docker-compose.yml and .env." >&2; exit 1; }
+SERVICES="$("${COMPOSE[@]}" config --services 2>/dev/null || true)"
+has_service() { grep -qx "$1" <<<"$SERVICES"; }
+has_service backend || { echo "ERROR: docker-compose.yml has no 'backend' service." >&2; exit 1; }
+if has_service frontend; then
+  grep -qE '^ADMIN_ALLOW_CIDRS=.+' .env || echo "NOTE: ADMIN_ALLOW_CIDRS is empty - ETL/admin screens work only from this VM."
+fi
+if has_service chatbot; then
+  grep -qE '^GROQ_API_KEY=.+' .env || echo "WARNING: GROQ_API_KEY is empty - the chatbot cannot answer."
+fi
+# Production settings an older .env (or a hand-made compose file) may lack.
+grep -qE '^ +ENV: production$' <<<"$CONFIG" \
+  || echo "WARNING: ENV is not 'production' - API docs (/docs, /openapi.json) are served. Add ENV=production to .env."
+grep -qE '^ +TMS_GPS_BATCH_SIZE: ' <<<"$CONFIG" \
+  || echo "WARNING: TMS_GPS_BATCH_SIZE is not set - it defaults to 200 trips per GPS batch, which exhausted a 16 GB box. Add TMS_GPS_BATCH_SIZE=25 to .env."
+grep -qE '^ +host_ip: 127\.0\.0\.1$' <<<"$CONFIG" \
+  || echo "WARNING: the backend port is published on all interfaces: anyone reaching it skips the nginx admin allowlist (ETL stop/replay, purge, migrate). Bind it to 127.0.0.1 or block it in the firewall."
 
 # 2. Images -------------------------------------------------------------------
 if [[ -z "$TAG" ]]; then
   if [[ -z "$TARFILE" ]]; then
-    TARFILE="$(ls -t dist/smart-truck-*.tar.gz smart-truck-*.tar.gz 2>/dev/null | head -n1 || true)"
+    TARFILE="$(ls -t dist/smart-truck-*.tar.gz smart-truck-*.tar.gz dist/smart_truck-*.tar.gz smart_truck-*.tar.gz \
+               2>/dev/null | head -n1 || true)"
   fi
   [[ -n "$TARFILE" && -f "$TARFILE" ]] || { echo "ERROR: no bundle found (pass --file)." >&2; exit 1; }
   TAG="$(basename "$TARFILE" .tar.gz)"; TAG="${TAG#smart-truck-}"; TAG="${TAG#smart_truck-}"
   echo "==> Loading images ($TAG) from $TARFILE"
   docker load -i "$TARFILE"
 fi
-docker image inspect "smart-truck-backend:${TAG}" >/dev/null 2>&1 \
-  || { echo "ERROR: image smart-truck-backend:${TAG} is not loaded." >&2; exit 1; }
+# Every image the compose file will start must exist for this tag (a
+# backend-only bundle is fine where only the backend runs).
+IMAGES="$(IMAGE_TAG="$TAG" "${COMPOSE[@]}" config --images 2>/dev/null || echo "smart-truck-backend:${TAG}")"
+MISSING=()
+for img in $IMAGES; do docker image inspect "$img" >/dev/null 2>&1 || MISSING+=("$img"); done
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+  echo "ERROR: not loaded: ${MISSING[*]}" >&2
+  echo "  The bundle must contain every service in docker-compose.yml: $(echo $SERVICES)" >&2
+  exit 1
+fi
 PREV="$(grep -E '^IMAGE_TAG=' .env | cut -d= -f2 || true)"
 
 DB_NAME="$(grep -E '^DB_NAME=' .env | cut -d= -f2 | tr -d '[:space:]' || true)"; DB_NAME="${DB_NAME:-smart_truck}"
@@ -126,15 +155,38 @@ echo "==> Starting ${TAG} (previous: ${PREV:-none})"
 "${COMPOSE[@]}" ps
 
 # 5. Health -------------------------------------------------------------------
-WEB_PORT="$(grep -E '^WEB_PORT=' .env | cut -d= -f2 | tr -d '[:space:]')"; WEB_PORT="${WEB_PORT:-8080}"
-echo "==> Waiting for health on :${WEB_PORT}"
+# The backend's own port first: it is published on every layout (loopback or
+# all interfaces), whereas :WEB_PORT only answers where this compose file runs
+# the frontend.
+port_of() { local v; v="$(grep -E "^$1=" .env | tail -n1 | cut -d= -f2 | cut -d'#' -f1 | tr -d '[:space:]')"; echo "${v:-$2}"; }
+BACKEND_PORT="$(port_of BACKEND_PORT 8090)"
+WEB_PORT="$(port_of WEB_PORT 8080)"
+HEALTH_URLS=("http://127.0.0.1:${BACKEND_PORT}/health")
+has_service frontend && HEALTH_URLS+=("http://127.0.0.1:${WEB_PORT}/health")
+echo "==> Waiting for health: ${HEALTH_URLS[*]}"
 for i in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:${WEB_PORT}/health" >/dev/null 2>&1; then
+  ok=1
+  for u in "${HEALTH_URLS[@]}"; do curl -fsS "$u" >/dev/null 2>&1 || ok=0; done
+  if [[ $ok == 1 ]]; then
     echo "healthy."
     echo ""
-    echo "Dashboard:    http://<VM-IP>:${WEB_PORT}"
-    echo "Chatbot:      http://<VM-IP>:${WEB_PORT}/chat/"
-    echo "Data status:  http://<VM-IP>:${WEB_PORT}/api/v1/health/data"
+    if has_service frontend; then
+      echo "Dashboard:    http://<VM-IP>:${WEB_PORT}"
+      echo "ETL Monitor:  http://<VM-IP>:${WEB_PORT}/etl-monitor   (admin IPs)"
+      has_service chatbot && echo "Chatbot:      http://<VM-IP>:${WEB_PORT}/chat/"
+      echo "Data status:  http://<VM-IP>:${WEB_PORT}/api/v1/health/data"
+    else
+      echo "Data status:  curl -s http://127.0.0.1:${BACKEND_PORT}/api/v1/health/data"
+      echo "ETL feeds:    curl -s http://127.0.0.1:${BACKEND_PORT}/api/v1/tta/sync/etl/overview"
+    fi
+    # Which feeds will load (local is on by default since 2026-10-23; the ETL
+    # Monitor or its API switches either feed on or off).
+    "${COMPOSE[@]}" exec -T backend python - <<'PY' 2>/dev/null || true
+import json, urllib.request as u
+d = json.load(u.urlopen("http://localhost:8090/api/v1/tta/sync/etl/overview", timeout=10))
+print("Feeds:        " + ", ".join(
+    f"{k} {'paused' if v['paused'] else 'on' if v['enabled'] else 'off'}" for k, v in d["feeds"].items()))
+PY
     echo "Rollback:     ./deploy.sh --tag ${PREV:-<previous-tag>}"
     if [[ "$CLEAN_DB" == 1 && "$HISTORY_DAYS" -gt 0 ]]; then
       echo ""
@@ -149,6 +201,6 @@ for i in $(seq 1 60); do
   fi
   sleep 3
 done
-echo "ERROR: not healthy in time. Logs: ${COMPOSE[*]} logs backend frontend" >&2
+echo "ERROR: not healthy in time. Logs: ${COMPOSE[*]} logs backend$(has_service frontend && echo ' frontend')" >&2
 echo "Rollback: ./deploy.sh --tag ${PREV:-<previous-tag>}" >&2
 exit 1
