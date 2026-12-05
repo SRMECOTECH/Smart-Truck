@@ -294,13 +294,16 @@ def _fetch_day(conn, scope: str, day: date, recon: RunRecon) -> None:
 
 
 def _app_legs(conn, scope: str, day: date) -> set:
-    """Stored deliveries of trips departing that day — compare_etrans' selection."""
+    """Stored deliveries departing that day, by the DELIVERY's own departure —
+    the day eTrans files the record under and the day every dashboard counts it
+    on. The trip header's departure is one delivery's (the last stored), so a
+    trip whose drops left on two days showed its other drops as 'extra'."""
     start = datetime.combine(day, datetime.min.time())
     with conn.cursor() as cur:
         cur.execute("""SELECT l.i_trip_no, l.i_trip_seq FROM tta_trip_legs l
                        JOIN tta_trips t ON t.i_trip_no = l.i_trip_no
-                       WHERE t.s_trip_scope = %s AND t.dt_trip_start >= %s
-                         AND t.dt_trip_start < %s + INTERVAL 1 DAY""", (scope, start, start))
+                       WHERE t.s_trip_scope = %s AND l.dt_trip_start >= %s
+                         AND l.dt_trip_start < %s + INTERVAL 1 DAY""", (scope, start, start))
         return {(int(r["i_trip_no"]), int(r["i_trip_seq"])) for r in cur.fetchall()}
 
 
@@ -328,7 +331,8 @@ def reconcile_day(conn, scope: str, day: date, replay: bool = True) -> dict:
         row = {"upstream_records": recon.raw, "upstream_legs": len(keys),
                "upstream_trips": len({k[0] for k in keys}), "app_legs": len(keys) - len(missing),
                "missing": n_missing, "extra": len(extra), "replayed": replayed,
-               "status": "match" if n_missing == 0 else "mismatch", "error": None,
+               # Extra counts too: the day's count must equal eTrans's, both ways.
+               "status": "match" if n_missing == 0 and not extra else "mismatch", "error": None,
                "missing_keys": sorted(f"{a}-{b}" for a, b in missing)[:200],
                "extra_keys": sorted(f"{a}-{b}" for a, b in extra)[:200]}
     except etl_control.StopRequested:

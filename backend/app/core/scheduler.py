@@ -156,7 +156,9 @@ def _purge_job() -> None:
 
 def _backup_job() -> None:
     """Daily mysqldump (raw pings excluded, see run_backup) + binlog trim.
-    Runs after the purge so the dump is of the trimmed database."""
+    Scheduled after the purge, but an overrunning purge is harmless: it only
+    deletes from tta_trip_gps, which the dump leaves out, and the dump is one
+    consistent snapshot (--single-transaction)."""
     from backend.app.core.database import get_connection
     from backend.app.services.db_maintenance import record_maintenance, run_backup, run_binlog_purge
     try:
@@ -260,10 +262,17 @@ def apply_config(enabled: bool, interval_minutes: int, feed_on: bool | None = No
     local_on = bool(local_cfg.get("enabled")) and settings.TMS_LOCAL_SYNC_READY
     wp_hours = settings.TMS_WAYPOINT_REFRESH_HOURS
     if (feed_on or local_on) and wp_hours and wp_hours > 0:
+        # Re-adding restarts an interval trigger's countdown, and every settings
+        # save re-applies - saves more often than wp_hours would push the
+        # rebuild back forever. Keep the pending run (or the new interval's, if
+        # sooner).
+        due = datetime.now(timezone.utc) + timedelta(hours=wp_hours)
+        pending = getattr(sched.get_job(WP_JOB_ID), "next_run_time", None)
         sched.add_job(
             _waypoint_job,
             trigger=IntervalTrigger(hours=wp_hours),
             id=WP_JOB_ID,
+            next_run_time=min(pending, due) if pending else due,
             misfire_grace_time=int(wp_hours * 3600),
             name="TMS waypoint registry refresh",
             max_instances=1,

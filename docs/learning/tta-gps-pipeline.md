@@ -179,7 +179,7 @@ flowchart LR
 
 The Pattern layer is **not** written by the ingest — a separate scheduled job scans the GPS
 layer and rebuilds it (`tta_api_sync.run_waypoint_refresh:525`, scheduled in
-`core/scheduler.py:71`). Keeping a minutes-long rebuild off the per-sync critical path is the
+`core/scheduler.py:256`). Keeping a minutes-long rebuild off the per-sync critical path is the
 reason `ingest_blocks` takes a `refresh_waypoint_registry` flag at all.
 
 ### The three safety properties of the write path
@@ -483,7 +483,7 @@ value; zero is a different value.*
 
 | # | What happens | Where |
 |---|---|---|
-| 1 | APScheduler fires; `max_instances=1`, `coalesce=True` drop a tick if the last is still running | `core/scheduler.py:56-64` |
+| 1 | APScheduler fires; `max_instances=1`, `coalesce=True` drop a tick if the last is still running | `core/scheduler.py:240-251` |
 | 2 | `run_sync` takes a non-blocking lock, returns `already_running` rather than queueing | `tta_api_sync.py:389` |
 | 3 | Window = watermark − lookback; one cheap POST per entity for trip headers only | `:407-412`, `_collect_trips:171` |
 | 4 | GPS fetched **per trip, in parallel** via a thread pool (network waits, not computation) | `_build_batch:187` |

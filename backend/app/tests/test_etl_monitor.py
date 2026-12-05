@@ -155,6 +155,26 @@ def test_reconciliation_failure_never_fails_the_run(monkeypatch):
     assert "reconciliation failed" in out["error"] and out["upstream_records"] == 1
 
 
+def test_daily_check_fails_on_an_extra_trip_not_only_a_missing_one(monkeypatch):
+    """The day's count must equal eTrans's both ways: a delivery the app holds
+    for that day that eTrans did not return is a mismatch too."""
+    from backend.app.services import etl_reconcile as er
+    saved = {}
+    monkeypatch.setattr(er, "_fetch_day", lambda conn, scope, day, recon: recon.seen([{"trip_no": "1"}]))
+    monkeypatch.setattr(er, "stored_in_scope", lambda conn, scope, keys: set(keys))
+    monkeypatch.setattr(er, "record_missing", lambda *a: None)
+    monkeypatch.setattr(er, "resolve_keys", lambda *a: 0)
+    monkeypatch.setattr(er, "_save_day", lambda conn, scope, day, r: saved.update(r))
+    monkeypatch.setattr(er, "log_event", lambda *a, **k: None)
+
+    monkeypatch.setattr(er, "_app_legs", lambda conn, scope, day: {(1, 1)})
+    assert er.reconcile_day(None, "LOCAL", date(2026, 10, 23))["status"] == "match"
+
+    monkeypatch.setattr(er, "_app_legs", lambda conn, scope, day: {(1, 1), (2, 1)})
+    out = er.reconcile_day(None, "LOCAL", date(2026, 10, 23))
+    assert out["status"] == "mismatch" and out["extra"] == 1 and out["extra_keys"] == ["2-1"]
+
+
 def test_chunk_reconciliations_add_up():
     from backend.app.services.etl_reconcile import merge_recon
     a = {"upstream_records": 10, "upstream_legs": 9, "upstream_trips": 8, "duplicates": 1,

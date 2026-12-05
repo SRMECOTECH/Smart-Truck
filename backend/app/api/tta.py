@@ -160,10 +160,10 @@ def list_tta_trips(
     from backend.app.core.sql import TTA_DELIVERY_JOIN
     cnr_clause, cnr_params = base_clause(scope, "i_cnr_id", alias="t")
 
-    def where_for(grain: str):
-        """Same filters at two grains. Trip: the trip header. Delivery: each
-        eTrans record, matched on its own departure and destination."""
-        d = "m" if grain == "delivery" else "t"
+    def where_for():
+        """Filters per DELIVERY: each eTrans record matched on its own departure
+        and destination. The trip tiles count the trips behind these rows."""
+        d = "m"
         clauses, params = [], []
         if cnr_clause:
             clauses.append(cnr_clause)
@@ -183,8 +183,7 @@ def list_tta_trips(
             params += p_
         return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
 
-    where, params = where_for("trip")
-    dwhere, dparams = where_for("delivery")
+    dwhere, dparams = where_for()
     delivery_from = f"FROM tta_trips t {TTA_DELIVERY_JOIN}"
 
     with conn.cursor() as cur:
@@ -192,21 +191,32 @@ def list_tta_trips(
         cur.execute(f"SELECT COUNT(*) AS total FROM tta_trips t {TTA_DELIVERY_JOIN} {dwhere}", dparams)
         total = cur.fetchone()["total"]
 
-        # Trip tiles: about the trip (status, GPS) — counted once per trip.
+        # Trip tiles: about the trip (status, GPS) — counted once per trip, over
+        # the trips that have a delivery in the filter. Selecting trips by the
+        # header's departure instead (one delivery's, the last stored) dropped
+        # trips whose drops left on two days from one of those days, so the
+        # tile was 1-2 short of eTrans on 16-19 Oct.
         cur.execute(
             f"""SELECT COUNT(*) AS total_trips,
                        SUM(LOWER(t.c_trip_status) LIKE '%%close%%') AS closed_trips,
                        SUM(LOWER(COALESCE(t.c_trip_status, '')) NOT LIKE '%%close%%') AS active_trips,
                        ROUND(100 * SUM(t.i_gps_ping_count > 0) / NULLIF(COUNT(*), 0), 0) AS gps_coverage_pct
                 FROM tta_trips t
-                {where}""",
-            params,
+                WHERE t.i_trip_no IN (SELECT t.i_trip_no {delivery_from} {dwhere})""",
+            dparams,
         )
         kpis = cur.fetchone()
         # Delivery tiles: per eTrans record (decided 2026-10-18).
         cur.execute(
             f"""SELECT COUNT(*) AS total_deliveries,
-                       ROUND(100 * SUM(m.i_delivery_delta_min <= 0) / NULLIF(SUM(m.i_delivery_delta_min IS NOT NULL), 0), 1) AS ontime_pct,
+                       -- eTrans's status first, early/late sign only when it sent
+                       -- none: the dashboard's rule (tta_dashboard.is_on_time).
+                       -- Sign-only scored 'Delay Delivery' at delta 0 as on time.
+                       ROUND(100 * AVG(CASE
+                           WHEN LOWER(m.s_delivery_status) LIKE '%%on time%%' THEN 1
+                           WHEN LOWER(m.s_delivery_status) LIKE '%%delay%%' THEN 0
+                           WHEN m.i_delivery_delta_min IS NOT NULL THEN m.i_delivery_delta_min <= 0
+                       END), 1) AS ontime_pct,
                        ROUND(AVG(CASE WHEN m.dt_trip_ata IS NULL AND m.i_transit_time_min = 0 THEN NULL ELSE m.i_transit_time_min END), 0) AS avg_transit_min,
                        ROUND(SUM(m.d_distance_travelled_km), 1) AS total_distance_km,
                        ROUND(AVG(CASE WHEN m.dt_ata_out IS NULL AND m.i_detention_min = 0 THEN NULL ELSE m.i_detention_min END), 0) AS avg_detention_min

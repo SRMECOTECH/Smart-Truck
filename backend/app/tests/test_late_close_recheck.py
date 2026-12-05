@@ -143,6 +143,19 @@ class TestRollupRefreshSchedule:
         sc, fake = self._apply(monkeypatch, zonal=False, local=False)
         assert sc.WP_JOB_ID not in fake.jobs
 
+    def test_reapply_keeps_rollup_countdown(self, monkeypatch):
+        # A settings save re-applies; it must not restart the 6 h countdown.
+        from datetime import timedelta, timezone
+        from types import SimpleNamespace
+        sc, fake = self._apply(monkeypatch, zonal=True, local=False)
+        soon = datetime.now(timezone.utc) + timedelta(minutes=10)
+        fake.jobs[sc.WP_JOB_ID] = SimpleNamespace(next_run_time=soon)
+        seen, add = {}, fake.add_job
+        fake.add_job = lambda fn, trigger, id, **kw: (  # noqa: A002
+            seen.update(kw) if id == sc.WP_JOB_ID else None, add(fn, trigger, id, **kw))
+        sc.apply_config(True, 30)
+        assert seen["next_run_time"] == soon
+
 
 class _FakeConn:
     def __init__(self, first):
